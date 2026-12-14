@@ -89,6 +89,44 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
             if (mfd >= 0) ::close(mfd);
             return STATUS_NO_MEMORY;
         }
+        {
+            constexpr uint64_t kSrvBase = 0x7F000000ULL;
+            void* sm = ::mmap(nullptr, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            if (sm != MAP_FAILED) {
+                auto* b = reinterpret_cast<uint8_t*>(sm);
+                std::memset(b, 0, kSharedSize);
+                auto write_wstr = [&](size_t off, const char* ascii) -> uint16_t {
+                    auto* dst = reinterpret_cast<uint16_t*>(b + off);
+                    size_t n = std::strlen(ascii);
+                    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<uint8_t>(ascii[i]);
+                    dst[n] = 0;
+                    return static_cast<uint16_t>(n * 2);
+                };
+                uint16_t win_len = write_wstr(0x1000, "C:\\Windows");
+                uint16_t sys_len = write_wstr(0x1100, "C:\\Windows\\System32");
+                uint16_t bno_len = write_wstr(0x1200, "\\Sessions\\1\\BaseNamedObjects");
+
+                uint64_t bssd_srv = kSrvBase + 0x0100ULL;
+                std::memcpy(b + 0x0008, &bssd_srv, 8);
+
+                auto put_ustr = [&](size_t off, uint16_t len, uint64_t srv_buf) {
+                    UNICODE_STRING u{};
+                    u.Length = len;
+                    u.MaximumLength = static_cast<USHORT>(len + 2);
+                    u.Buffer = srv_buf;
+                    std::memcpy(b + off, &u, sizeof(u));
+                };
+                put_ustr(0x0100 + 0x00, win_len, kSrvBase + 0x1000ULL);
+                put_ustr(0x0100 + 0x10, sys_len, kSrvBase + 0x1100ULL);
+                put_ustr(0x0100 + 0x20, bno_len, kSrvBase + 0x1200ULL);
+                uint16_t maj = 10, minv = 0, bld = 26100;
+                std::memcpy(b + 0x0100 + 0x38, &maj, 2);
+                std::memcpy(b + 0x0100 + 0x3A, &minv, 2);
+                std::memcpy(b + 0x0100 + 0x3C, &bld, 2);
+                std::memcpy(b + 0x0100 + 0x9E8, &bssd_srv, 8);
+                ::munmap(sm, kSharedSize);
+            }
+        }
         auto sec = std::make_shared<NtObject>();
         sec->type = NtObjectType::Section;
         sec->fd = mfd;
@@ -282,6 +320,7 @@ REGISTER_NT_SYSCALL(NtCreateSection, 0x004A, sys_NtCreateSection);
 REGISTER_NT_SYSCALL(NtOpenSection, 0x0037, sys_NtOpenSection);
 REGISTER_NT_SYSCALL(NtMapViewOfSection, 0x0028, sys_NtMapViewOfSection);
 REGISTER_NT_SYSCALL(NtUnmapViewOfSection, 0x002A, sys_NtUnmapViewOfSection);
+REGISTER_NT_SYSCALL(NtUnmapViewOfSectionEx, 0x01DF, sys_NtUnmapViewOfSection);
 REGISTER_NT_SYSCALL(NtQuerySection, 0x0051, sys_NtQuerySection);
 }
 

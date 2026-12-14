@@ -32,7 +32,7 @@ else
   exit 1
 fi
 
-echo "[2/3] Extracting core Windows ARM64 System32 DLLs, cmd.exe, winver.exe, and Registry Hives..."
+echo "[2/3] Extracting core Windows ARM64 System32 DLLs, cmd.exe, winver.exe, Branding, Fonts, and Hives..."
 if command -v wimextract >/dev/null 2>&1; then
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/ntdll.dll \
@@ -54,7 +54,18 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/gdi32full.dll \
     /Windows/System32/shell32.dll \
     /Windows/System32/shlwapi.dll \
+    /Windows/System32/SHCore.dll \
+    /Windows/System32/shcore.dll \
     /Windows/System32/combase.dll \
+    /Windows/System32/imm32.dll \
+    /Windows/System32/uxtheme.dll \
+    /Windows/System32/comctl32.dll \
+    /Windows/System32/winbrand.dll \
+    /Windows/System32/WindowsCodecs.dll \
+    /Windows/System32/msimg32.dll \
+    /Windows/System32/dwmapi.dll \
+    /Windows/System32/ole32.dll \
+    /Windows/System32/oleaut32.dll \
     /Windows/System32/cmd.exe \
     /Windows/System32/winver.exe \
     /Windows/System32/l_intl.nls \
@@ -67,13 +78,41 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/config/SYSTEM \
     /Windows/System32/config/SOFTWARE \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/config" --no-acls
-  mkdir -p "${OUT_DIR}/Windows/System32/zh-CN" "${OUT_DIR}/Windows/System32/en-US"
+  mkdir -p "${OUT_DIR}/Windows/System32/zh-CN" "${OUT_DIR}/Windows/System32/en-US" \
+    "${OUT_DIR}/Windows/Branding/Basebrd/zh-CN" "${OUT_DIR}/Windows/Branding/Basebrd/en-US" \
+    "${OUT_DIR}/Windows/Branding/ShellBrd" "${OUT_DIR}/Windows/Globalization/Sorting" \
+    "${OUT_DIR}/Windows/Fonts"
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/Globalization/Sorting/sortdefault.nls \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/Globalization/Sorting" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/Fonts/segoeui.ttf \
+    /Windows/Fonts/msyh.ttc \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/Fonts" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/zh-CN/cmd.exe.mui \
+    /Windows/System32/zh-CN/winver.exe.mui \
+    /Windows/System32/zh-CN/shell32.dll.mui \
+    /Windows/System32/zh-CN/user32.dll.mui \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/zh-CN" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/en-US/cmd.exe.mui \
+    /Windows/System32/en-US/winver.exe.mui \
+    /Windows/System32/en-US/shell32.dll.mui \
+    /Windows/System32/en-US/user32.dll.mui \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/en-US" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/Branding/Basebrd/basebrd.dll \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/Branding/Basebrd" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/Branding/Basebrd/zh-CN/basebrd.dll.mui \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/Branding/Basebrd/zh-CN" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/Branding/Basebrd/en-US/basebrd.dll.mui \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/Branding/Basebrd/en-US" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/Branding/ShellBrd/shellbrd.dll \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/Branding/ShellBrd" --no-acls
 else
   echo "Tip: 'wimtools' (wimextract) is faster; using 7z fallback..."
   7z x -y "${WIM_FILE}" \
@@ -93,4 +132,4 @@ fi
 
 echo "[3/3] Done! Minimal Windows ARM64 rootfs extracted to: ${OUT_DIR}"
 echo "Try running:"
-echo "  ./build-arm64/ntkernel --root ${OUT_DIR} --ntdll ${OUT_DIR}/Windows/System32/ntdll.dll --boot-ntdll --trace ${OUT_DIR}/Windows/System32/cmd.exe"
+echo "  ./build-arm64/ntkernel --root ${OUT_DIR} --ntdll ${OUT_DIR}/Windows/System32/ntdll.dll --boot-ntdll --dump-bmp winver.bmp ${OUT_DIR}/Windows/System32/winver.exe"

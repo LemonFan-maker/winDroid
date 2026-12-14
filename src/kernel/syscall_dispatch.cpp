@@ -78,6 +78,8 @@ extern void link_syscalls_object();
 extern void link_syscalls_alpc();
 extern void link_syscalls_sync();
 extern void link_syscalls_system();
+extern void link_syscalls_win32k_user();
+extern void link_syscalls_win32k_gdi();
 
 void register_builtin_syscalls() {
     link_syscalls_process();
@@ -89,5 +91,7 @@ void register_builtin_syscalls() {
     link_syscalls_alpc();
     link_syscalls_sync();
     link_syscalls_system();
+    link_syscalls_win32k_user();
+    link_syscalls_win32k_gdi();
 }
 }

@@ -41,9 +41,13 @@ public:
 
     NTSTATUS query(uint64_t addr, VmRegion& out_region);
 
+    void register_image(uint64_t base, size_t size);
+    bool find_image(uint64_t addr, uint64_t& out_base, size_t& out_size);
+
 private:
     VirtualMemoryManager() = default;
     std::mutex mu_;
     std::vector<VmRegion> regions_;
+    std::vector<std::pair<uint64_t, size_t>> images_;
 };
 }

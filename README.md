@@ -1,29 +1,37 @@
-winDroid (v0.4.0)
+winDroid (v0.5.1)
 
-User-mode Windows NT kernel (ntkernel) for ARM64 Linux and unrooted
-Android. Runs unmodified Windows on ARM64 PE32+ binaries directly on
-AArch64 silicon with no VM, no hypervisor, no CPU emulator, and no Wine
-DLL rewrites.
+User-mode Windows NT and Win32k kernel (ntkernel) for ARM64 Linux and
+unrooted Android. Runs unmodified Windows on ARM64 CLI and GUI binaries
+directly on AArch64 silicon with no VM, no hypervisor, no CPU emulator,
+and no Wine DLL rewrites.
 
-Unmodified Microsoft Windows 11 24H2 (26100.1) ARM64 cmd.exe runs ver,
-dir, MUI localization, and nested child processes via NtCreateUserProcess
-on RK3588S under zero-patch --trap=seccomp.
+Unmodified Microsoft Windows 11 24H2 (26100.1) ARM64 winver.exe loads
+ntdll.dll, kernel32.dll, KernelBase.dll, user32.dll, win32u.dll,
+gdi32.dll, gdi32full.dll, shell32.dll, comctl32.dll, SHCore.dll,
+combase.dll, and winbrand.dll, executes shell32!AboutDlgProc, reads live
+SOFTWARE registry metadata and basebrd.dll branding assets, and renders
+a 1280x720 desktop over HTTP remote display, PPM/BMP, or /dev/fb0.
 
 HOW IT WORKS
 
-ntkernel maps guest PE32+ images into the Windows 47-bit user VA space,
-populates KUSER_SHARED_DATA at 0x7FFE0000, preserves guest TEB in x18
-(-ffixed-x18), and traps Windows svc #<SSN> instructions:
+ntkernel replaces only the NT and Win32k kernel boundary:
 
---trap=seccomp: Inverted seccomp BPF allowing host exec ranges and
-upper-half vdso, trapping all guest svc via SIGSYS. Survives
-fork()+execve() for child Windows processes.
+1. PE32+ loader maps guest executables and DLLs into 47-bit user VA and
+harvests SSNs dynamically from ntdll.dll (489) and win32u.dll (1474)
+exports.
 
---trap=patch: Load-time svc #imm -> brk #imm rewrite (SIGTRAP) for
-qemu-user.
+2. KUSER_SHARED_DATA sits at 0x7FFE0000. Guest TEB stays in x18; ntkernel
+builds with -ffixed-x18 (-fno-sanitize=shadow-call-stack on Clang).
 
-EL0 mrs Xt, CurrentEL is emulated on SIGILL. NT SSNs are harvested
-dynamically from ntdll.dll exports at load time (489 SSNs on 26100.1).
+3. Trap engine runs zero-patch inverted seccomp SIGSYS on native ARM64
+(--trap=seccomp) or load-time svc->brk SIGTRAP under qemu-user
+(--trap=patch), plus EL0 CurrentEL and pmccntr_el0 emulation on SIGILL.
+
+4. User-mode Win32k maintains shared SERVERINFO, HANDLEENTRY,
+DISPLAYINFO, WND, and PEB->GdiSharedHandleTable, dispatches guest
+WndProc/DlgProc callbacks via windroid_call_guest4, and composites output
+with zero-dependency TrueType, PNG/PE .rsrc, Panthor DRM GEM/DMA-BUF,
+fbdev, and single-threaded HTTP remote display.
 
 BUILDING
 
@@ -34,33 +42,55 @@ BUILDING
 TESTING
 
     ./tests/guest_native_hello/build.sh
+    ./tests/guest_win32k_gui/build.sh
     ./tests/run_tests.sh
 
-RUNNING WINDOWS 11 CMD.EXE
+RUNNING WINDOWS 11 BINARIES
+
+Extract minimal system files from an official Windows 11 ARM64 ISO:
 
     ./scripts/extract_win11_iso.sh Win11_ARM64.iso ./rootfs
 
+Probe mainline Linux Panthor DRM GPU (e.g. RK3588S Mali-G610):
+
+    ./build-arm64/ntkernel --drm-info
+
+Run winver.exe with interactive headless HTTP display (forward port 8080
+over ssh -L 8080:127.0.0.1:8080):
+
     ./build-arm64/ntkernel --trap=seccomp --root ./rootfs \
-        --ntdll ./rootfs/Windows/System32/ntdll.dll \
-        --boot-ntdll ./rootfs/Windows/System32/cmd.exe /c ver
+        --ntdll ./rootfs/Windows/System32/ntdll.dll --boot-ntdll \
+        --listen 8080 ./rootfs/Windows/System32/winver.exe
+
+Or dump a 32-bit BMP (or pass --fbdev /dev/fb0):
+
+    ./build-arm64/ntkernel --root ./rootfs \
+        --ntdll ./rootfs/Windows/System32/ntdll.dll --boot-ntdll \
+        --dump-bmp winver.bmp ./rootfs/Windows/System32/winver.exe
+
+Run cmd.exe:
+
+    ./build-arm64/ntkernel --trap=seccomp --root ./rootfs \
+        --ntdll ./rootfs/Windows/System32/ntdll.dll --boot-ntdll \
+        ./rootfs/Windows/System32/cmd.exe /c ver
 
 STATUS
 
 Milestone 0 (done): PE32+ loader, KUSER_SHARED_DATA, x18 TEB/PEB, trap
 engine, dynamic ntdll SSN resolver.
 
-Milestone 1A (done): inverted seccomp BPF, SEC_IMAGE sections, regf hive
-parser, ApiSetMap, NtContinue, --boot-ntdll.
+Milestone 1A-1C (done, v0.4.0): inverted seccomp across fork()+execve(),
+SEC_IMAGE sections, regf hive parser, ApiSetMap, NtContinue, 47-bit VA
+allocator, CSR/LPC, ConDrv, NtCreateUserProcess, full cmd.exe MUI/dir.
 
-Milestone 1B (done): 47-bit Windows VA allocator, EL0 CurrentEL trap
-emulation, CSR/LPC and ConDrv console bridge, interactive cmd.exe.
+Milestone 2 (done, v0.5.1): 158 built-in syscalls (94 NT, 35 NtUser,
+29 NtGdi), 1474 dynamic win32u SSNs, CSR BASE_STATIC_SERVER_DATA and
+combase init, guest callback trampoline, zero-dep TrueType/PNG/PE .rsrc
+renderer, mainline Panthor GEM/DMA-BUF backend, HTTP remote display,
+verified with unmodified Win11 24H2 winver.exe on RK3588S.
 
-Milestone 1C (done): NtCreateUserProcess, NtResumeThread, waitpid child
-waiting and exit status propagation, seccomp across fork()+execve(),
-NtQueryDirectoryFile wildcards, NtQueryVolumeInformationFile, cmd.exe
-MUI support, 83 built-in NT syscalls.
-
-Next: Win32k/GDI syscall layer (win32u.dll) for unmodified winver.exe.
+Milestone 3 (todo): Wayland and Android ANativeWindow input/presentation,
+D3DKMT/DXGI to Vulkan acceleration.
 
 CLEAN-ROOM NOTICE
 

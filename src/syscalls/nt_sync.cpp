@@ -219,6 +219,10 @@ NTSTATUS sys_NtCreateWaitCompletionPacket(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtOpenSemaphore(TrapFrame& /*tf*/) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
 REGISTER_NT_SYSCALL(NtWaitForSingleObject, 0x0004, sys_NtWaitForSingleObject);
 REGISTER_NT_SYSCALL(NtReleaseSemaphore, 0x000A, sys_NtReleaseSemaphore);
 REGISTER_NT_SYSCALL(NtSetEvent, 0x000E, sys_NtSetEvent);
@@ -232,6 +236,7 @@ REGISTER_NT_SYSCALL(NtCreateIoCompletion, 0x00B2, sys_NtCreateIoCompletion);
 REGISTER_NT_SYSCALL(NtCreateMutant, 0x00B3, sys_NtCreateMutant);
 REGISTER_NT_SYSCALL(NtCreateSemaphore, 0x00C2, sys_NtCreateSemaphore);
 REGISTER_NT_SYSCALL(NtCreateWaitCompletionPacket, 0x00D2, sys_NtCreateWaitCompletionPacket);
+REGISTER_NT_SYSCALL(NtOpenSemaphore, 0x0136, sys_NtOpenSemaphore);
 }
 
 void link_syscalls_sync() {}

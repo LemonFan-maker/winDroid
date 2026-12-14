@@ -1,3 +1,4 @@
+#include <ctime>
 #include "ntkernel/trap.hpp"
 #include "ntkernel/syscall.hpp"
 
@@ -110,11 +111,23 @@ void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
             uc->uc_mcontext.pc += 4;
             return;
         }
+        if ((insn & 0xFFFFFC00u) == 0xD53B9C00u) {
+            uint32_t rt = insn & 0x1Fu;
+            if (rt < 31) {
+                struct timespec ts{};
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                uc->uc_mcontext.regs[rt] = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+                    static_cast<uint64_t>(ts.tv_nsec);
+            }
+            uc->uc_mcontext.pc += 4;
+            return;
+        }
     }
 
     std::fprintf(stderr,
         "[ntkernel][CRASH] signal=%d fault_addr=%p pc=0x%llx lr=0x%llx sp=0x%llx x18=0x%llx\n"
-        "                  x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+        "                  x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n"
+        "                  x8=0x%llx x9=0x%llx x10=0x%llx\n",
         sig,
         info ? info->si_addr : nullptr,
         static_cast<unsigned long long>(pc),
@@ -124,10 +137,14 @@ void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
         static_cast<unsigned long long>(uc->uc_mcontext.regs[0]),
         static_cast<unsigned long long>(uc->uc_mcontext.regs[1]),
         static_cast<unsigned long long>(uc->uc_mcontext.regs[2]),
-        static_cast<unsigned long long>(uc->uc_mcontext.regs[3]));
-    if (pc > 0x10000 && (pc & 3) == 0 && sig == SIGILL) {
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[3]),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[8]),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[9]),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[10]));
+    if (pc > 0x10000 && (pc & 3) == 0) {
         uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
-        std::fprintf(stderr, "                  [pc] insn=0x%08x\n", insn);
+        uint32_t prev = *reinterpret_cast<const uint32_t*>(pc - 4);
+        std::fprintf(stderr, "                  [pc-4]=0x%08x [pc]=0x%08x\n", prev, insn);
     }
 #else
     (void)sig; (void)info; (void)uctx;
@@ -289,7 +306,7 @@ bool install_trap_engine(TrapMode mode,
 
     struct sigaction sa_trap{};
     sa_trap.sa_sigaction = sigtrap_handler;
-    sa_trap.sa_flags = SA_SIGINFO;
+    sa_trap.sa_flags = SA_SIGINFO | SA_NODEFER; // nested callbacks hang without this
     sigemptyset(&sa_trap.sa_mask);
     if (sigaction(SIGTRAP, &sa_trap, nullptr) != 0) {
         err = "sigaction(SIGTRAP) failed";
@@ -298,7 +315,7 @@ bool install_trap_engine(TrapMode mode,
 
     struct sigaction sa_sys{};
     sa_sys.sa_sigaction = sigsys_handler;
-    sa_sys.sa_flags = SA_SIGINFO;
+    sa_sys.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa_sys.sa_mask);
     if (sigaction(SIGSYS, &sa_sys, nullptr) != 0) {
         err = "sigaction(SIGSYS) failed";

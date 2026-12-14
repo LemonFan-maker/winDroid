@@ -262,4 +262,22 @@ NTSTATUS VirtualMemoryManager::query(uint64_t addr, VmRegion& out_region) {
     }
     return STATUS_INVALID_PARAMETER;
 }
+
+void VirtualMemoryManager::register_image(uint64_t base, size_t size) {
+    if (base == 0 || size == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    images_.emplace_back(base, size);
+}
+
+bool VirtualMemoryManager::find_image(uint64_t addr, uint64_t& out_base, size_t& out_size) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [base, size] : images_) {
+        if (addr >= base && addr < base + size) {
+            out_base = base;
+            out_size = size;
+            return true;
+        }
+    }
+    return false;
+}
 }

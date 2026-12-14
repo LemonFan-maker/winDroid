@@ -142,13 +142,13 @@ bool load_pe64_image(const std::string& file_path,
     const uint64_t pref_base = nt->OptionalHeader.ImageBase;
 
     void* mapped = MAP_FAILED;
-    if (pref_base != 0 && pref_base < 0x00007FFFFFFE0000ULL) {
+    if (pref_base != 0 && pref_base < 0x00006F0000000000ULL && (pref_base & 0xFFFFULL) == 0) {
         mapped = mmap(reinterpret_cast<void*>(pref_base),
             image_size,
             PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
             -1, 0);
-        if (mapped != MAP_FAILED && reinterpret_cast<uint64_t>(mapped) >= 0x00007FFFFFFE0000ULL) {
+        if (mapped != MAP_FAILED && reinterpret_cast<uint64_t>(mapped) != pref_base) {
             munmap(mapped, image_size);
             mapped = MAP_FAILED;
         }
@@ -257,6 +257,7 @@ bool load_pe64_image(const std::string& file_path,
         }
     }
 
+    VirtualMemoryManager::instance().register_image(out_image.base, out_image.size);
     return true;
 }
 
@@ -477,6 +478,16 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     ctx.teb->ClientId.UniqueProcess = static_cast<HANDLE>(getpid());
     ctx.teb->ClientId.UniqueThread = static_cast<HANDLE>(gettid());
     ctx.teb->ProcessEnvironmentBlock = reinterpret_cast<PVOID>(ctx.peb);
+    auto* teb_bytes = reinterpret_cast<uint8_t*>(ctx.teb);
+    uint64_t actctx_base = reinterpret_cast<uint64_t>(teb_bytes + 0x290);
+    uint64_t list_head = reinterpret_cast<uint64_t>(teb_bytes + 0x298);
+    uint32_t actctx_flags = 2;
+    uint32_t next_cookie = 1;
+    std::memcpy(teb_bytes + 0x298, &list_head, 8);
+    std::memcpy(teb_bytes + 0x2A0, &list_head, 8);
+    std::memcpy(teb_bytes + 0x2A8, &actctx_flags, 4);
+    std::memcpy(teb_bytes + 0x2AC, &next_cookie, 4);
+    std::memcpy(teb_bytes + 0x2C8, &actctx_base, 8);
 
     return true;
 }

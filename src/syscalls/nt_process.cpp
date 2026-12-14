@@ -1,5 +1,7 @@
+#include "ntkernel/vm.hpp"
 #include "ntkernel/object.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/win32k.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -8,12 +10,19 @@
 #include <sched.h>
 #include <signal.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 namespace ntkernel {
 namespace {
+bool is_mapped_va(uint64_t addr) {
+    if (addr < 0x10000ULL || addr >= 0x00007FFFFFFF0000ULL) return false;
+    unsigned char vec = 0;
+    return ::mincore(reinterpret_cast<void*>(addr & ~0xFFFULL), 4096, &vec) == 0;
+}
+
 std::string read_param_unicode_string(const RTL_USER_PROCESS_PARAMETERS* params,
     const UNICODE_STRING& us) {
     if (!params || us.Length == 0 || us.Buffer == 0) return {};
@@ -130,6 +139,7 @@ NTSTATUS sys_NtTerminateProcess(TrapFrame& tf) {
     NTSTATUS exit_status = static_cast<NTSTATUS>(arg_at(tf, 1));
 
     if (proc_handle == 0 || proc_handle == NT_CURRENT_PROCESS) {
+        Win32kState::instance().present_outputs();
         if (SyscallTable::instance().trace_enabled()) {
             std::fprintf(stderr,
                 "[ntkernel][TRACE] %-28s (SSN=0x%04x) exit_status=0x%08x -> exiting\n",
@@ -158,6 +168,7 @@ NTSTATUS sys_NtTerminateThread(TrapFrame& tf) {
     HANDLE th_handle = arg_at(tf, 0);
     NTSTATUS exit_status = static_cast<NTSTATUS>(arg_at(tf, 1));
     if (th_handle == 0 || th_handle == NT_CURRENT_THREAD) {
+        Win32kState::instance().present_outputs();
         std::fflush(stdout);
         std::fflush(stderr);
         _exit(static_cast<int>(exit_status & 0xFF));
@@ -388,11 +399,11 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
         std::memcpy(buf, &zero, 8);
         return STATUS_SUCCESS;
     }
-    if (info_class == 0x0C) {
+    if (info_class == 0x0C || info_class == 0x13) {
         if (ret_len) *ret_len = 4;
         if (!buf || buf_len < 4) return STATUS_INFO_LENGTH_MISMATCH;
-        ULONG mode = 0;
-        std::memcpy(buf, &mode, 4);
+        ULONG val = 0;
+        std::memcpy(buf, &val, 4);
         return STATUS_SUCCESS;
     }
     if (info_class == ProcessCookie) {
@@ -411,7 +422,73 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
     return STATUS_INVALID_INFO_CLASS;
 }
 
-NTSTATUS sys_NtSetInformationProcess(TrapFrame& /*tf*/) {
+NTSTATUS sys_NtSetInformationProcess(TrapFrame& tf) {
+    ULONG info_class = static_cast<ULONG>(arg_at(tf, 1));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    ULONG buf_len = static_cast<ULONG>(arg_at(tf, 3));
+
+    constexpr ULONG ProcessTlsInformation = 0x23;
+    if (info_class == ProcessTlsInformation) {
+        struct THREAD_TLS_INFORMATION {
+            ULONG Flags;
+            ULONG Padding;
+            PVOID TlsData;
+            HANDLE ThreadId;
+        };
+        struct PROCESS_TLS_INFORMATION {
+            ULONG Reserved;
+            ULONG OperationType;
+            ULONG ThreadDataCount;
+            ULONG TlsIndex;
+            THREAD_TLS_INFORMATION ThreadData[1];
+        };
+        static_assert(sizeof(PROCESS_TLS_INFORMATION) == 0x28);
+
+        if (!buf || buf_len < sizeof(PROCESS_TLS_INFORMATION)) {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        auto* info = reinterpret_cast<PROCESS_TLS_INFORMATION*>(buf);
+        auto* teb = reinterpret_cast<TEB*>(tf.x[18]);
+        if (!teb || info->ThreadDataCount == 0) {
+            return STATUS_SUCCESS;
+        }
+
+        uint64_t sentinel = reinterpret_cast<uint64_t>(&teb->ThreadLocalStoragePointer);
+        if (info->OperationType == 1) {
+            PVOID old_vec = teb->ThreadLocalStoragePointer;
+            PVOID new_vec = info->ThreadData[0].TlsData;
+            if (old_vec != 0 && old_vec != sentinel && new_vec != 0 && info->TlsIndex > 0) {
+                std::memcpy(reinterpret_cast<void*>(new_vec),
+                    reinterpret_cast<const void*>(old_vec),
+                    static_cast<size_t>(info->TlsIndex) * sizeof(PVOID));
+            }
+            teb->ThreadLocalStoragePointer = new_vec;
+            info->ThreadData[0].Flags = 0x2;
+            info->ThreadData[0].TlsData = (old_vec == sentinel) ? 0 : old_vec; // never hand sentinel to RtlFreeHeap
+            info->ThreadData[0].ThreadId = teb->ClientId.UniqueThread;
+        } else if (info->OperationType == 0) {
+            PVOID vec_addr = teb->ThreadLocalStoragePointer;
+            if (vec_addr != 0 && vec_addr != sentinel) {
+                auto* vec = reinterpret_cast<PVOID*>(vec_addr);
+                PVOID old_slot = vec[info->TlsIndex];
+                vec[info->TlsIndex] = info->ThreadData[0].TlsData;
+                info->ThreadData[0].Flags = 0x2;
+                info->ThreadData[0].TlsData = old_slot;
+            } else {
+                info->ThreadData[0].Flags = 0x1;
+                info->ThreadData[0].TlsData = 0;
+            }
+            info->ThreadData[0].ThreadId = teb->ClientId.UniqueThread;
+        }
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr,
+                "    [TLS] ProcessTlsInformation op=%u idx=%u -> TEB->TlsPtr=0x%llx\n",
+                info->OperationType, info->TlsIndex,
+                static_cast<unsigned long long>(teb->ThreadLocalStoragePointer));
+        }
+        return STATUS_SUCCESS;
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -465,6 +542,26 @@ NTSTATUS sys_NtContinue(TrapFrame& tf) {
     const auto* ctx = reinterpret_cast<const ARM64_CONTEXT*>(arg_at(tf, 0));
     if (!ctx) return STATUS_INVALID_PARAMETER;
 
+    if (SyscallTable::instance().trace_enabled() &&
+        (ctx->X[0] == 0x40010006ULL || ctx->X[0] == 0x4001000AULL)) {
+        const auto base_va = reinterpret_cast<uint64_t>(ctx);
+        for (int off = -0x200; off <= 0x600; off += 8) {
+            uint64_t cand = base_va + static_cast<int64_t>(off);
+            if (!is_mapped_va(cand) || !is_mapped_va(cand + 0x28)) continue;
+            uint32_t code = *reinterpret_cast<const uint32_t*>(cand);
+            uint32_t npar = *reinterpret_cast<const uint32_t*>(cand + 0x18);
+            if (code == 0x40010006u && (npar == 2 || npar == 4)) {
+                uint64_t len = *reinterpret_cast<const uint64_t*>(cand + 0x20);
+                uint64_t ptr = *reinterpret_cast<const uint64_t*>(cand + 0x28);
+                if (len > 0 && len < 4096 && is_mapped_va(ptr)) {
+                    std::fprintf(stderr, "[ntkernel][ODS] %.*s",
+                        static_cast<int>(len), reinterpret_cast<const char*>(ptr));
+                    break;
+                }
+            }
+        }
+    }
+
     for (int i = 0; i < 29; ++i) {
         if (i == 18 && ctx->X[18] == 0) continue;
         tf.x[i] = ctx->X[i];
@@ -484,8 +581,19 @@ NTSTATUS sys_NtYieldExecution(TrapFrame& /*tf*/) {
 
 NTSTATUS sys_NtRaiseHardError(TrapFrame& tf) {
     NTSTATUS err_status = static_cast<NTSTATUS>(arg_at(tf, 0));
-    std::fprintf(stderr, "[ntkernel][HARD_ERROR] NtRaiseHardError status=0x%08x\n",
+    ULONG num_params = static_cast<ULONG>(arg_at(tf, 1));
+    const auto* params = reinterpret_cast<const uint64_t*>(arg_at(tf, 3));
+    std::fprintf(stderr, "[ntkernel][HARD_ERROR] NtRaiseHardError status=0x%08x",
         static_cast<unsigned int>(err_status));
+    if (params && num_params > 0 && num_params <= 8) {
+        std::fprintf(stderr, " params=(");
+        for (ULONG i = 0; i < num_params; ++i) {
+            std::fprintf(stderr, "%s0x%llx", i ? ", " : "",
+                static_cast<unsigned long long>(params[i]));
+        }
+        std::fprintf(stderr, ")");
+    }
+    std::fprintf(stderr, "\n");
     return STATUS_SUCCESS;
 }
 

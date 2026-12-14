@@ -79,7 +79,10 @@ NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
     if (!dst_out) return STATUS_INVALID_PARAMETER;
 
     if (src_h == NT_CURRENT_PROCESS || src_h == NT_CURRENT_THREAD) {
-        *dst_out = src_h;
+        auto pseudo = std::make_shared<NtObject>();
+        pseudo->type = (src_h == NT_CURRENT_PROCESS) ? NtObjectType::Process : NtObjectType::Thread;
+        pseudo->name = (src_h == NT_CURRENT_PROCESS) ? "\\Process\\Self" : "\\Thread\\Self";
+        *dst_out = ObjectManager::instance().insert(std::move(pseudo));
         return STATUS_SUCCESS;
     }
     auto obj = ObjectManager::instance().get(src_h);
@@ -114,17 +117,33 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
     ULONG buf_len = static_cast<ULONG>(arg_at(tf, 3));
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 4));
 
-    if (info_cls == 20) {
-        if (ret_len) *ret_len = 4;
-        if (!buf || buf_len < 4) return STATUS_BUFFER_TOO_SMALL;
-        ULONG val = 0;
-        std::memcpy(buf, &val, 4);
+    if (info_cls == 1) {
+        constexpr ULONG kNeeded = 28;
+        if (ret_len) *ret_len = kNeeded;
+        if (!buf || buf_len < kNeeded) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(buf, 0, kNeeded);
+        uint64_t sid_ptr = reinterpret_cast<uint64_t>(buf + 16);
+        std::memcpy(buf + 0, &sid_ptr, 8);
+        buf[16] = 1;
+        buf[17] = 1;
+        buf[23] = 5;
+        uint32_t subauth = 18;
+        std::memcpy(buf + 24, &subauth, 4);
         return STATUS_SUCCESS;
     }
-    if (info_cls == 29) {
+
+    if (info_cls == 44) {
+        if (ret_len) *ret_len = 16;
+        if (!buf || buf_len < 16) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(buf, 0, 16);
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 12 || info_cls == 18 || info_cls == 20 || info_cls == 26 ||
+        info_cls == 27 || info_cls == 29 || info_cls == 34 || info_cls == 42 || info_cls == 46) {
         if (ret_len) *ret_len = 4;
         if (!buf || buf_len < 4) return STATUS_BUFFER_TOO_SMALL;
-        ULONG val = 0;
+        ULONG val = (info_cls == 12 || info_cls == 18) ? 1u : 0u;
         std::memcpy(buf, &val, 4);
         return STATUS_SUCCESS;
     }
@@ -143,6 +162,21 @@ REGISTER_NT_SYSCALL(NtQueryInformationToken, 0x0021, sys_NtQueryInformationToken
 REGISTER_NT_SYSCALL(NtOpenThreadToken, 0x0024, sys_NtOpenThreadToken);
 REGISTER_NT_SYSCALL(NtOpenThreadTokenEx, 0x002F, sys_NtOpenThreadTokenEx);
 REGISTER_NT_SYSCALL(NtOpenProcessTokenEx, 0x0030, sys_NtOpenProcessTokenEx);
+
+NTSTATUS sys_NtAccessCheck(TrapFrame& tf) {
+    auto* granted = reinterpret_cast<ULONG*>(arg_at(tf, 6));
+    auto* status = reinterpret_cast<NTSTATUS*>(arg_at(tf, 7));
+    ULONG desired = static_cast<ULONG>(arg_at(tf, 2));
+    if (granted) *granted = desired;
+    if (status) *status = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
+}
+NTSTATUS sys_NtQuerySecurityAttributesToken(TrapFrame& /*tf*/) {
+    return static_cast<NTSTATUS>(0xC0000225u);
+}
+
+REGISTER_NT_SYSCALL(NtAccessCheck, 0x0000, sys_NtAccessCheck);
+REGISTER_NT_SYSCALL(NtQuerySecurityAttributesToken, 0x0167, sys_NtQuerySecurityAttributesToken);
 REGISTER_NT_SYSCALL(NtDuplicateObject, 0x003C, sys_NtDuplicateObject);
 REGISTER_NT_SYSCALL(NtOpenDirectoryObject, 0x0058, sys_NtOpenDirectoryObject);
 REGISTER_NT_SYSCALL(NtOpenSymbolicLinkObject, 0x0125, sys_NtOpenSymbolicLinkObject);

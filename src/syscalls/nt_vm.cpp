@@ -91,18 +91,28 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
         if (ret_len) *ret_len = out_sz;
         if (!buf || buf_len < 32) return STATUS_INFO_LENGTH_MISMATCH;
 
-        VmRegion reg{};
-        if (VirtualMemoryManager::instance().query(addr, reg) != STATUS_SUCCESS) {
-            reg.base = addr & ~0xFFFULL;
-            reg.size = 0x10000;
-            reg.protect = PAGE_READONLY;
-        }
         MEMORY_REGION_INFORMATION mri{};
-        mri.AllocationBase = reg.base;
-        mri.AllocationProtect = reg.protect;
-        mri.RegionType = 0x00000002u;
-        mri.RegionSize = reg.size;
-        mri.CommitSize = reg.size;
+        uint64_t img_base = 0;
+        size_t img_sz = 0;
+        if (VirtualMemoryManager::instance().find_image(addr, img_base, img_sz)) {
+            mri.AllocationBase = img_base;
+            mri.AllocationProtect = PAGE_EXECUTE_READ;
+            mri.RegionType = 0x00000004u;
+            mri.RegionSize = img_sz;
+            mri.CommitSize = img_sz;
+        } else {
+            VmRegion reg{};
+            if (VirtualMemoryManager::instance().query(addr, reg) != STATUS_SUCCESS) {
+                reg.base = addr & ~0xFFFULL;
+                reg.size = 0x10000;
+                reg.protect = PAGE_READONLY;
+            }
+            mri.AllocationBase = reg.base;
+            mri.AllocationProtect = reg.protect;
+            mri.RegionType = 0x00000002u;
+            mri.RegionSize = reg.size;
+            mri.CommitSize = reg.size;
+        }
         std::memcpy(buf, &mri, out_sz);
         return STATUS_SUCCESS;
     }
@@ -118,13 +128,17 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
         if (!buf || buf_len < sizeof(MEMORY_IMAGE_INFORMATION)) {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        uint64_t base = addr & ~0xFFFULL;
-        SIZE_T img_sz = 0x10000;
-        if (base >= 0x10000 && *reinterpret_cast<const uint16_t*>(base) == IMAGE_DOS_SIGNATURE) {
-            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-            if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                img_sz = nt->OptionalHeader.SizeOfImage;
+        uint64_t base = 0;
+        size_t img_sz = 0;
+        if (!VirtualMemoryManager::instance().find_image(addr, base, img_sz)) {
+            base = addr & ~0xFFFULL;
+            img_sz = 0x10000;
+            if (base >= 0x10000 && *reinterpret_cast<const uint16_t*>(base) == IMAGE_DOS_SIGNATURE) {
+                const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+                const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+                if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                    img_sz = nt->OptionalHeader.SizeOfImage;
+                }
             }
         }
         MEMORY_IMAGE_INFORMATION mii{};

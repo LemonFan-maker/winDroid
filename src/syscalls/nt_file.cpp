@@ -188,6 +188,7 @@ NTSTATUS sys_NtCreateFile(TrapFrame& tf) {
 
     int fd = ::open(host_path.c_str(), flags, 0644);
     if (fd < 0) {
+        if (SyscallTable::instance().trace_enabled()) std::fprintf(stderr, "    [CreateFile] open_failed '%s' -> '%s' errno=%d\n", nt_path.c_str(), host_path.c_str(), errno);
         return (errno == ENOENT) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_ACCESS_DENIED;
     }
 

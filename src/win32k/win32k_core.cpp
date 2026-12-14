@@ -1,0 +1,947 @@
+#include "ntkernel/win32k.hpp"
+#include "ntkernel/drm_panthor.hpp"
+#include "ntkernel/object.hpp"
+#include "ntkernel/regf.hpp"
+#include "ntkernel/ttf_font.hpp"
+#include "ntkernel/vm.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <linux/fb.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace ntkernel {
+namespace {
+inline uint32_t pack_rgb(int r, int g, int b) {
+    return 0xFF000000u |
+        (static_cast<uint32_t>(std::clamp(r, 0, 255)) << 16) |
+            (static_cast<uint32_t>(std::clamp(g, 0, 255)) << 8) |
+        static_cast<uint32_t>(std::clamp(b, 0, 255));
+}
+
+inline void blend_px(uint32_t* fb, int fw, int fh, int x, int y, uint32_t argb) {
+    if (x < 0 || y < 0 || x >= fw || y >= fh) return;
+    uint32_t a = (argb >> 24) & 0xFFu;
+    if (a == 0) return;
+    uint32_t& dst = fb[static_cast<size_t>(y) * fw + x];
+    if (a == 255u) {
+        dst = 0xFF000000u | (argb & 0x00FFFFFFu);
+        return;
+    }
+    uint32_t sr = (argb >> 16) & 0xFFu;
+    uint32_t sg = (argb >> 8) & 0xFFu;
+    uint32_t sb = argb & 0xFFu;
+    uint32_t dr = (dst >> 16) & 0xFFu;
+    uint32_t dg = (dst >> 8) & 0xFFu;
+    uint32_t db = dst & 0xFFu;
+    uint32_t inv = 255u - a;
+    dst = 0xFF000000u |
+        (((sr * a + dr * inv) / 255u) << 16) |
+            (((sg * a + dg * inv) / 255u) << 8) |
+        ((sb * a + db * inv) / 255u);
+}
+
+void fill_rect_alpha(uint32_t* fb, int fw, int fh, int rx, int ry, int rw, int rh, uint32_t argb) {
+    int x0 = std::max(0, rx);
+    int y0 = std::max(0, ry);
+    int x1 = std::min(fw, rx + rw);
+    int y1 = std::min(fh, ry + rh);
+    if (x0 >= x1 || y0 >= y1) return;
+    uint32_t a = (argb >> 24) & 0xFFu;
+    if (a == 255u) {
+        uint32_t solid = 0xFF000000u | (argb & 0x00FFFFFFu);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = fb + static_cast<size_t>(y) * fw;
+            for (int x = x0; x < x1; ++x) row[x] = solid;
+        }
+    } else if (a > 0) {
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) blend_px(fb, fw, fh, x, y, argb);
+        }
+    }
+}
+
+inline float sd_round_rect(float px, float py, float rx, float ry, float rw, float rh, float rad) {
+    float cx = rx + rw * 0.5f;
+    float cy = ry + rh * 0.5f;
+    float hx = rw * 0.5f - rad;
+    float hy = rh * 0.5f - rad;
+    float dx = std::fabs(px - cx) - hx;
+    float dy = std::fabs(py - cy) - hy;
+    float out_d = std::hypot(std::max(dx, 0.0f), std::max(dy, 0.0f));
+    float in_d = std::min(std::max(dx, dy), 0.0f);
+    return out_d + in_d - rad;
+}
+
+void draw_rounded_shadow(uint32_t* fb, int fw, int fh,
+    int rx, int ry, int rw, int rh, float radius, int spread, int max_alpha) {
+    constexpr float kOffsetY = 6.0f;
+    int x0 = std::max(0, rx - spread);
+    int y0 = std::max(0, ry - spread + static_cast<int>(kOffsetY));
+    int x1 = std::min(fw, rx + rw + spread);
+    int y1 = std::min(fh, ry + rh + spread + static_cast<int>(kOffsetY) + 2);
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            if (x >= rx + 8 && x < rx + rw - 8 && y >= ry + 8 && y < ry + rh - 8) continue;
+            float d = std::max(0.0f,
+                sd_round_rect(x + 0.5f, y + 0.5f - kOffsetY,
+                static_cast<float>(rx), static_cast<float>(ry),
+                static_cast<float>(rw), static_cast<float>(rh), radius));
+            if (d < static_cast<float>(spread)) {
+                float t = 1.0f - d / static_cast<float>(spread);
+                int a = static_cast<int>(std::lround(max_alpha * t * t));
+                if (a > 0) {
+                    blend_px(fb, fw, fh, x, y, (static_cast<uint32_t>(a) << 24));
+                }
+            }
+        }
+    }
+}
+
+void fill_round_rect_aa(uint32_t* fb, int fw, int fh,
+    int rx, int ry, int rw, int rh, float radius,
+    uint32_t fill_argb, uint32_t border_argb, float border_w = 1.0f) {
+    int x0 = std::max(0, rx - 1);
+    int y0 = std::max(0, ry - 1);
+    int x1 = std::min(fw, rx + rw + 1);
+    int y1 = std::min(fh, ry + rh + 1);
+    uint32_t fill_a = (fill_argb >> 24) & 0xFFu;
+    uint32_t border_a = (border_argb >> 24) & 0xFFu;
+
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            float d = sd_round_rect(x + 0.5f, y + 0.5f,
+                static_cast<float>(rx), static_cast<float>(ry),
+                static_cast<float>(rw), static_cast<float>(rh), radius);
+            if (d < 0.5f) {
+                float outer_cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (border_w > 0.0f && border_a > 0 && d > -border_w - 0.5f) {
+                    float inner_cov = std::clamp(-border_w + 0.5f - d, 0.0f, 1.0f);
+                    if (inner_cov > 0.0f && fill_a > 0) {
+                        uint32_t fa = static_cast<uint32_t>(std::lround(fill_a * inner_cov));
+                        blend_px(fb, fw, fh, x, y, (fa << 24) | (fill_argb & 0x00FFFFFFu));
+                    }
+                    float b_cov = std::max(0.0f, outer_cov - inner_cov);
+                    if (b_cov > 0.0f) {
+                        uint32_t ba = static_cast<uint32_t>(std::lround(border_a * b_cov));
+                        blend_px(fb, fw, fh, x, y, (ba << 24) | (border_argb & 0x00FFFFFFu));
+                    }
+                } else if (fill_a > 0) {
+                    uint32_t fa = static_cast<uint32_t>(std::lround(fill_a * outer_cov));
+                    blend_px(fb, fw, fh, x, y, (fa << 24) | (fill_argb & 0x00FFFFFFu));
+                }
+            }
+        }
+    }
+}
+
+void blit_rgba_image(uint32_t* fb, int fw, int fh, int dx, int dy, const RgbaImage& img) {
+    if (img.width <= 0 || img.height <= 0) return;
+    for (int y = 0; y < img.height; ++y) {
+        const uint32_t* srow = img.pixels.data() + static_cast<size_t>(y) * img.width;
+        for (int x = 0; x < img.width; ++x) {
+            blend_px(fb, fw, fh, dx + x, dy + y, srow[x]);
+        }
+    }
+}
+
+std::string reg_value_to_utf8(const RegistryValue& rv) {
+    if ((rv.type == 1 || rv.type == 2) && rv.data.size() >= 2) {
+        size_t chars = rv.data.size() / 2;
+        UNICODE_STRING us{};
+        us.Length = static_cast<USHORT>(chars * 2);
+        us.MaximumLength = us.Length;
+        us.Buffer = reinterpret_cast<uint64_t>(rv.data.data());
+        std::string s = NtVfs::utf16_to_utf8(us);
+        while (!s.empty() && s.back() == '\0') s.pop_back();
+        return s;
+    }
+    return {};
+}
+
+std::string strip_mui_placeholders(std::string s) {
+    for (const char* tok : {"%1", "%2", "%3"}) {
+        size_t pos = 0;
+        while ((pos = s.find(tok, pos)) != std::string::npos) {
+            s.erase(pos, 2);
+        }
+    }
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    return s;
+}
+}
+
+void Win32Window::ensure_canvas() {
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
+    size_t target = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (client_canvas.size() != target) {
+        client_canvas.assign(target, 0x00000000u);
+    }
+}
+
+void GdiObject::sync_from_dib() {
+    if (type != 5 || dib_bits_va == 0 || width <= 0 || height <= 0) return;
+    size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (pixels.size() != total) pixels.assign(total, 0xFF000000u);
+
+    const auto* src_bytes = reinterpret_cast<const uint8_t*>(dib_bits_va);
+    if (dib_bpp == 32) {
+        for (int y = 0; y < height; ++y) {
+            int sy = dib_top_down ? y : (height - 1 - y);
+            const auto* srow = reinterpret_cast<const uint32_t*>(src_bytes + static_cast<size_t>(sy) * width * 4);
+            uint32_t* drow = pixels.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) {
+                uint32_t v = srow[x];
+                uint32_t a = (v >> 24) & 0xFFu;
+                drow[x] = (a != 0) ? v : (0xFF000000u | (v & 0x00FFFFFFu));
+            }
+        }
+    } else if (dib_bpp == 24) {
+        size_t stride = ((static_cast<size_t>(width) * 3 + 3) & ~3ULL);
+        for (int y = 0; y < height; ++y) {
+            int sy = dib_top_down ? y : (height - 1 - y);
+            const uint8_t* srow = src_bytes + static_cast<size_t>(sy) * stride;
+            uint32_t* drow = pixels.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) {
+                uint8_t b = srow[x * 3 + 0];
+                uint8_t g = srow[x * 3 + 1];
+                uint8_t r = srow[x * 3 + 2];
+                drow[x] = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
+                    (static_cast<uint32_t>(g) << 8) | b;
+            }
+        }
+    }
+}
+
+Win32kState& Win32kState::instance() {
+    static Win32kState st;
+    return st;
+}
+
+void Win32kState::ensure_initialized() {
+    if (initialized_) return;
+    initialized_ = true;
+
+    constexpr size_t kSharedWin32kSize = 512 * 1024;
+    void* mem = mmap_win_va(kSharedWin32kSize, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+    if (mem == MAP_FAILED) {
+        std::fprintf(stderr, "[ntkernel][WIN32K][ERROR] Failed to allocate shared Win32k region\n");
+        return;
+    }
+    std::memset(mem, 0, kSharedWin32kSize);
+
+    auto base = reinterpret_cast<uint64_t>(mem);
+    server_info_addr_ = base;
+    handle_table_addr_ = base + 0x8000;
+    disp_info_addr_ = base + 0x28000;
+    desktop_heap_addr_ = base + 0x30000;
+
+    // win11 24h2 offsets, don't ask
+    auto* si = reinterpret_cast<uint8_t*>(server_info_addr_);
+    uint32_t srv_flags = 0;
+    uint64_t c_handles = 4096;
+    std::memcpy(si + 0x00, &srv_flags, 4);
+    std::memcpy(si + 0x08, &c_handles, 8);
+    for (uint16_t i = 0; i < 25; ++i) {
+        uint16_t atom = static_cast<uint16_t>(0xC080u + i);
+        std::memcpy(si + 0x364 + i * 2, &atom, 2);
+    }
+    int32_t cx_char = 8, cy_char = 16, dpi_96 = 96;
+    std::memcpy(si + 0x1450 + 0x00, &dpi_96, 4);
+    std::memcpy(si + 0x1450 + 0x20, &cx_char, 4);
+    std::memcpy(si + 0x1450 + 0x24, &cy_char, 4);
+
+    auto* di = reinterpret_cast<uint8_t*>(disp_info_addr_);
+    uint64_t primary_mon_addr = disp_info_addr_ + 0x200;
+    std::memcpy(di + 0x08, &primary_mon_addr, 8);
+    uint32_t c_monitors = 1;
+    std::memcpy(di + 0x58, &c_monitors, 4);
+
+    auto* mon = reinterpret_cast<uint8_t*>(primary_mon_addr);
+    uint64_t hmon = 0x10001ULL;
+    uint32_t mon_flags = 1;
+    int32_t rc_mon[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_)};
+    int32_t rc_work[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_ - 40)};
+    uint16_t dpi = 96;
+    std::memcpy(mon + 0x00, &hmon, 8);
+    std::memcpy(mon + 0x18, &mon_flags, 4);
+    std::memcpy(mon + 0x1C, rc_mon, 16);
+    std::memcpy(mon + 0x2C, rc_work, 16);
+    std::memcpy(mon + 0x3C, &dpi, 2);
+
+    constexpr size_t kGdiSharedSize = 2 * 1024 * 1024;
+    void* gdi_mem = mmap_win_va(kGdiSharedSize, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+    if (gdi_mem != MAP_FAILED) {
+        std::memset(gdi_mem, 0, kGdiSharedSize);
+        gdi_shared_table_addr_ = reinterpret_cast<uint64_t>(gdi_mem);
+    }
+
+    auto make_stock_brush = [&](int idx, uint32_t argb) {
+        GdiObject b{};
+        b.type = 0x10;
+        b.color = argb;
+        stock_objects_[idx] = create_gdi_object(b);
+    };
+    make_stock_brush(0, 0xFFFFFFFFu);
+    make_stock_brush(1, 0xFFC0C0C0u);
+    make_stock_brush(2, 0xFF808080u);
+    make_stock_brush(3, 0xFF404040u);
+    make_stock_brush(4, 0xFF000000u);
+    make_stock_brush(5, 0x00000000u);
+    make_stock_brush(18, 0xFFFFFFFFu);
+
+    auto make_stock_pen = [&](int idx, uint32_t argb) {
+        GdiObject p{};
+        p.type = 0x30;
+        p.color = argb;
+        stock_objects_[idx] = create_gdi_object(p);
+    };
+    make_stock_pen(6, 0xFFFFFFFFu);
+    make_stock_pen(7, 0xFF000000u);
+    make_stock_pen(8, 0x00000000u);
+    make_stock_pen(19, 0xFF000000u);
+
+    for (int fi : {10, 11, 12, 13, 14, 16, 17}) {
+        GdiObject fn{};
+        fn.type = 0x0A;
+        fn.font_name = "Segoe UI";
+        fn.font_height = 14;
+        stock_objects_[fi] = create_gdi_object(fn);
+    }
+
+    if (gdi_shared_table_addr_ != 0) {
+        auto* stock_mem = reinterpret_cast<uint64_t*>(gdi_shared_table_addr_ + 0x180000ULL);
+        for (int i = 0; i < 22; ++i) {
+            stock_mem[i] = stock_objects_[i];
+        }
+    }
+
+    fb_.assign(static_cast<size_t>(fb_width_) * fb_height_, 0xFF0E213Bu);
+    PanthorDrmBackend::instance().allocate_scanout_bo(fb_width_, fb_height_);
+    load_branding_assets();
+    FontEngine::instance().init(NtVfs::instance().root(), custom_font_);
+
+    std::fprintf(stderr,
+        "[ntkernel][WIN32K] Initialized shared Win32k state (psi=0x%llx aheList=0x%llx disp=0x%llx %ux%u)\n",
+        static_cast<unsigned long long>(server_info_addr_),
+        static_cast<unsigned long long>(handle_table_addr_),
+        static_cast<unsigned long long>(disp_info_addr_),
+        fb_width_, fb_height_);
+}
+
+void Win32kState::load_branding_assets() {
+    if (branding_loaded_) return;
+    branding_loaded_ = true;
+
+    branding_tokens_["%MICROSOFT_COMPANYNAME%"] = "Microsoft";
+    branding_tokens_["%WINDOWS_GENERIC%"] = "Windows";
+    branding_tokens_["%WINDOWS_SHORT%"] = "Windows 11";
+    branding_tokens_["%WINDOWS_LONG%"] = "Windows 11";
+    branding_tokens_["%WINDOWS_COPYRIGHT%"] = "Copyright (c) Microsoft Corporation.";
+
+    std::string basebrd_path;
+    if (NtVfs::instance().resolve_nt_path("C:\\Windows\\Branding\\Basebrd\\basebrd.dll", basebrd_path)) {
+        std::vector<uint8_t> png_bytes;
+        if (extract_pe_resource(basebrd_path, "IMAGE", 0, 123, png_bytes)) {
+            if (decode_png_rgba(png_bytes.data(), png_bytes.size(), banner_logo_)) {
+                std::fprintf(stderr,
+                    "[ntkernel][WIN32K] Loaded Windows branding logo from basebrd.dll (%dx%d RGBA)\n",
+                    banner_logo_.width, banner_logo_.height);
+            }
+        }
+    }
+
+    std::string edition_id;
+    uint32_t hive_id = 0, key_cell = 0;
+    if (RegistryManager::instance().open_key(
+        0, 0, "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion",
+        hive_id, key_cell)) {
+        RegistryValue rv{};
+        if (RegistryManager::instance().query_value(hive_id, key_cell, "EditionID", rv)) {
+            edition_id = reg_value_to_utf8(rv);
+        }
+    }
+
+    std::string mui_path;
+    if (NtVfs::instance().resolve_nt_path("C:\\Windows\\Branding\\Basebrd\\zh-CN\\basebrd.dll.mui", mui_path) ||
+        NtVfs::instance().resolve_nt_path("C:\\Windows\\Branding\\Basebrd\\en-US\\basebrd.dll.mui", mui_path)) {
+        std::unordered_map<uint32_t, std::string> strs;
+        if (extract_pe_string_table(mui_path, strs)) {
+            if (strs.count(14)) branding_tokens_["%WINDOWS_COPYRIGHT%"] = strs[14];
+            if (strs.count(15)) branding_tokens_["%MICROSOFT_COMPANYNAME%"] = strs[15];
+            if (strs.count(12)) branding_tokens_["%WINDOWS_GENERIC%"] = strip_mui_placeholders(strs[12]);
+            if (strs.count(13)) branding_tokens_["%WINDOWS_SHORT%"] = strip_mui_placeholders(strs[13]);
+
+            uint32_t long_id = 332;
+            if (edition_id.find("Enterprise") != std::string::npos) long_id = 314;
+            else if (edition_id == "Core" || edition_id.find("Home") != std::string::npos) long_id = 272;
+
+            if (strs.count(long_id)) {
+                branding_tokens_["%WINDOWS_LONG%"] = strip_mui_placeholders(strs[long_id]);
+            } else if (strs.count(332)) {
+                branding_tokens_["%WINDOWS_LONG%"] = strip_mui_placeholders(strs[332]);
+            }
+        }
+    }
+}
+
+std::string Win32kState::expand_branding_tokens(const std::string& text) {
+    if (text.find('%') == std::string::npos) return text;
+    if (!branding_loaded_) load_branding_assets();
+    if (text.rfind("%WINDOWS_COPYRIGHT%", 0) == 0) {
+        return branding_tokens_["%WINDOWS_COPYRIGHT%"];
+    }
+    if (text.rfind("%MICROSOFT_COMPANYNAME% %WINDOWS_GENERIC%", 0) == 0) {
+        return branding_tokens_["%MICROSOFT_COMPANYNAME%"] + " " + branding_tokens_["%WINDOWS_GENERIC%"];
+    }
+    std::string out = text;
+    for (const auto& [tok, val] : branding_tokens_) {
+        size_t pos = 0;
+        while ((pos = out.find(tok, pos)) != std::string::npos) {
+            out.replace(pos, tok.size(), val);
+            pos += val.size();
+        }
+    }
+    return out;
+}
+
+void Win32kState::fill_shared_info(void* shared_info_buf, size_t len) {
+    ensure_initialized();
+    if (!shared_info_buf || len < 0x20) return;
+    auto* out = reinterpret_cast<uint8_t*>(shared_info_buf);
+    std::memset(out, 0, len);
+    uint64_t he_entry_size = 32;
+    uint64_t zero = 0;
+    std::memcpy(out + 0x00, &server_info_addr_, 8);
+    std::memcpy(out + 0x08, &handle_table_addr_, 8);
+    std::memcpy(out + 0x10, &he_entry_size, 8);
+    std::memcpy(out + 0x18, &disp_info_addr_, 8);
+    std::memcpy(out + 0x20, &zero, 8);
+}
+
+void Win32kState::fill_user_connect_info(void* user_connect_buf, size_t len) {
+    ensure_initialized();
+    if (!user_connect_buf || len < 0x28) return;
+    auto* out = reinterpret_cast<uint8_t*>(user_connect_buf);
+    fill_shared_info(out + 0x08, len - 0x08);
+}
+
+uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
+    ensure_initialized();
+    uint32_t slot = next_hwnd_slot_++;
+    uint64_t hwnd = (1ULL << 16) | slot;
+
+    Win32Window w = spec;
+    w.hwnd = hwnd;
+    w.title = expand_branding_tokens(spec.title);
+
+    if (slot < 512 && desktop_heap_addr_ != 0) {
+        w.wnd_struct = desktop_heap_addr_ + static_cast<uint64_t>(slot) * 512ULL;
+        auto* ws = reinterpret_cast<uint8_t*>(w.wnd_struct);
+        std::memset(ws, 0, 512);
+
+        std::memcpy(ws + 0x00, &hwnd, 8);
+        std::memcpy(ws + 0x08, &w.wnd_struct, 8);
+        std::memcpy(ws + 0x10, &pti, 8);
+        std::memcpy(ws + 0x18, &w.ex_style, 4);
+        std::memcpy(ws + 0x1C, &w.style, 4);
+        if (w.class_name == "#32770") {
+            uint16_t fnid_dialog = 0x02A4;
+            std::memcpy(ws + 0x2A, &fnid_dialog, 2);
+        }
+        int32_t rc[4] = {w.x, w.y, w.x + w.w, w.y + w.h};
+        std::memcpy(ws + 0x58, rc, 16);
+        std::memcpy(ws + 0x68, rc, 16);
+
+        uint64_t cls_ptr = w.wnd_struct + 0x1E0;
+        uint64_t extra_ptr = w.wnd_struct + 0x160;
+        uint64_t dlg_ptr = w.wnd_struct + 0x1A0;
+        std::memcpy(ws + 0x080, &cls_ptr, 8);
+        std::memcpy(ws + 0x128, &extra_ptr, 8);
+        std::memcpy(ws + 0x168, &dlg_ptr, 8);
+        std::memcpy(ws + 0x140, &w.menu_or_id, 8);
+
+        if (w.parent != 0) {
+            auto pit = windows_.find(w.parent);
+            if (pit != windows_.end() && pit->second.wnd_struct != 0) {
+                uint64_t parent_wnd = pit->second.wnd_struct;
+                std::memcpy(ws + 0x30, &parent_wnd, 8);
+                auto* pws = reinterpret_cast<uint8_t*>(parent_wnd);
+                uint64_t first_child = 0;
+                std::memcpy(&first_child, pws + 0x38, 8);
+                if (first_child == 0) {
+                    std::memcpy(pws + 0x38, &w.wnd_struct, 8);
+                } else {
+                    uint64_t cur = first_child;
+                    for (int guard = 0; guard < 256; ++guard) {
+                        uint64_t nxt = 0;
+                        std::memcpy(&nxt, reinterpret_cast<uint8_t*>(cur) + 0x48, 8);
+                        if (nxt == 0) {
+                            std::memcpy(reinterpret_cast<uint8_t*>(cur) + 0x48, &w.wnd_struct, 8);
+                            break;
+                        }
+                        cur = nxt;
+                    }
+                }
+            }
+        }
+
+        auto* he = reinterpret_cast<uint8_t*>(handle_table_addr_ + static_cast<uint64_t>(slot) * 32ULL);
+        std::memset(he, 0, 32);
+        std::memcpy(he + 0x00, &w.wnd_struct, 8);
+        std::memcpy(he + 0x08, &pti, 8);
+        std::memcpy(he + 0x10, &desktop_heap_addr_, 8);
+        he[0x18] = 1;
+        uint16_t uniq = 1;
+        std::memcpy(he + 0x1A, &uniq, 2);
+
+        auto* desk_info = reinterpret_cast<uint8_t*>(disp_info_addr_ + 0x1800);
+        std::memcpy(desk_info + 0x00, &desktop_heap_addr_, 8);
+    }
+
+    windows_[hwnd] = std::move(w);
+    window_order_.push_back(hwnd);
+    return hwnd;
+}
+
+Win32Window* Win32kState::get_window(uint64_t hwnd) {
+    auto it = windows_.find(hwnd);
+    return (it != windows_.end()) ? &it->second : nullptr;
+}
+
+bool Win32kState::has_visible_windows() const {
+    for (uint64_t h : window_order_) {
+        auto it = windows_.find(h);
+        if (it != windows_.end() && it->second.parent == 0 && it->second.visible) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
+    ensure_initialized();
+    uint32_t slot = next_gdi_slot_++;
+    uint64_t handle = (static_cast<uint64_t>(spec.type & 0x7Fu) << 16) | (1ULL << 24) | (slot & 0xFFFFu);
+    GdiObject obj = spec;
+    obj.handle = handle;
+    gdi_objects_[handle] = std::move(obj);
+
+    if (gdi_shared_table_addr_ != 0 && slot < 65536) {
+        auto* ent = reinterpret_cast<uint8_t*>(gdi_shared_table_addr_ + static_cast<uint64_t>(slot) * 24ULL);
+        std::memset(ent, 0, 24);
+        uint16_t pid = 1;
+        uint16_t upper = static_cast<uint16_t>((handle >> 16) & 0xFFFFu);
+        std::memcpy(ent + 0x08, &pid, 2);
+        std::memcpy(ent + 0x0C, &upper, 2);
+        ent[0x0E] = static_cast<uint8_t>(spec.type);
+    }
+    return handle;
+}
+
+uint64_t Win32kState::get_stock_object(int index) {
+    ensure_initialized();
+    if (index >= 0 && index < 32 && stock_objects_[index] != 0) {
+        return stock_objects_[index];
+    }
+    return stock_objects_[0];
+}
+
+GdiObject* Win32kState::get_gdi_object(uint64_t h) {
+    if ((h & 0x80000000ULL) != 0 && (h & 0x7FFFFFFFULL) < 32) {
+        h = get_stock_object(static_cast<int>(h & 0x1FULL));
+    }
+    auto it = gdi_objects_.find(h);
+    return (it != gdi_objects_.end()) ? &it->second : nullptr;
+}
+
+void Win32kState::composite_desktop() {
+    ensure_initialized();
+    FontEngine::instance().init(NtVfs::instance().root(), custom_font_);
+
+    const int fw = static_cast<int>(fb_width_);
+    const int fh = static_cast<int>(fb_height_);
+    const int work_h = fh - 44;
+    if (fb_.size() != static_cast<size_t>(fw) * fh) {
+        fb_.assign(static_cast<size_t>(fw) * fh, 0xFF0E213Bu);
+    }
+    uint32_t* fb = fb_.data();
+
+    for (int y = 0; y < fh; ++y) {
+        float ny = static_cast<float>(y) / static_cast<float>(fh);
+        uint32_t* row = fb + static_cast<size_t>(y) * fw;
+        for (int x = 0; x < fw; ++x) {
+            float nx = static_cast<float>(x) / static_cast<float>(fw);
+            float dx1 = nx - 0.56f, dy1 = ny - 0.44f;
+            float g1 = std::exp(-(dx1 * dx1 * 5.2f + dy1 * dy1 * 6.5f));
+            float dx2 = nx - 0.36f, dy2 = ny - 0.62f;
+            float g2 = std::exp(-(dx2 * dx2 * 7.5f + dy2 * dy2 * 7.5f));
+
+            float r = 10.0f + 16.0f * (1.0f - ny) + 28.0f * g1 + 18.0f * g2;
+            float g = 26.0f + 36.0f * (1.0f - ny * 0.6f) + 92.0f * g1 + 54.0f * g2;
+            float b = 56.0f + 58.0f * (1.0f - ny * 0.4f) + 158.0f * g1 + 115.0f * g2;
+            row[x] = pack_rgb(static_cast<int>(r), static_cast<int>(g), static_cast<int>(b));
+        }
+    }
+
+    std::string active_app_title;
+    for (uint64_t top_hwnd : window_order_) {
+        auto tit = windows_.find(top_hwnd);
+        if (tit == windows_.end()) continue;
+        const Win32Window& win = tit->second;
+        if (win.parent != 0 || !win.visible) continue;
+        active_app_title = win.title;
+
+        int banner_pad = 0;
+        bool draw_about_banner = false;
+        if (win.class_name == "#32770" && banner_logo_.width > 0) {
+            for (uint64_t ch_id : window_order_) {
+                const auto* ch = get_window(ch_id);
+                if (ch && ch->parent == win.hwnd && ch->menu_or_id == 13095) {
+                    if (!ch->visible && ch->y < 50) {
+                        banner_pad = 82;
+                        draw_about_banner = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
+        const int title_h = has_caption ? 34 : 0;
+        const int client_w = std::max(120, win.w);
+        const int client_h = std::max(60, win.h + banner_pad);
+        const int outer_w = client_w;
+        const int outer_h = title_h + client_h;
+
+        int outer_x = win.x;
+        int outer_y = win.y;
+        if (win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
+            outer_x = std::max(24, (fw - outer_w) / 2);
+            outer_y = std::max(24, (work_h - outer_h) / 2);
+        }
+
+        draw_rounded_shadow(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 8.0f, 24, 120);
+        fill_round_rect_aa(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 8.0f,
+            0xFFF5F5F5u, 0x55000000u, 1.0f);
+
+        if (has_caption) {
+            fill_round_rect_aa(fb, fw, fh, outer_x + 1, outer_y + 1, outer_w - 2, title_h + 6, 7.0f,
+                0xFFEFEFEFu, 0x00000000u, 0.0f);
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h, outer_w - 2, 10, 0xFFF5F5F5u);
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h - 1, outer_w - 2, 1, 0xFFE3E3E3u);
+
+            if (!win.title.empty()) {
+                FontEngine::instance().draw_text_line(
+                    fb, fw, fh, outer_x + 16, outer_y + 9, win.title, 14, 0xFF1A1A1Au);
+            }
+
+            int btn_right = outer_x + outer_w - 24;
+            int btn_cy = outer_y + title_h / 2;
+            for (int i = -4; i <= 4; ++i) {
+                blend_px(fb, fw, fh, btn_right + i, btn_cy + i, 0xDD1F1F1Fu);
+                blend_px(fb, fw, fh, btn_right + i, btn_cy - i, 0xDD1F1F1Fu);
+                blend_px(fb, fw, fh, btn_right + i + 1, btn_cy + i, 0x551F1F1Fu);
+                blend_px(fb, fw, fh, btn_right + i + 1, btn_cy - i, 0x551F1F1Fu);
+            }
+
+            if (win.style & 0x00010000u) {
+                int mx = btn_right - 46;
+                fill_rect_alpha(fb, fw, fh, mx - 5, btn_cy - 5, 10, 1, 0xCC1F1F1Fu);
+                fill_rect_alpha(fb, fw, fh, mx - 5, btn_cy + 4, 10, 1, 0xCC1F1F1Fu);
+                fill_rect_alpha(fb, fw, fh, mx - 5, btn_cy - 5, 1, 10, 0xCC1F1F1Fu);
+                fill_rect_alpha(fb, fw, fh, mx + 4, btn_cy - 5, 1, 10, 0xCC1F1F1Fu);
+            }
+            if (win.style & 0x00020000u) {
+                int nx = btn_right - 92;
+                fill_rect_alpha(fb, fw, fh, nx - 5, btn_cy, 10, 1, 0xCC1F1F1Fu);
+            }
+        }
+
+        const int client_x = outer_x;
+        const int client_y = outer_y + title_h;
+
+        if (!win.client_canvas.empty() && win.w > 0 && win.h > 0) {
+            int max_cy = std::min(win.h, client_h);
+            int max_cx = std::min(win.w, client_w);
+            for (int cy = 0; cy < max_cy; ++cy) {
+                const uint32_t* srow = win.client_canvas.data() + static_cast<size_t>(cy) * win.w;
+                for (int cx = 0; cx < max_cx; ++cx) {
+                    uint32_t px = srow[cx];
+                    if ((px >> 24) != 0) {
+                        blend_px(fb, fw, fh, client_x + cx, client_y + cy, px);
+                    }
+                }
+            }
+        }
+
+        if (draw_about_banner) {
+            int logo_x = client_x + (client_w - banner_logo_.width) / 2;
+            int logo_y = client_y + 12;
+            blit_rgba_image(fb, fw, fh, logo_x, logo_y, banner_logo_);
+
+            int sep_x = client_x + 20;
+            int sep_y = client_y + 12 + banner_logo_.height + 10;
+            int sep_w = client_w - 40;
+            fill_rect_alpha(fb, fw, fh, sep_x, sep_y, sep_w, 1, 0xFFD6D6D6u);
+            fill_rect_alpha(fb, fw, fh, sep_x, sep_y + 1, sep_w, 1, 0xFFFFFFFFu);
+        }
+
+        for (uint64_t ch_hwnd : window_order_) {
+            const auto* ch = get_window(ch_hwnd);
+            if (!ch || ch->parent != win.hwnd || !ch->visible) continue;
+
+            int cx = client_x + ch->x;
+            int cy = client_y + ch->y + banner_pad;
+            int cw = ch->w;
+            int ch_h = ch->h;
+
+            if (!ch->client_canvas.empty() && cw > 0 && ch_h > 0) {
+                for (int py = 0; py < ch_h; ++py) {
+                    const uint32_t* srow = ch->client_canvas.data() + static_cast<size_t>(py) * cw;
+                    for (int px = 0; px < cw; ++px) {
+                        if ((srow[px] >> 24) != 0) {
+                            blend_px(fb, fw, fh, cx + px, cy + py, srow[px]);
+                        }
+                    }
+                }
+            }
+
+            if (ch->class_name == "Static") {
+                uint32_t st_type = ch->style & 0x1Fu;
+                if (st_type == 0x10u) {
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, 1, 0xFFD6D6D6u);
+                    fill_rect_alpha(fb, fw, fh, cx, cy + 1, cw, 1, 0xFFFFFFFFu);
+                } else if (st_type != 0x03u && st_type != 0x0Eu && !ch->title.empty()) {
+                    if (st_type == 0x0Cu || ch_h <= 24) {
+                        FontEngine::instance().draw_text_line(
+                            fb, fw, fh, cx, cy + 1, ch->title, 14, 0xFF1A1A1Au);
+                    } else {
+                        FontEngine::instance().draw_text_wrapped(
+                            fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF1A1A1Au, false);
+                    }
+                }
+            } else if (ch->class_name == "SysLink") {
+                if (!ch->title.empty()) {
+                    FontEngine::instance().draw_text_wrapped(
+                        fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF1A1A1Au, true, 0xFF0067C0u);
+                }
+            } else if (ch->class_name == "Button") {
+                bool is_def = (ch->style & 0x0Fu) == 0x01u;
+                uint32_t fill_col = 0xFFFFFFFFu;
+                uint32_t border_col = is_def ? 0xFF0067C0u : 0xFFC8C8C8u;
+                float border_th = is_def ? 1.8f : 1.0f;
+                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.5f,
+                    fill_col, border_col, border_th);
+                if (!ch->title.empty()) {
+                    int tw = FontEngine::instance().measure_text_width(ch->title, 14);
+                    int tx = cx + std::max(4, (cw - tw) / 2);
+                    int ty = cy + std::max(2, (ch_h - 15) / 2);
+                    FontEngine::instance().draw_text_line(
+                        fb, fw, fh, tx, ty, ch->title, 14, 0xFF141414u);
+                }
+            } else if (ch->class_name == "Edit") {
+                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
+                    0xFFFFFFFFu, 0xFFD0D0D0u, 1.0f);
+                fill_rect_alpha(fb, fw, fh, cx + 2, cy + ch_h - 2, cw - 4, 2, 0xFF0067C0u);
+                if (!ch->title.empty()) {
+                    FontEngine::instance().draw_text_line(
+                        fb, fw, fh, cx + 8, cy + std::max(2, (ch_h - 15) / 2),
+                        ch->title, 14, 0xFF141414u);
+                }
+            }
+        }
+    }
+
+    const int tb_y = work_h;
+    fill_rect_alpha(fb, fw, fh, 0, tb_y, fw, 44, 0xDC111927u);
+    fill_rect_alpha(fb, fw, fh, 0, tb_y, fw, 1, 0x44FFFFFFu);
+
+    int start_x = fw / 2 - 28;
+    int start_y = tb_y + 11;
+    fill_round_rect_aa(fb, fw, fh, start_x, start_y, 10, 10, 1.8f, 0xFF38BDF8u, 0, 0.0f);
+    fill_round_rect_aa(fb, fw, fh, start_x + 12, start_y, 10, 10, 1.8f, 0xFF0EA5E9u, 0, 0.0f);
+    fill_round_rect_aa(fb, fw, fh, start_x, start_y + 12, 10, 10, 1.8f, 0xFF0EA5E9u, 0, 0.0f);
+    fill_round_rect_aa(fb, fw, fh, start_x + 12, start_y + 12, 10, 10, 1.8f, 0xFF0284C7u, 0, 0.0f);
+
+    if (!active_app_title.empty()) {
+        int app_x = start_x + 40;
+        fill_round_rect_aa(fb, fw, fh, app_x - 6, tb_y + 5, 34, 34, 5.0f, 0x26FFFFFFu, 0, 0.0f);
+        fill_round_rect_aa(fb, fw, fh, app_x, tb_y + 11, 22, 18, 3.0f, 0xFFF8FAFCu, 0xFF0284C7u, 1.5f);
+        fill_rect_alpha(fb, fw, fh, app_x + 2, tb_y + 13, 18, 4, 0xFF0078D4u);
+        fill_round_rect_aa(fb, fw, fh, app_x + 3, tb_y + 36, 16, 3, 1.5f, 0xFF38BDF8u, 0, 0.0f);
+    }
+
+    const auto& gst = PanthorDrmBackend::instance().stats();
+    if (gst.available) {
+        FontEngine::instance().draw_text_line(fb, fw, fh, fw - 208, tb_y + 15, "Mali-G610 · ARM64", 12, 0xEE7DD3FCu);
+    } else {
+        FontEngine::instance().draw_text_line(fb, fw, fh, fw - 154, tb_y + 15, "ARM64", 12, 0xCC94A3B8u);
+    }
+    FontEngine::instance().draw_text_line(fb, fw, fh, fw - 88, tb_y + 7, "14:45", 12, 0xFFE2E8F0u);
+    FontEngine::instance().draw_text_line(fb, fw, fh, fw - 98, tb_y + 23, "2026/12/14", 11, 0xFFCBD5E1u);
+
+    PanthorDrmBackend::instance().upload_frame(fb_.data(), fb_.size() * sizeof(uint32_t));
+}
+
+bool Win32kState::dump_ppm(const std::string& path) {
+    composite_desktop();
+    if (fb_.empty()) return false;
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f << "P6\n" << fb_width_ << " " << fb_height_ << "\n255\n";
+    std::vector<uint8_t> row(static_cast<size_t>(fb_width_) * 3);
+    for (uint32_t y = 0; y < fb_height_; ++y) {
+        const uint32_t* src = fb_.data() + static_cast<size_t>(y) * fb_width_;
+        for (uint32_t x = 0; x < fb_width_; ++x) {
+            uint32_t px = src[x];
+            row[x * 3 + 0] = static_cast<uint8_t>((px >> 16) & 0xFF);
+            row[x * 3 + 1] = static_cast<uint8_t>((px >> 8) & 0xFF);
+            row[x * 3 + 2] = static_cast<uint8_t>(px & 0xFF);
+        }
+        f.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+    }
+    return f.good();
+}
+
+bool Win32kState::dump_bmp(const std::string& path) {
+    composite_desktop();
+    if (fb_.empty()) return false;
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    uint32_t img_bytes = fb_width_ * fb_height_ * 4u;
+    uint32_t file_size = 54u + img_bytes;
+
+    uint8_t hdr[54] = {0};
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    std::memcpy(hdr + 2, &file_size, 4);
+    uint32_t pixel_off = 54;
+    std::memcpy(hdr + 10, &pixel_off, 4);
+    uint32_t dib_size = 40;
+    std::memcpy(hdr + 14, &dib_size, 4);
+    int32_t w = static_cast<int32_t>(fb_width_);
+    int32_t h = -static_cast<int32_t>(fb_height_);
+    uint16_t planes = 1;
+    uint16_t bpp = 32;
+    std::memcpy(hdr + 18, &w, 4);
+    std::memcpy(hdr + 22, &h, 4);
+    std::memcpy(hdr + 26, &planes, 2);
+    std::memcpy(hdr + 28, &bpp, 2);
+    std::memcpy(hdr + 34, &img_bytes, 4);
+
+    f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    f.write(reinterpret_cast<const char*>(fb_.data()), static_cast<std::streamsize>(img_bytes));
+    return f.good();
+}
+
+bool Win32kState::present_fbdev(const std::string& dev_path) {
+    composite_desktop();
+    int fd = ::open(dev_path.c_str(), O_RDWR);
+    if (fd < 0) {
+        std::fprintf(stderr, "[ntkernel][WIN32K][WARN] Cannot open fbdev '%s'\n", dev_path.c_str());
+        return false;
+    }
+
+    fb_var_screeninfo vinfo{};
+    fb_fix_screeninfo finfo{};
+    if (::ioctl(fd, FBIOGET_FSCREENINFO, &finfo) < 0 ||
+        ::ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) < 0) {
+        ::close(fd);
+        return false;
+    }
+
+    size_t map_len = finfo.smem_len;
+    void* mem = ::mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+        ::close(fd);
+        return false;
+    }
+
+    auto* dst_base = static_cast<uint8_t*>(mem);
+    uint32_t copy_w = std::min<uint32_t>(fb_width_, vinfo.xres);
+    uint32_t copy_h = std::min<uint32_t>(fb_height_, vinfo.yres);
+
+    for (uint32_t y = 0; y < copy_h; ++y) {
+        const uint32_t* src_row = fb_.data() + static_cast<size_t>(y) * fb_width_;
+        uint8_t* dst_row = dst_base + static_cast<size_t>(y + vinfo.yoffset) * finfo.line_length;
+        if (vinfo.bits_per_pixel == 32) {
+            auto* d32 = reinterpret_cast<uint32_t*>(dst_row) + vinfo.xoffset;
+            for (uint32_t x = 0; x < copy_w; ++x) {
+                uint32_t px = src_row[x];
+                uint32_t r = (px >> 16) & 0xFFu;
+                uint32_t g = (px >> 8) & 0xFFu;
+                uint32_t b = px & 0xFFu;
+                d32[x] = (r << vinfo.red.offset) |
+                    (g << vinfo.green.offset) |
+                        (b << vinfo.blue.offset);
+            }
+        } else if (vinfo.bits_per_pixel == 16) {
+            auto* d16 = reinterpret_cast<uint16_t*>(dst_row) + vinfo.xoffset;
+            for (uint32_t x = 0; x < copy_w; ++x) {
+                uint32_t px = src_row[x];
+                uint16_t r5 = static_cast<uint16_t>((px >> 19) & 0x1Fu);
+                uint16_t g6 = static_cast<uint16_t>((px >> 10) & 0x3Fu);
+                uint16_t b5 = static_cast<uint16_t>((px >> 3) & 0x1Fu);
+                d16[x] = static_cast<uint16_t>((r5 << 11) | (g6 << 5) | b5);
+            }
+        }
+    }
+
+    ::munmap(mem, map_len);
+    ::close(fd);
+    return true;
+}
+
+void Win32kState::flush_configured_outputs() {
+    bool should_log = !visible_frame_flushed_;
+    if (!dump_ppm_path_.empty()) {
+        bool ok = dump_ppm(dump_ppm_path_);
+        if (should_log) {
+            std::fprintf(stderr, "[ntkernel][WIN32K] Presented PPM frame (%ux%u) -> '%s' (%s)\n",
+                fb_width_, fb_height_, dump_ppm_path_.c_str(), ok ? "OK" : "FAILED");
+        }
+    }
+    if (!dump_bmp_path_.empty()) {
+        bool ok = dump_bmp(dump_bmp_path_);
+        if (should_log) {
+            std::fprintf(stderr, "[ntkernel][WIN32K] Presented BMP frame (%ux%u) -> '%s' (%s)\n",
+                fb_width_, fb_height_, dump_bmp_path_.c_str(), ok ? "OK" : "FAILED");
+        }
+    }
+    if (!fbdev_path_.empty()) {
+        bool ok = present_fbdev(fbdev_path_);
+        if (should_log) {
+            std::fprintf(stderr, "[ntkernel][WIN32K] Presented fbdev frame (%ux%u) -> '%s' (%s)\n",
+                fb_width_, fb_height_, fbdev_path_.c_str(), ok ? "OK" : "FAILED");
+        }
+    }
+}
+
+void Win32kState::present_frame() {
+    if (!initialized_ || !has_visible_windows()) return;
+    if (dump_ppm_path_.empty() && dump_bmp_path_.empty() && fbdev_path_.empty()) return;
+    flush_configured_outputs();
+    visible_frame_flushed_ = true;
+}
+
+void Win32kState::present_outputs() {
+    if (outputs_presented_ || !initialized_) return;
+    if (dump_ppm_path_.empty() && dump_bmp_path_.empty() && fbdev_path_.empty()) return;
+    outputs_presented_ = true;
+    if (visible_frame_flushed_ && !has_visible_windows()) {
+        return;
+    }
+    flush_configured_outputs();
+    visible_frame_flushed_ = true;
+}
+}

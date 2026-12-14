@@ -1,5 +1,6 @@
 #include "ntkernel/object.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/win32k.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -50,7 +51,17 @@ NTSTATUS connect_port_common(TrapFrame& tf, bool is_secure) {
 
     if (max_msg_len) *max_msg_len = 0x1000;
 
-    (void)conn_info;
+    if (conn_info && conn_len && *conn_len >= 0x30 && port_name.find("ApiPort") != std::string::npos) {
+        constexpr uint64_t kSrvBase = 0x7F000000ULL;
+        uint64_t shared_base = kSrvBase;
+        uint64_t static_data = kSrvBase + 0x0000ULL;
+        uint64_t srv_pid = 4;
+        uint32_t ok_status = 0;
+        std::memcpy(conn_info + 0x00, &shared_base, 8);
+        std::memcpy(conn_info + 0x08, &static_data, 8);
+        std::memcpy(conn_info + 0x10, &srv_pid, 8);
+        std::memcpy(conn_info + 0x24, &ok_status, 4);
+    }
 
     auto obj = std::make_shared<NtObject>();
     obj->type = NtObjectType::Directory;
@@ -96,12 +107,40 @@ NTSTATUS sys_NtRequestWaitReplyPort(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtAlpcSendWaitReceivePort(TrapFrame& tf) {
-    const auto* send_msg = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
+    auto* send_msg = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
     auto* recv_msg = reinterpret_cast<uint8_t*>(arg_at(tf, 4));
-    if (send_msg && recv_msg && send_msg != recv_msg) {
+
+    if (send_msg) {
+        uint16_t data_len = 0;
         uint16_t total_len = 0;
+        std::memcpy(&data_len, send_msg + 0, 2);
         std::memcpy(&total_len, send_msg + 2, 2);
-        if (total_len > 0 && total_len <= 0x1000) {
+
+        if (total_len >= 0x54) {
+            uint32_t api_num = 0;
+            uint32_t dll_idx = 0;
+            uint64_t conn_ptr = 0;
+            uint32_t conn_len = 0;
+            std::memcpy(&api_num, send_msg + 0x30, 4);
+            std::memcpy(&dll_idx, send_msg + 0x40, 4);
+            std::memcpy(&conn_ptr, send_msg + 0x48, 8);
+            std::memcpy(&conn_len, send_msg + 0x50, 4);
+
+            if (SyscallTable::instance().trace_enabled()) {
+                std::fprintf(stderr,
+                    "    [ALPC] total=0x%x api=0x%x dll_idx=%u conn_ptr=0x%llx conn_len=0x%x\n",
+                    total_len, api_num, dll_idx,
+                    static_cast<unsigned long long>(conn_ptr), conn_len);
+            }
+
+            if (dll_idx == 3 && conn_ptr > 0x10000 && conn_len >= 0x200 && conn_len <= 0x1000) { // usersrv
+                Win32kState::instance().fill_user_connect_info(reinterpret_cast<void*>(conn_ptr), conn_len);
+                uint32_t zero = 0;
+                std::memcpy(send_msg + 0x34, &zero, 4);
+            }
+        }
+
+        if (recv_msg && send_msg != recv_msg && total_len > 0 && total_len <= 0x1000) {
             std::memcpy(recv_msg, send_msg, total_len);
         }
     }

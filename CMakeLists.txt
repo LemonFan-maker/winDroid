@@ -27,6 +27,13 @@ add_executable(ntkernel
     src/syscalls/nt_alpc.cpp
     src/syscalls/nt_sync.cpp
     src/syscalls/nt_system.cpp
+    src/win32k/win32k_core.cpp
+    src/win32k/ttf_font.cpp
+    src/win32k/png_loader.cpp
+    src/win32k/drm_panthor.cpp
+    src/win32k/remote_display.cpp
+    src/win32k/nt_user.cpp
+    src/win32k/nt_gdi.cpp
 )
 
 target_include_directories(ntkernel PRIVATE

@@ -2,6 +2,7 @@
 #include "ntkernel/regf.hpp"
 #include "ntkernel/syscall.hpp"
 
+#include <cstdio>
 #include <cstring>
 
 namespace ntkernel {
@@ -29,7 +30,13 @@ NTSTATUS open_key_common(TrapFrame& tf) {
 
     uint32_t hive_id = 0;
     uint32_t cell = 0;
-    if (!RegistryManager::instance().open_key(parent_hive, parent_cell, path, hive_id, cell)) {
+    bool ok = RegistryManager::instance().open_key(parent_hive, parent_cell, path, hive_id, cell);
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [RegOpen] root=0x%llx '%s' -> %s\n",
+            static_cast<unsigned long long>(oa->RootDirectory),
+            path.c_str(), ok ? "OK" : "NOT_FOUND");
+    }
+    if (!ok) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
@@ -154,6 +161,14 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Key) return STATUS_INVALID_HANDLE;
 
+    if (info_cls == 7) {
+        if (ret_len) *ret_len = 4;
+        if (!buf || buf_len < 4) return STATUS_BUFFER_TOO_SMALL;
+        ULONG tags = 0;
+        std::memcpy(buf, &tags, 4);
+        return STATUS_SUCCESS;
+    }
+
     if (info_cls == 2) {
         std::vector<std::string> subkeys;
         std::vector<RegistryValue> vals;
@@ -228,12 +243,74 @@ NTSTATUS sys_NtEnumerateKey(TrapFrame& tf) {
     return STATUS_INVALID_INFO_CLASS;
 }
 
+NTSTATUS sys_NtSetInformationKey(TrapFrame& /*tf*/) {
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtNotifyChangeKey(TrapFrame& tf) {
+    HANDLE ev = arg_at(tf, 1);
+    return ev ? STATUS_PENDING : STATUS_SUCCESS;
+}
+
+struct KEY_VALUE_ENTRY {
+    PVOID ValueName;
+    ULONG DataLength;
+    ULONG DataOffset;
+    ULONG Type;
+    ULONG Padding;
+};
+
+NTSTATUS sys_NtQueryMultipleValueKey(TrapFrame& tf) {
+    HANDLE h = arg_at(tf, 0);
+    auto* entries = reinterpret_cast<KEY_VALUE_ENTRY*>(arg_at(tf, 1));
+    ULONG entry_cnt = static_cast<ULONG>(arg_at(tf, 2));
+    auto* val_buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    auto* buf_len_io = reinterpret_cast<ULONG*>(arg_at(tf, 4));
+    auto* req_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
+
+    auto obj = ObjectManager::instance().get(h);
+    if (!obj || obj->type != NtObjectType::Key) return STATUS_INVALID_HANDLE;
+    if (!entries || !buf_len_io) return STATUS_INVALID_PARAMETER;
+
+    ULONG cap = *buf_len_io;
+    ULONG cur = 0;
+    bool overflow = false;
+
+    for (ULONG i = 0; i < entry_cnt; ++i) {
+        if (!entries[i].ValueName) return STATUS_INVALID_PARAMETER;
+        const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(entries[i].ValueName);
+        std::string vname = NtVfs::utf16_to_utf8(*ustr);
+        RegistryValue rv{};
+        if (!RegistryManager::instance().query_value(obj->key_hive_id, obj->key_cell_offset, vname, rv)) {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        cur = (cur + 3u) & ~3u;
+        ULONG dlen = static_cast<ULONG>(rv.data.size());
+        entries[i].DataLength = dlen;
+        entries[i].DataOffset = cur;
+        entries[i].Type = rv.type;
+        if (val_buf && cur + dlen <= cap) {
+            if (dlen > 0) std::memcpy(val_buf + cur, rv.data.data(), dlen);
+        } else {
+            overflow = true;
+        }
+        cur += dlen;
+    }
+    if (req_len) *req_len = cur;
+    if (overflow) return STATUS_BUFFER_OVERFLOW;
+    *buf_len_io = cur;
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtQueryMultipleValueKey, 0x0161, sys_NtQueryMultipleValueKey);
 REGISTER_NT_SYSCALL(NtOpenKey, 0x0012, sys_NtOpenKey);
 REGISTER_NT_SYSCALL(NtEnumerateValueKey, 0x0013, sys_NtEnumerateValueKey);
 REGISTER_NT_SYSCALL(NtQueryKey, 0x0016, sys_NtQueryKey);
 REGISTER_NT_SYSCALL(NtQueryValueKey, 0x0017, sys_NtQueryValueKey);
 REGISTER_NT_SYSCALL(NtEnumerateKey, 0x0032, sys_NtEnumerateKey);
 REGISTER_NT_SYSCALL(NtOpenKeyEx, 0x011A, sys_NtOpenKeyEx);
+REGISTER_NT_SYSCALL(NtNotifyChangeKey, 0x0123, sys_NtNotifyChangeKey);
+REGISTER_NT_SYSCALL(NtSetInformationKey, 0x01AA, sys_NtSetInformationKey);
 }
 
 void link_syscalls_registry() {}

@@ -130,7 +130,7 @@ NTSTATUS sys_NtManageHotPatch(TrapFrame& /*tf*/) {
 }
 
 NTSTATUS sys_NtApphelpCacheControl(TrapFrame& /*tf*/) {
-    return STATUS_SUCCESS;
+    return static_cast<NTSTATUS>(0xC0000225u); // combase dies if this succeeds
 }
 
 NTSTATUS sys_NtGetNlsSectionPtr(TrapFrame& tf) {
@@ -280,7 +280,41 @@ NTSTATUS sys_NtGetMUIRegistryInfo(TrapFrame& /*tf*/) {
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-NTSTATUS sys_NtQueryLicenseValue(TrapFrame& /*tf*/) {
+NTSTATUS sys_NtQueryLicenseValue(TrapFrame& tf) {
+    const auto* name_us = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 0));
+    auto* type_p = reinterpret_cast<ULONG*>(arg_at(tf, 1));
+    auto* data_p = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    ULONG data_sz = static_cast<ULONG>(arg_at(tf, 3));
+    auto* res_sz = reinterpret_cast<ULONG*>(arg_at(tf, 4));
+    if (!name_us || !res_sz) return STATUS_INVALID_PARAMETER;
+
+    std::string name = NtVfs::utf16_to_utf8(*name_us);
+    std::fprintf(stderr, "    [License] Query '%s' (data_sz=%u)\n", name.c_str(), data_sz);
+
+    auto ret_dword = [&](uint32_t val) -> NTSTATUS {
+        if (type_p) *type_p = 4;
+        *res_sz = 4;
+        if (!data_p || data_sz < 4) return STATUS_BUFFER_TOO_SMALL;
+        std::memcpy(data_p, &val, 4);
+        return STATUS_SUCCESS;
+    };
+
+    if (name == "Kernel-ProductInfo" || name == "Kernel-BrandingInfo") {
+        return ret_dword(0x30);
+    }
+    if (name == "Security-SPP-GenuineLocalStatus") {
+        return ret_dword(1);
+    }
+    if (name == "Kernel-MUI-Number-Allowed") {
+        return ret_dword(1000);
+    }
+    if (name == "Kernel-MUI-Language-Allowed") {
+        if (type_p) *type_p = 7;
+        *res_sz = 2;
+        if (!data_p || data_sz < 2) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(data_p, 0, 2);
+        return STATUS_SUCCESS;
+    }
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
@@ -289,6 +323,21 @@ NTSTATUS sys_NtQueryWnfStateData(TrapFrame& /*tf*/) {
 }
 
 REGISTER_NT_SYSCALL(NtQuerySystemInformation, 0x0036, sys_NtQuerySystemInformation);
+
+NTSTATUS sys_NtTestAlert(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+NTSTATUS sys_NtQueryDebugFilterState(TrapFrame& /*tf*/) { return 0; /*FALSE*/ }
+NTSTATUS sys_NtQueryWnfStateNameInformation(TrapFrame& tf) {
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    ULONG len = static_cast<ULONG>(arg_at(tf, 3));
+    if (buf && len >= 4) std::memset(buf, 0, len);
+    return STATUS_SUCCESS;
+}
+NTSTATUS sys_NtSetSystemInformation(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+
+REGISTER_NT_SYSCALL(NtTestAlert, 0x01D3, sys_NtTestAlert);
+REGISTER_NT_SYSCALL(NtQueryDebugFilterState, 0x014C, sys_NtQueryDebugFilterState);
+REGISTER_NT_SYSCALL(NtQueryWnfStateNameInformation, 0x0171, sys_NtQueryWnfStateNameInformation);
+REGISTER_NT_SYSCALL(NtSetSystemInformation, 0x01BC, sys_NtSetSystemInformation);
 REGISTER_NT_SYSCALL(NtApphelpCacheControl, 0x004C, sys_NtApphelpCacheControl);
 REGISTER_NT_SYSCALL(NtTraceEvent, 0x005E, sys_NtTraceEvent);
 REGISTER_NT_SYSCALL(NtGetMUIRegistryInfo, 0x00FF, sys_NtGetMUIRegistryInfo);

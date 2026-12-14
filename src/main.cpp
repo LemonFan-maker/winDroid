@@ -1,10 +1,14 @@
+#include "ntkernel/drm_panthor.hpp"
 #include "ntkernel/object.hpp"
 #include "ntkernel/pe_loader.hpp"
 #include "ntkernel/regf.hpp"
+#include "ntkernel/remote_display.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/trap.hpp"
+#include "ntkernel/win32k.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -15,9 +19,10 @@ namespace fs = std::filesystem;
 namespace {
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
-        "winDroid ntkernel — User-mode Windows ARM64 NT Kernel for Linux / Android\n"
+        "winDroid ntkernel — User-mode Windows ARM64 NT & Win32k Kernel for Linux / Android\n"
         "Usage:\n"
-        "  %s [options] <target_arm64.exe>\n\n"
+        "  %s [options] <target_arm64.exe>\n"
+        "  %s --drm-info\n\n"
         "Options:\n"
         "  --root <dir>             Sandbox C:\\ root directory (default: current dir)\n"
         "  --ntdll <path>           Real Windows ARM64 ntdll.dll (auto-resolves SSNs)\n"
@@ -26,9 +31,17 @@ void print_usage(const char* argv0) {
         "  --hive <prefix>=<file>   Mount an extra regf registry hive file\n"
         "  --trap=<auto|seccomp|patch>\n"
         "                           Syscall interception engine (default: auto)\n"
-        "  --trace                  Log every trapped Windows NT syscall\n"
+        "  --listen <[ip:]port>     Interactive HTTP remote display & mouse/keyboard server\n"
+        "                           for headless boards (e.g. --listen 8080 over SSH -L)\n"
+        "  --drm-info               Probe Linux DRM / Mainline Panthor GPU + GEM/DMA-BUF & exit\n"
+        "  --dump-ppm <path>        Render Win32k desktop & GUI windows to a PPM file on exit\n"
+        "  --dump-bmp <path>        Render Win32k desktop & GUI windows to a 32-bit BMP file on exit\n"
+        "  --fbdev <dev>            Present Win32k desktop directly to Linux fbdev (e.g. /dev/fb0)\n"
+        "  --font <ttf_path>        Preferred TrueType (.ttf/.ttc) UI font for Win32k text rendering\n"
+        "  --headless-frames <N>    Idle PeekMessage cycles before delivering WM_QUIT (default: 3)\n"
+        "  --trace                  Log every trapped Windows NT / Win32k syscall\n"
         "  -h, --help               Show this help\n",
-        argv0);
+        argv0, argv0);
 }
 }
 
@@ -43,16 +56,25 @@ int main(int argc, char** argv) {
     std::string extra_args;
     std::string explicit_cmdline;
     std::string trap_arg = "--trap=auto";
+    std::string dump_ppm_path;
+    std::string dump_bmp_path;
+    std::string fbdev_path;
+    std::string custom_font_path;
+    std::string listen_spec;
+    int headless_frames = 3;
     std::vector<std::pair<std::string, std::string>> extra_hives;
     TrapMode trap_mode = TrapMode::Auto;
     bool trace = false;
     bool boot_ntdll = false;
+    bool drm_info = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
+        } else if (arg == "--drm-info") {
+            drm_info = true;
         } else if (arg == "--trace") {
             trace = true;
         } else if (arg == "--boot-ntdll") {
@@ -63,6 +85,18 @@ int main(int argc, char** argv) {
             ntdll_path = argv[++i];
         } else if (arg == "--cmdline" && i + 1 < argc) {
             explicit_cmdline = argv[++i];
+        } else if (arg == "--listen" && i + 1 < argc) {
+            listen_spec = argv[++i];
+        } else if (arg == "--dump-ppm" && i + 1 < argc) {
+            dump_ppm_path = argv[++i];
+        } else if (arg == "--dump-bmp" && i + 1 < argc) {
+            dump_bmp_path = argv[++i];
+        } else if (arg == "--fbdev" && i + 1 < argc) {
+            fbdev_path = argv[++i];
+        } else if (arg == "--font" && i + 1 < argc) {
+            custom_font_path = argv[++i];
+        } else if (arg == "--headless-frames" && i + 1 < argc) {
+            headless_frames = std::atoi(argv[++i]);
         } else if (arg == "--hive" && i + 1 < argc) {
             std::string spec = argv[++i];
             auto eq = spec.find('=');
@@ -95,6 +129,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (drm_info) {
+        PanthorDrmBackend::instance().probe();
+        PanthorDrmBackend::instance().allocate_scanout_bo(1280, 720);
+        PanthorDrmBackend::instance().print_diagnostic_report();
+        return 0;
+    }
+
     if (target_exe.empty()) {
         print_usage(argv[0]);
         return 1;
@@ -104,6 +145,19 @@ int main(int argc, char** argv) {
     SyscallTable::instance().set_trace(trace);
     NtVfs::instance().set_root(root_dir);
     ObjectManager::instance().init_standard_handles();
+
+    Win32kState::instance().set_dump_ppm_path(dump_ppm_path);
+    Win32kState::instance().set_dump_bmp_path(dump_bmp_path);
+    Win32kState::instance().set_fbdev_path(fbdev_path);
+    Win32kState::instance().set_custom_font(custom_font_path);
+    Win32kState::instance().set_headless_frames(headless_frames);
+
+    if (!listen_spec.empty()) {
+        if (!RemoteDisplayServer::instance().start(listen_spec)) {
+            std::fprintf(stderr, "[ntkernel][ERROR] Failed to bind --listen %s\n", listen_spec.c_str());
+            return 1;
+        }
+    }
 
     {
         auto& cfg = kernel_launch_config();
@@ -125,7 +179,7 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-        "[ntkernel] winDroid v0.4.0 (%zu built-in NT syscalls registered)\n",
+        "[ntkernel] winDroid v0.5.1 (%zu built-in NT & Win32k syscalls registered)\n",
         SyscallTable::instance().implemented_count());
 
     GuestProcessContext ctx{};
@@ -217,6 +271,7 @@ int main(int argc, char** argv) {
         arg0,
         arg1);
 
+    Win32kState::instance().present_outputs();
     std::fprintf(stderr, "[ntkernel] Guest returned normally with x0=0x%llx\n",
         static_cast<unsigned long long>(ret));
     return static_cast<int>(ret & 0xFF);

@@ -8,6 +8,9 @@ GUEST_EXE="${GUEST_DIR}/hello_nt.exe"
 GUEST_DLL="${GUEST_DIR}/test_dll.dll"
 GUEST_HIVE="${GUEST_DIR}/test_system.hive"
 
+GUI_DIR="${ROOT_DIR}/tests/guest_win32k_gui"
+GUI_EXE="${GUI_DIR}/win32k_gui_test.exe"
+
 SANDBOX_DIR="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX_DIR}"' EXIT
 
@@ -18,6 +21,10 @@ fi
 
 if [[ ! -f "${GUEST_EXE}" || ! -f "${GUEST_DLL}" || ! -f "${GUEST_HIVE}" ]]; then
   bash "${GUEST_DIR}/build.sh"
+fi
+
+if [[ ! -f "${GUI_EXE}" ]]; then
+  bash "${GUI_DIR}/build.sh"
 fi
 
 mkdir -p "${SANDBOX_DIR}/Windows/System32/config"
@@ -36,8 +43,8 @@ if [[ "$(uname -m)" != "aarch64" ]]; then
   fi
 fi
 
-echo "Running winDroid Milestone-1 end-to-end test (${RUNNER:-native aarch64})"
-${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" --trace "${GUEST_EXE}"
+echo "[1/2] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
+${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" "${GUEST_EXE}"
 
 if [[ "$(uname -m)" == "aarch64" ]]; then
   echo ""
@@ -49,4 +56,40 @@ echo ""
 echo "[test] Verifying sandbox file created by Windows guest:"
 cat "${SANDBOX_DIR}/windroid_test.txt"
 echo ""
-echo "[test] ALL MILESTONE-1 END-TO-END TESTS PASSED!"
+
+echo "[2/2] Running winDroid Milestone-2 Win32k & GDI Screen Rendering test"
+OUT_PPM="${SANDBOX_DIR}/gui_out.ppm"
+OUT_BMP="${SANDBOX_DIR}/gui_out.bmp"
+${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" \
+  --dump-ppm "${OUT_PPM}" \
+  --dump-bmp "${OUT_BMP}" \
+  "${GUI_EXE}"
+
+python3 - "${OUT_PPM}" "${OUT_BMP}" << 'EOF'
+import sys
+
+ppm_path, bmp_path = sys.argv[1], sys.argv[2]
+with open(ppm_path, "rb") as f:
+    raw = f.read()
+hdr_end = raw.index(b"\n255\n") + 5
+header = raw[:hdr_end].decode("ascii").splitlines()
+assert header[0] == "P6" and header[1] == "1280 720", f"Unexpected PPM header: {header}"
+pixels = raw[hdr_end:]
+assert len(pixels) == 1280 * 720 * 3
+
+idx_blue = (190 * 1280 + 250) * 3
+rgb_blue = tuple(pixels[idx_blue:idx_blue + 3])
+assert rgb_blue == (0x00, 0x78, 0xD4), f"Expected FillRect blue (0, 120, 212), got {rgb_blue}"
+
+idx_grn = (190 * 1280 + 460) * 3
+rgb_grn = tuple(pixels[idx_grn:idx_grn + 3])
+assert rgb_grn == (0x10, 0xB0, 0x50), f"Expected BitBlt green (16, 176, 80), got {rgb_grn}"
+
+with open(bmp_path, "rb") as f:
+    bmp = f.read()
+assert bmp[:2] == b"BM" and len(bmp) == 54 + 1280 * 720 * 4, "Invalid 32-bit BMP output"
+print("[PASS] Verified 1280x720 PPM & 32-bit BMP pixel accuracy (FillRect=#0078D4, BitBlt=#10B050)")
+EOF
+
+echo ""
+echo "[test] ALL MILESTONE-1 & MILESTONE-2 END-TO-END TESTS PASSED!"

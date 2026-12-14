@@ -342,6 +342,39 @@ bool RegistryManager::open_key(uint32_t parent_hive_id,
     const std::string& sub_path,
     uint32_t& out_hive_id,
     uint32_t& out_cell) const {
+    constexpr uint32_t kVirtualRegistryRoot = 0xFFFDu;
+    constexpr uint32_t kVirtualMachineRoot = 0xFFFEu;
+
+    if (parent_hive_id == kVirtualMachineRoot) {
+        std::string full = "\\registry\\machine";
+        if (!sub_path.empty()) {
+            if (sub_path[0] != '\\') full += '\\';
+            full += sub_path;
+        }
+        return open_key(0, 0, full, out_hive_id, out_cell);
+    }
+    if (parent_hive_id == kVirtualRegistryRoot) {
+        std::string full = "\\registry";
+        if (!sub_path.empty()) {
+            if (sub_path[0] != '\\') full += '\\';
+            full += sub_path;
+        }
+        return open_key(0, 0, full, out_hive_id, out_cell);
+    }
+
+    if (parent_hive_id == 0xFFFCu) {
+        std::string sub_low = to_lower(sub_path);
+        if (sub_low.empty() ||
+            sub_low == "software\\classes\\local settings" ||
+            sub_low == "software\\classes" ||
+            sub_low == "software") {
+            out_hive_id = 0xFFFCu; // fake hkcu
+            out_cell = 0;
+            return true;
+        }
+        return false;
+    }
+
     if (parent_hive_id != 0) {
         for (const auto& mh : hives_) {
             if (mh.id == parent_hive_id) {
@@ -358,6 +391,23 @@ bool RegistryManager::open_key(uint32_t parent_hive_id,
     std::string norm = to_lower(sub_path);
     std::replace(norm.begin(), norm.end(), '/', '\\');
     while (!norm.empty() && norm.back() == '\\') norm.pop_back();
+
+    if (norm == "\\registry\\machine") {
+        out_hive_id = kVirtualMachineRoot;
+        out_cell = 0;
+        return true;
+    }
+    if (norm == "\\registry") {
+        out_hive_id = kVirtualRegistryRoot;
+        out_cell = 0;
+        return true;
+    }
+    if (norm == "\\registry\\user" || norm == "\\registry\\user\\s-1-5-18" ||
+        norm == "\\registry\\user\\.default") {
+        out_hive_id = 0xFFFCu;
+        out_cell = 0;
+        return true;
+    }
 
     for (const auto& mh : hives_) {
         if (norm == mh.mount_prefix ||
