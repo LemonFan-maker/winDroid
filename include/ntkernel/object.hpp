@@ -13,18 +13,31 @@ enum class NtObjectType {
     File,
     Console,
     Event,
+    Mutant,
+    Semaphore,
     Section,
+    Directory,
+    SymbolicLink,
     Key,
     Process,
     Thread,
+    Token,
 };
 
 struct NtObject {
     NtObjectType type;
     int fd = -1;
     std::string name;
+    std::string host_path;
+    std::string link_target;
     bool manual_reset = false;
     bool signaled = false;
+    int32_t sem_count = 0;
+    int32_t sem_max = 1;
+    bool section_is_image = false;
+    uint64_t section_size = 0;
+    uint32_t key_hive_id = 0;
+    uint32_t key_cell_offset = 0;
     bool close_fd_on_destroy = true;
 
     virtual ~NtObject();

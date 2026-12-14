@@ -92,7 +92,11 @@ KUSER_SHARED_DATA* map_kuser_shared_data() {
     return data;
 }
 
-bool load_pe64_image(const std::string& file_path, LoadedImage& out_image, std::string& err) {
+bool load_pe64_image(const std::string& file_path,
+    LoadedImage& out_image,
+    std::string& err,
+    bool* out_relocated) {
+    if (out_relocated) *out_relocated = false;
     std::ifstream ifs(file_path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         err = "Cannot open PE file: " + file_path;
@@ -180,6 +184,9 @@ bool load_pe64_image(const std::string& file_path, LoadedImage& out_image, std::
     }
 
     const int64_t delta = static_cast<int64_t>(actual_base - pref_base);
+    if (delta != 0 && out_relocated) {
+        *out_relocated = true;
+    }
     if (delta != 0 && nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
         const auto& reloc_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if (reloc_dir.VirtualAddress != 0 && reloc_dir.Size > 0) {
@@ -276,9 +283,34 @@ uint64_t find_pe_export(const LoadedImage& image, const std::string& name) {
     return 0;
 }
 
+bool find_pe_section(const LoadedImage& image,
+    const std::string& sec_name,
+    uint64_t& out_addr,
+    size_t& out_size) {
+    if (image.base == 0) return false;
+    const auto* base = reinterpret_cast<const uint8_t*>(image.base);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(
+        base + dos->e_lfanew + sizeof(uint32_t) +
+        sizeof(IMAGE_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader);
+
+    for (uint16_t i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        char name_buf[9] = {0};
+        std::memcpy(name_buf, sections[i].Name, 8);
+        if (sec_name == name_buf) {
+            out_addr = image.base + sections[i].VirtualAddress;
+            out_size = std::max<size_t>(sections[i].VirtualSize, sections[i].SizeOfRawData);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool setup_guest_process_env(GuestProcessContext& ctx,
     const std::string& win_image_path,
     const std::string& win_cmd_line,
+    const std::string& sandbox_root,
     std::string& err) {
     ctx.shared_data = map_kuser_shared_data();
     if (!ctx.shared_data) {
@@ -342,6 +374,34 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     ctx.peb->OSBuildNumber = 26100;
     ctx.peb->OSPlatformId = 2;
     ctx.peb->ImageSubsystem = ctx.main_image.subsystem;
+    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+    ctx.peb->NumberOfProcessors = static_cast<ULONG>(nprocs > 0 ? nprocs : 1);
+
+    if (!sandbox_root.empty()) {
+        std::string apiset_candidates[] = {
+            sandbox_root + "/Windows/System32/apisetschema.dll",
+            sandbox_root + "/windows/system32/apisetschema.dll",
+            sandbox_root + "/System32/apisetschema.dll",
+            sandbox_root + "/apisetschema.dll",
+        };
+        for (const auto& cand : apiset_candidates) {
+            LoadedImage apiset_img{};
+            std::string dummy_err;
+            if (load_pe64_image(cand, apiset_img, dummy_err)) {
+                uint64_t sec_addr = 0;
+                size_t sec_size = 0;
+                if (find_pe_section(apiset_img, ".apiset", sec_addr, sec_size)) {
+                    ctx.peb->ApiSetMap = sec_addr;
+                    std::fprintf(stderr,
+                        "[ntkernel] Loaded ApiSetMap from '%s' (.apiset @ 0x%llx, %zu bytes)\n",
+                        cand.c_str(),
+                        static_cast<unsigned long long>(sec_addr),
+                        sec_size);
+                }
+                break;
+            }
+        }
+    }
 
     ctx.teb->NtTib.StackBase = reinterpret_cast<PVOID>(ctx.stack_base);
     ctx.teb->NtTib.StackLimit = reinterpret_cast<PVOID>(ctx.stack_limit);

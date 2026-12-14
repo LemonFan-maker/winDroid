@@ -67,6 +67,9 @@ NTSTATUS SyscallTable::dispatch(TrapFrame& tf) {
 extern void link_syscalls_process();
 extern void link_syscalls_vm();
 extern void link_syscalls_file();
+extern void link_syscalls_section();
+extern void link_syscalls_registry();
+extern void link_syscalls_object();
 extern void link_syscalls_sync();
 extern void link_syscalls_system();
 
@@ -74,6 +77,9 @@ void register_builtin_syscalls() {
     link_syscalls_process();
     link_syscalls_vm();
     link_syscalls_file();
+    link_syscalls_section();
+    link_syscalls_registry();
+    link_syscalls_object();
     link_syscalls_sync();
     link_syscalls_system();
 }

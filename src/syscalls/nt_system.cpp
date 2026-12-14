@@ -1,5 +1,6 @@
 #include "ntkernel/syscall.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <unistd.h>
 
@@ -11,8 +12,7 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
     ULONG buf_len = static_cast<ULONG>(arg_at(tf, 2));
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 3));
 
-    constexpr ULONG SystemBasicInformation = 0;
-    if (info_cls == SystemBasicInformation) {
+    if (info_cls == 0) {
         struct SYSTEM_BASIC_INFORMATION {
             ULONG Reserved;
             ULONG TimerResolution;
@@ -28,9 +28,8 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
             UCHAR Padding[7];
         };
         if (ret_len) *ret_len = sizeof(SYSTEM_BASIC_INFORMATION);
-        if (!buf || buf_len < sizeof(SYSTEM_BASIC_INFORMATION)) {
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
+        if (!buf || buf_len < sizeof(SYSTEM_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+
         long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
         if (nprocs < 1) nprocs = 1;
         SYSTEM_BASIC_INFORMATION sbi{};
@@ -48,19 +47,51 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
+    if (info_cls == 1) {
+        struct SYSTEM_PROCESSOR_INFORMATION {
+            USHORT ProcessorArchitecture;
+            USHORT ProcessorLevel;
+            USHORT ProcessorRevision;
+            USHORT MaximumProcessors;
+            ULONG ProcessorFeatureBits;
+        };
+        if (ret_len) *ret_len = sizeof(SYSTEM_PROCESSOR_INFORMATION);
+        if (!buf || buf_len < sizeof(SYSTEM_PROCESSOR_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+        SYSTEM_PROCESSOR_INFORMATION spi{};
+        spi.ProcessorArchitecture = 12;
+        spi.ProcessorLevel = 8;
+        spi.ProcessorRevision = 0x0100;
+        spi.MaximumProcessors = static_cast<USHORT>(sysconf(_SC_NPROCESSORS_ONLN));
+        std::memcpy(buf, &spi, sizeof(spi));
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 3) {
+        struct SYSTEM_TIMEOFDAY_INFORMATION {
+            uint64_t BootTime;
+            uint64_t CurrentTime;
+            uint64_t TimeZoneBias;
+            ULONG TimeZoneId;
+            ULONG Reserved;
+            uint64_t BootTimeBias;
+            uint64_t SleepTimeBias;
+        };
+        if (ret_len) *ret_len = sizeof(SYSTEM_TIMEOFDAY_INFORMATION);
+        if (!buf || buf_len < sizeof(SYSTEM_TIMEOFDAY_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+        auto now = std::chrono::system_clock::now().time_since_epoch();
+        auto ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        uint64_t ft = (ns / 100ULL) + 116444736000000000ULL;
+        SYSTEM_TIMEOFDAY_INFORMATION stdi{};
+        stdi.BootTime = ft - 100000000ULL;
+        stdi.CurrentTime = ft;
+        std::memcpy(buf, &stdi, sizeof(stdi));
+        return STATUS_SUCCESS;
+    }
+
     return STATUS_INVALID_INFO_CLASS;
 }
 
-NTSTATUS sys_NtOpenKey(TrapFrame& /*tf*/) {
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-NTSTATUS sys_NtQueryValueKey(TrapFrame& /*tf*/) {
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-REGISTER_NT_SYSCALL(NtOpenKey, 0x0012, sys_NtOpenKey);
-REGISTER_NT_SYSCALL(NtQueryValueKey, 0x0017, sys_NtQueryValueKey);
 REGISTER_NT_SYSCALL(NtQuerySystemInformation, 0x0036, sys_NtQuerySystemInformation);
 }
 

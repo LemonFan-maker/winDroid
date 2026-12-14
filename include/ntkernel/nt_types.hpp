@@ -21,6 +21,10 @@ inline constexpr NTSTATUS STATUS_SUCCESS = 0x00000000;
 inline constexpr NTSTATUS STATUS_PENDING = 0x00000103;
 inline constexpr NTSTATUS STATUS_WAIT_0 = 0x00000000;
 inline constexpr NTSTATUS STATUS_TIMEOUT = 0x00000102;
+inline constexpr NTSTATUS STATUS_IMAGE_NOT_AT_BASE = 0x40000003;
+inline constexpr NTSTATUS STATUS_BUFFER_OVERFLOW = static_cast<NTSTATUS>(0x80000005u);
+inline constexpr NTSTATUS STATUS_NO_MORE_FILES = static_cast<NTSTATUS>(0x80000006u);
+inline constexpr NTSTATUS STATUS_NO_MORE_ENTRIES = static_cast<NTSTATUS>(0x8000001Au);
 inline constexpr NTSTATUS STATUS_UNSUCCESSFUL = static_cast<NTSTATUS>(0xC0000001u);
 inline constexpr NTSTATUS STATUS_NOT_IMPLEMENTED = static_cast<NTSTATUS>(0xC0000002u);
 inline constexpr NTSTATUS STATUS_INVALID_INFO_CLASS = static_cast<NTSTATUS>(0xC0000003u);
@@ -30,12 +34,18 @@ inline constexpr NTSTATUS STATUS_INVALID_HANDLE = static_cast<NTSTATUS>(0xC00000
 inline constexpr NTSTATUS STATUS_INVALID_PARAMETER = static_cast<NTSTATUS>(0xC000000Du);
 inline constexpr NTSTATUS STATUS_NO_SUCH_FILE = static_cast<NTSTATUS>(0xC000000Fu);
 inline constexpr NTSTATUS STATUS_END_OF_FILE = static_cast<NTSTATUS>(0xC0000011u);
-inline constexpr NTSTATUS STATUS_CONFLICTING_ADDRESSES = static_cast<NTSTATUS>(0xC0000018u);
 inline constexpr NTSTATUS STATUS_NO_MEMORY = static_cast<NTSTATUS>(0xC0000017u);
+inline constexpr NTSTATUS STATUS_CONFLICTING_ADDRESSES = static_cast<NTSTATUS>(0xC0000018u);
 inline constexpr NTSTATUS STATUS_ACCESS_DENIED = static_cast<NTSTATUS>(0xC0000022u);
 inline constexpr NTSTATUS STATUS_BUFFER_TOO_SMALL = static_cast<NTSTATUS>(0xC0000023u);
 inline constexpr NTSTATUS STATUS_OBJECT_NAME_NOT_FOUND = static_cast<NTSTATUS>(0xC0000034u);
 inline constexpr NTSTATUS STATUS_OBJECT_PATH_NOT_FOUND = static_cast<NTSTATUS>(0xC000003Au);
+inline constexpr NTSTATUS STATUS_NOT_SUPPORTED = static_cast<NTSTATUS>(0xC00000BBu);
+
+inline constexpr ULONG SEC_COMMIT = 0x08000000u;
+inline constexpr ULONG SEC_IMAGE = 0x01000000u;
+inline constexpr ULONG SEC_RESERVE = 0x04000000u;
+inline constexpr ULONG SEC_NOCACHE = 0x10000000u;
 
 inline constexpr HANDLE NT_CURRENT_PROCESS = static_cast<HANDLE>(-1LL);
 inline constexpr HANDLE NT_CURRENT_THREAD = static_cast<HANDLE>(-2LL);
@@ -176,7 +186,27 @@ struct PEB {
     PVOID SubSystemData;
     PVOID ProcessHeap;
     PVOID FastPebLock;
-    uint8_t Reserved[0x118 - 0x40];
+    PVOID AtlThunkSListPtr;
+    PVOID IFEOKey;
+    ULONG CrossProcessFlags;
+    ULONG Padding1;
+    PVOID KernelCallbackTable;
+    ULONG SystemReserved;
+    ULONG AtlThunkSListPtr32;
+    PVOID ApiSetMap;
+    ULONG TlsExpansionCounter;
+    ULONG Padding2;
+    PVOID TlsBitmap;
+    ULONG TlsBitmapBits[2];
+    PVOID ReadOnlySharedMemoryBase;
+    PVOID SharedData;
+    PVOID ReadOnlyStaticServerData;
+    PVOID AnsiCodePageData;
+    PVOID OemCodePageData;
+    PVOID UnicodeCaseTableData;
+    ULONG NumberOfProcessors;
+    ULONG NtGlobalFlag;
+    uint8_t Reserved[0x118 - 0xC0];
     ULONG OSMajorVersion;
     ULONG OSMinorVersion;
     USHORT OSBuildNumber;
@@ -189,7 +219,39 @@ struct PEB {
 };
 static_assert(offsetof(PEB, ImageBaseAddress) == 0x10);
 static_assert(offsetof(PEB, ProcessParameters) == 0x20);
+static_assert(offsetof(PEB, ApiSetMap) == 0x68);
+static_assert(offsetof(PEB, AnsiCodePageData) == 0xA0);
+static_assert(offsetof(PEB, NumberOfProcessors) == 0xB8);
 static_assert(offsetof(PEB, OSMajorVersion) == 0x118);
+
+inline constexpr ULONG CONTEXT_ARM64 = 0x00400000u;
+inline constexpr ULONG CONTEXT_CONTROL_ARM64 = CONTEXT_ARM64 | 0x00000001u;
+inline constexpr ULONG CONTEXT_INTEGER_ARM64 = CONTEXT_ARM64 | 0x00000002u;
+inline constexpr ULONG CONTEXT_FLOATING_ARM64 = CONTEXT_ARM64 | 0x00000004u;
+inline constexpr ULONG CONTEXT_FULL_ARM64 = CONTEXT_CONTROL_ARM64 | CONTEXT_INTEGER_ARM64 | CONTEXT_FLOATING_ARM64;
+
+struct alignas(16) ARM64_CONTEXT {
+    ULONG ContextFlags;
+    ULONG Cpsr;
+    ULONG64 X[29];
+    ULONG64 Fp;
+    ULONG64 Lr;
+    ULONG64 Sp;
+    ULONG64 Pc;
+    uint8_t V[32 * 16];
+    ULONG Fpcr;
+    ULONG Fpsr;
+    ULONG Bcr[8];
+    ULONG64 Bvr[8];
+    ULONG Wcr[2];
+    ULONG64 Wvr[2];
+};
+static_assert(offsetof(ARM64_CONTEXT, X) == 0x008);
+static_assert(offsetof(ARM64_CONTEXT, Fp) == 0x0F0);
+static_assert(offsetof(ARM64_CONTEXT, Lr) == 0x0F8);
+static_assert(offsetof(ARM64_CONTEXT, Sp) == 0x100);
+static_assert(offsetof(ARM64_CONTEXT, Pc) == 0x108);
+static_assert(offsetof(ARM64_CONTEXT, V) == 0x110);
 
 struct NT_TIB {
     PVOID ExceptionList;

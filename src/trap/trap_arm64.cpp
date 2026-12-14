@@ -1,6 +1,7 @@
 #include "ntkernel/trap.hpp"
 #include "ntkernel/syscall.hpp"
 
+#include <algorithm>
 #include <csignal>
 #include <cstddef>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <sys/prctl.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <vector>
 
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -21,6 +23,7 @@ constexpr uint32_t kSvcPattern = 0xD4000001u;
 constexpr uint32_t kBrkPattern = 0xD4200000u;
 
 TrapMode g_active_mode = TrapMode::Patch;
+std::vector<std::pair<uint64_t, uint64_t>> g_host_exec_ranges;
 
 inline uint16_t extract_imm16(uint32_t insn) {
     return static_cast<uint16_t>((insn >> 5) & 0xFFFFu);
@@ -39,7 +42,9 @@ void dispatch_from_ucontext(ucontext_t* uc, uint16_t ssn, bool advance_pc) {
 
     NTSTATUS status = SyscallTable::instance().dispatch(tf);
 
-    tf.x[0] = static_cast<uint64_t>(static_cast<int64_t>(status));
+    if (!tf.preserve_x0) {
+        tf.x[0] = static_cast<uint64_t>(static_cast<int64_t>(status));
+    }
     for (int i = 0; i < 31; ++i) {
         uc->uc_mcontext.regs[i] = tf.x[i];
     }
@@ -89,30 +94,34 @@ void sigtrap_handler(int /*sig*/, siginfo_t* /*info*/, void* uctx) {
 #endif
 }
 
-bool install_seccomp_filter(const GuestProcessContext& ctx, std::string& err) {
+bool install_inverted_seccomp_filter(std::string& err) {
 #if defined(__aarch64__)
-    std::vector<std::pair<uint64_t, uint64_t>> ranges;
-    for (const auto& r : ctx.main_image.exec_ranges) {
-        ranges.push_back(r);
+    if (g_host_exec_ranges.empty()) {
+        err = "Host executable ranges were not snapshotted before seccomp install";
+        return false;
     }
-    if (ctx.has_ntdll) {
-        for (const auto& r : ctx.ntdll_image.exec_ranges) {
+
+    auto merged = g_host_exec_ranges;
+    std::sort(merged.begin(), merged.end());
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    for (const auto& r : merged) {
+        if (!ranges.empty() && r.first <= ranges.back().second) {
+            ranges.back().second = std::max(ranges.back().second, r.second);
+        } else {
             ranges.push_back(r);
         }
-    }
-    if (ranges.empty()) {
-        err = "No guest executable ranges to filter with seccomp";
-        return false;
     }
 
     std::vector<sock_filter> prog;
 
     prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
         static_cast<uint32_t>(offsetof(seccomp_data, arch))));
-    size_t arch_fail_idx = prog.size();
-    prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 0, 0));
+    prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0));
+    prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
-    std::vector<size_t> trap_jumps;
+    const uint32_t off_ip_lo = static_cast<uint32_t>(offsetof(seccomp_data, instruction_pointer));
+    const uint32_t off_ip_hi = off_ip_lo + 4;
+
     for (const auto& [start, end] : ranges) {
         uint32_t start_hi = static_cast<uint32_t>(start >> 32);
         uint32_t start_lo = static_cast<uint32_t>(start & 0xFFFFFFFFu);
@@ -120,28 +129,27 @@ bool install_seccomp_filter(const GuestProcessContext& ctx, std::string& err) {
         uint32_t end_lo = static_cast<uint32_t>(end & 0xFFFFFFFFu);
 
         if (start_hi == end_hi) {
-            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-                static_cast<uint32_t>(offsetof(seccomp_data, instruction_pointer) + 4)));
-            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, start_hi, 0, 3));
-            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-                static_cast<uint32_t>(offsetof(seccomp_data, instruction_pointer))));
-            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, start_lo, 0, 1));
-            size_t jmp_trap = prog.size();
-            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, end_lo, 0, 0));
-            trap_jumps.push_back(jmp_trap);
+            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off_ip_hi));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, start_hi, 0, 4));
+            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off_ip_lo));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, start_lo, 0, 2));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, end_lo, 1, 0));
+            prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        } else {
+            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off_ip_hi));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, start_hi, 0, 8));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, end_hi, 7, 0));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, start_hi, 0, 2));
+            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off_ip_lo));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, start_lo, 3, 4));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, end_hi, 0, 2));
+            prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off_ip_lo));
+            prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, end_lo, 1, 0));
+            prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
         }
     }
 
-    size_t allow_idx = prog.size();
-    prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    size_t trap_idx = prog.size();
     prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
-
-    prog[arch_fail_idx].jf = static_cast<uint8_t>(allow_idx - arch_fail_idx - 1);
-    for (size_t idx : trap_jumps) {
-        prog[idx].jt = 0;
-        prog[idx].jf = static_cast<uint8_t>(trap_idx - idx - 1);
-    }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         err = "prctl(PR_SET_NO_NEW_PRIVS) failed";
@@ -158,11 +166,33 @@ bool install_seccomp_filter(const GuestProcessContext& ctx, std::string& err) {
     }
     return true;
 #else
-    (void)ctx;
     err = "seccomp ARM64 trap requires an AArch64 build";
     return false;
 #endif
 }
+}
+
+void snapshot_host_exec_ranges() {
+    g_host_exec_ranges.clear();
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return;
+
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long long start = 0, end = 0;
+        char perms[8] = {0};
+        if (std::sscanf(line, "%llx-%llx %7s", &start, &end, perms) == 3) {
+            if (std::strchr(perms, 'x') != nullptr) {
+                g_host_exec_ranges.emplace_back(static_cast<uint64_t>(start),
+                    static_cast<uint64_t>(end));
+            }
+        }
+    }
+    std::fclose(f);
+}
+
+TrapMode active_trap_mode() {
+    return g_active_mode;
 }
 
 size_t patch_svc_in_range(uint64_t start, size_t len) {
@@ -245,12 +275,14 @@ bool install_trap_engine(TrapMode mode,
     }
 
     if (mode == TrapMode::Seccomp) {
-        if (!install_seccomp_filter(ctx, err)) {
+        if (!install_inverted_seccomp_filter(err)) {
             return false;
         }
         g_active_mode = TrapMode::Seccomp;
         active_mode = TrapMode::Seccomp;
-        std::fprintf(stderr, "[ntkernel] trap=seccomp active (zero-patch SIGSYS mode)\n");
+        std::fprintf(stderr,
+            "[ntkernel] trap=seccomp active (inverted zero-patch SIGSYS, %zu host ranges allowed)\n",
+            g_host_exec_ranges.size());
         return true;
     }
 
@@ -268,10 +300,12 @@ bool install_trap_engine(TrapMode mode,
 
     if (!under_qemu) {
         std::string seccomp_err;
-        if (install_seccomp_filter(ctx, seccomp_err)) {
+        if (install_inverted_seccomp_filter(seccomp_err)) {
             g_active_mode = TrapMode::Seccomp;
             active_mode = TrapMode::Seccomp;
-            std::fprintf(stderr, "[ntkernel] trap=auto -> seccomp active (native ARM64 SIGSYS)\n");
+            std::fprintf(stderr,
+                "[ntkernel] trap=auto -> seccomp active (inverted zero-patch SIGSYS, %zu host ranges allowed)\n",
+                g_host_exec_ranges.size());
             return true;
         }
         std::fprintf(stderr, "[ntkernel] seccomp unavailable (%s), falling back to patch mode\n",

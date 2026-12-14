@@ -1,5 +1,6 @@
 #include "ntkernel/object.hpp"
 #include "ntkernel/pe_loader.hpp"
+#include "ntkernel/regf.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/trap.hpp"
 
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -18,7 +20,9 @@ void print_usage(const char* argv0) {
         "  %s [options] <target_arm64.exe>\n\n"
         "Options:\n"
         "  --root <dir>             Sandbox C:\\ root directory (default: current dir)\n"
-        "  --ntdll <path>           Optional real Windows ARM64 ntdll.dll for dynamic SSN extraction\n"
+        "  --ntdll <path>           Real Windows ARM64 ntdll.dll (auto-resolves SSNs)\n"
+        "  --boot-ntdll             Enter via ntdll!LdrInitializeThunk(PCONTEXT, ntdll_base)\n"
+        "  --hive <prefix>=<file>   Mount an extra regf registry hive file\n"
         "  --trap=<auto|seccomp|patch>\n"
         "                           Syscall interception engine (default: auto)\n"
         "  --trace                  Log every trapped Windows NT syscall\n"
@@ -30,11 +34,15 @@ void print_usage(const char* argv0) {
 int main(int argc, char** argv) {
     using namespace ntkernel;
 
+    snapshot_host_exec_ranges();
+
     std::string root_dir = ".";
     std::string ntdll_path;
     std::string target_exe;
+    std::vector<std::pair<std::string, std::string>> extra_hives;
     TrapMode trap_mode = TrapMode::Auto;
     bool trace = false;
+    bool boot_ntdll = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -43,10 +51,21 @@ int main(int argc, char** argv) {
             return 0;
         } else if (arg == "--trace") {
             trace = true;
+        } else if (arg == "--boot-ntdll") {
+            boot_ntdll = true;
         } else if (arg == "--root" && i + 1 < argc) {
             root_dir = argv[++i];
         } else if (arg == "--ntdll" && i + 1 < argc) {
             ntdll_path = argv[++i];
+        } else if (arg == "--hive" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            if (eq == std::string::npos) {
+                std::fprintf(stderr, "[ntkernel] Invalid --hive format (expected prefix=path): %s\n",
+                    spec.c_str());
+                return 1;
+            }
+            extra_hives.emplace_back(spec.substr(0, eq), spec.substr(eq + 1));
         } else if (arg == "--trap=auto") {
             trap_mode = TrapMode::Auto;
         } else if (arg == "--trap=seccomp") {
@@ -73,8 +92,16 @@ int main(int argc, char** argv) {
     NtVfs::instance().set_root(root_dir);
     ObjectManager::instance().init_standard_handles();
 
+    RegistryManager::instance().mount_standard_hives(root_dir);
+    for (const auto& [prefix, path] : extra_hives) {
+        if (!RegistryManager::instance().mount_hive(prefix, path)) {
+            std::fprintf(stderr, "[ntkernel][WARN] Failed to mount hive '%s' -> %s\n",
+                path.c_str(), prefix.c_str());
+        }
+    }
+
     std::fprintf(stderr,
-        "[ntkernel] winDroid v0.1.0-poc (%zu built-in NT syscalls registered)\n",
+        "[ntkernel] winDroid v0.2.0-m1 (%zu built-in NT syscalls registered)\n",
         SyscallTable::instance().implemented_count());
 
     GuestProcessContext ctx{};
@@ -105,8 +132,8 @@ int main(int argc, char** argv) {
             ssn_count);
     }
 
-    std::string win_path = "C:\\" + fs::path(target_exe).filename().string();
-    if (!setup_guest_process_env(ctx, win_path, win_path, err)) {
+    std::string win_path = "C:\\Windows\\System32\\" + fs::path(target_exe).filename().string();
+    if (!setup_guest_process_env(ctx, win_path, win_path, root_dir, err)) {
         std::fprintf(stderr, "[ntkernel][ERROR] %s\n", err.c_str());
         return 1;
     }
@@ -123,10 +150,47 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    uint64_t ret = windroid_enter_guest(ctx.main_image.entry_point,
-        reinterpret_cast<uint64_t>(ctx.stack_base) - 64,
+    uint64_t guest_sp = reinterpret_cast<uint64_t>(ctx.stack_base) - 64;
+    uint64_t entry_pc = ctx.main_image.entry_point;
+    uint64_t arg0 = reinterpret_cast<uint64_t>(ctx.peb);
+    uint64_t arg1 = 0;
+
+    if (boot_ntdll) {
+        if (!ctx.has_ntdll) {
+            std::fprintf(stderr, "[ntkernel][ERROR] --boot-ntdll requires --ntdll <path>\n");
+            return 1;
+        }
+        uint64_t ldr_init = find_pe_export(ctx.ntdll_image, "LdrInitializeThunk");
+        if (ldr_init == 0) {
+            std::fprintf(stderr, "[ntkernel][ERROR] ntdll.dll does not export LdrInitializeThunk\n");
+            return 1;
+        }
+
+        guest_sp = (reinterpret_cast<uint64_t>(ctx.stack_base) - sizeof(ARM64_CONTEXT) - 128) & ~0xFULL;
+        auto* init_ctx = reinterpret_cast<ARM64_CONTEXT*>(guest_sp);
+        std::memset(init_ctx, 0, sizeof(ARM64_CONTEXT));
+        init_ctx->ContextFlags = CONTEXT_FULL_ARM64;
+        init_ctx->X[0] = reinterpret_cast<uint64_t>(ctx.peb);
+        init_ctx->X[18] = reinterpret_cast<uint64_t>(ctx.teb);
+        init_ctx->Sp = (guest_sp - 64) & ~0xFULL;
+        init_ctx->Pc = ctx.main_image.entry_point;
+
+        entry_pc = ldr_init;
+        arg0 = reinterpret_cast<uint64_t>(init_ctx);
+        arg1 = ctx.ntdll_image.base;
+        guest_sp = (guest_sp - 64) & ~0xFULL;
+
+        std::fprintf(stderr,
+            "[ntkernel] Booting via ntdll!LdrInitializeThunk @ 0x%llx (target entry 0x%llx)\n",
+            static_cast<unsigned long long>(ldr_init),
+            static_cast<unsigned long long>(ctx.main_image.entry_point));
+    }
+
+    uint64_t ret = windroid_enter_guest(entry_pc,
+        guest_sp,
         reinterpret_cast<uint64_t>(ctx.teb),
-        reinterpret_cast<uint64_t>(ctx.peb));
+        arg0,
+        arg1);
 
     std::fprintf(stderr, "[ntkernel] Guest returned normally with x0=0x%llx\n",
         static_cast<unsigned long long>(ret));

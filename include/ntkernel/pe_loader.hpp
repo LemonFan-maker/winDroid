@@ -38,9 +38,17 @@ struct GuestProcessContext {
 KUSER_SHARED_DATA* map_kuser_shared_data();
 void refresh_kuser_shared_data_time(KUSER_SHARED_DATA* data);
 
-bool load_pe64_image(const std::string& file_path, LoadedImage& out_image, std::string& err);
+bool load_pe64_image(const std::string& file_path,
+    LoadedImage& out_image,
+    std::string& err,
+    bool* out_relocated = nullptr);
 
 uint64_t find_pe_export(const LoadedImage& image, const std::string& name);
+
+bool find_pe_section(const LoadedImage& image,
+    const std::string& sec_name,
+    uint64_t& out_addr,
+    size_t& out_size);
 
 size_t extract_ssns_from_pe(const LoadedImage& image,
     std::unordered_map<uint16_t, std::string>& ssn_to_name);
@@ -48,5 +56,6 @@ size_t extract_ssns_from_pe(const LoadedImage& image,
 bool setup_guest_process_env(GuestProcessContext& ctx,
     const std::string& win_image_path,
     const std::string& win_cmd_line,
+    const std::string& sandbox_root,
     std::string& err);
 }

@@ -19,5 +19,24 @@ lld-link /subsystem:native \
   hello_nt.obj \
   /out:hello_nt.exe
 
-echo "[build] Built $(pwd)/hello_nt.exe:"
-file hello_nt.exe || true
+echo "[build] Compiling real Windows ARM64 PE32+ dynamic DLL (test_dll.dll)..."
+clang --target=aarch64-windows-msvc \
+  -ffreestanding \
+  -fno-stack-protector \
+  -fno-builtin \
+  -mno-stack-arg-probe \
+  -O2 \
+  -c test_dll.c -o test_dll.obj
+
+lld-link /dll \
+  /machine:arm64 \
+  /noentry \
+  /nodefaultlib \
+  /fixed:no \
+  test_dll.obj \
+  /out:test_dll.dll
+
+echo "[build] Generating synthetic clean-room Windows regf Registry Hive (test_system.hive)..."
+python3 make_test_hive.py test_system.hive
+
+file hello_nt.exe test_dll.dll || true

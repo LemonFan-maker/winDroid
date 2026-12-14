@@ -19,6 +19,7 @@ windroid_enter_guest:
     and x10, x10, #~0xF
     mov x18, x2 // teb, do not touch
     mov x0, x3
+    mov x1, x4
 
     mov sp, x10
     blr x9

@@ -12,15 +12,20 @@ enum class TrapMode {
     Patch,
 };
 
+void snapshot_host_exec_ranges();
+
 bool install_trap_engine(TrapMode mode,
     const GuestProcessContext& ctx,
     TrapMode& active_mode,
     std::string& err);
+
+TrapMode active_trap_mode();
 
 size_t patch_svc_in_range(uint64_t start, size_t len);
 
 extern "C" uint64_t windroid_enter_guest(uint64_t entry_pc,
     uint64_t guest_sp,
     uint64_t guest_teb,
-    uint64_t arg0);
+    uint64_t arg0,
+    uint64_t arg1 = 0);
 }

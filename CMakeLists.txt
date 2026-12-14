@@ -16,10 +16,14 @@ add_executable(ntkernel
     src/kernel/object.cpp
     src/kernel/vfs.cpp
     src/kernel/vm.cpp
+    src/kernel/regf.cpp
     src/kernel/syscall_dispatch.cpp
     src/syscalls/nt_process.cpp
     src/syscalls/nt_vm.cpp
     src/syscalls/nt_file.cpp
+    src/syscalls/nt_section.cpp
+    src/syscalls/nt_registry.cpp
+    src/syscalls/nt_object.cpp
     src/syscalls/nt_sync.cpp
     src/syscalls/nt_system.cpp
 )

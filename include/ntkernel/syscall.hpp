@@ -13,6 +13,7 @@ struct TrapFrame {
     uint64_t pc;
     uint64_t pstate;
     uint16_t ssn;
+    bool preserve_x0 = false;
 };
 
 inline uint64_t arg_at(const TrapFrame& tf, size_t index) {

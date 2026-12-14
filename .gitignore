@@ -3,6 +3,9 @@ build*/
 *.obj
 *.exe
 *.dll
+*.lib
+*.exp
+*.hive
 *.pdb
 *.iso
 *.wim

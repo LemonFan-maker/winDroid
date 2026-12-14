@@ -1,0 +1,161 @@
+#include "ntkernel/object.hpp"
+#include "ntkernel/pe_loader.hpp"
+#include "ntkernel/syscall.hpp"
+#include "ntkernel/trap.hpp"
+#include "ntkernel/vm.hpp"
+
+#include <cstdio>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+namespace ntkernel {
+namespace {
+inline size_t align_up(size_t v, size_t a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
+    auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    auto* max_size_ptr = reinterpret_cast<const uint64_t*>(arg_at(tf, 3));
+    ULONG alloc_attrs = static_cast<ULONG>(arg_at(tf, 5));
+    HANDLE file_handle = arg_at(tf, 6);
+
+    if (!handle_out) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    auto sec = std::make_shared<NtObject>();
+    sec->type = NtObjectType::Section;
+    sec->section_is_image = (alloc_attrs & SEC_IMAGE) != 0;
+
+    if (file_handle != 0) {
+        auto file_obj = ObjectManager::instance().get(file_handle);
+        if (!file_obj || file_obj->fd < 0) {
+            return STATUS_INVALID_HANDLE;
+        }
+        int dup_fd = ::dup(file_obj->fd);
+        if (dup_fd < 0) {
+            return STATUS_NO_MEMORY;
+        }
+        struct stat st{};
+        uint64_t fsize = 0;
+        if (::fstat(dup_fd, &st) == 0 && st.st_size > 0) {
+            fsize = static_cast<uint64_t>(st.st_size);
+        }
+        sec->fd = dup_fd;
+        sec->name = file_obj->name;
+        sec->host_path = file_obj->host_path;
+        sec->section_size = (max_size_ptr && *max_size_ptr > 0) ? *max_size_ptr : fsize;
+    } else {
+        uint64_t size = (max_size_ptr && *max_size_ptr > 0) ? *max_size_ptr : 65536ULL;
+        int mfd = static_cast<int>(::syscall(SYS_memfd_create, "windroid_section", 0));
+        if (mfd < 0) {
+            return STATUS_NO_MEMORY;
+        }
+        if (::ftruncate(mfd, static_cast<off_t>(size)) != 0) {
+            ::close(mfd);
+            return STATUS_NO_MEMORY;
+        }
+        sec->fd = mfd;
+        sec->section_size = size;
+    }
+
+    *handle_out = ObjectManager::instance().insert(std::move(sec));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
+    auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(arg_at(tf, 2));
+    if (!handle_out || !oa || !oa->ObjectName) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
+    std::string name = NtVfs::utf16_to_utf8(*ustr);
+    (void)name;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
+    HANDLE sec_handle = arg_at(tf, 0);
+    auto* base_ptr = reinterpret_cast<uint64_t*>(arg_at(tf, 2));
+    auto* offset_ptr = reinterpret_cast<const uint64_t*>(arg_at(tf, 5));
+    auto* view_size_ptr = reinterpret_cast<size_t*>(arg_at(tf, 6));
+    ULONG win_protect = static_cast<ULONG>(arg_at(tf, 9));
+
+    if (!base_ptr || !view_size_ptr) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    auto sec = ObjectManager::instance().get(sec_handle);
+    if (!sec || sec->type != NtObjectType::Section) {
+        return STATUS_INVALID_HANDLE;
+    }
+
+    if (sec->section_is_image) {
+        if (sec->host_path.empty()) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        LoadedImage img{};
+        std::string err;
+        bool relocated = false;
+        if (!load_pe64_image(sec->host_path, img, err, &relocated)) {
+            std::fprintf(stderr, "[ntkernel][SECTION] Failed to map PE image '%s': %s\n",
+                sec->host_path.c_str(), err.c_str());
+            return STATUS_UNSUCCESSFUL;
+        }
+
+        std::unordered_map<uint16_t, std::string> extra_ssns;
+        size_t ssn_cnt = extract_ssns_from_pe(img, extra_ssns);
+        if (ssn_cnt > 0) {
+            SyscallTable::instance().bind_dynamic_ssns(extra_ssns);
+        }
+
+        if (active_trap_mode() == TrapMode::Patch) {
+            for (const auto& [s, e] : img.exec_ranges) {
+                patch_svc_in_range(s, static_cast<size_t>(e - s));
+            }
+        }
+
+        *base_ptr = img.base;
+        *view_size_ptr = img.size;
+        return STATUS_SUCCESS;
+    }
+
+    const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    uint64_t off = offset_ptr ? *offset_ptr : 0;
+    size_t len = (*view_size_ptr > 0) ? *view_size_ptr : static_cast<size_t>(sec->section_size);
+    if (len == 0) len = ps;
+    len = align_up(len, ps);
+
+    int prot = VirtualMemoryManager::nt_protect_to_posix(win_protect);
+    void* hint = (*base_ptr != 0) ? reinterpret_cast<void*>(*base_ptr) : nullptr;
+    void* mapped = ::mmap(hint, len, prot, MAP_SHARED, sec->fd, static_cast<off_t>(off));
+    if (mapped == MAP_FAILED) {
+        mapped = ::mmap(hint, len, prot, MAP_PRIVATE, sec->fd, static_cast<off_t>(off));
+        if (mapped == MAP_FAILED) {
+            return STATUS_NO_MEMORY;
+        }
+    }
+
+    *base_ptr = reinterpret_cast<uint64_t>(mapped);
+    *view_size_ptr = len;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUnmapViewOfSection(TrapFrame& tf) {
+    uint64_t base = arg_at(tf, 1);
+    if (base == 0) return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtCreateSection, 0x004A, sys_NtCreateSection);
+REGISTER_NT_SYSCALL(NtOpenSection, 0x0037, sys_NtOpenSection);
+REGISTER_NT_SYSCALL(NtMapViewOfSection, 0x0028, sys_NtMapViewOfSection);
+REGISTER_NT_SYSCALL(NtUnmapViewOfSection, 0x002A, sys_NtUnmapViewOfSection);
+}
+
+void link_syscalls_section() {}
+}
