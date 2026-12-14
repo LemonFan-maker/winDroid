@@ -37,23 +37,43 @@ if command -v wimextract >/dev/null 2>&1; then
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/ntdll.dll \
     /Windows/System32/kernel32.dll \
-    /Windows/System32/kernelbase.dll \
+    /Windows/System32/KernelBase.dll \
     /Windows/System32/apisetschema.dll \
     /Windows/System32/ucrtbase.dll \
     /Windows/System32/msvcrt.dll \
+    /Windows/System32/msvcp_win.dll \
     /Windows/System32/sechost.dll \
     /Windows/System32/rpcrt4.dll \
     /Windows/System32/advapi32.dll \
+    /Windows/System32/bcrypt.dll \
+    /Windows/System32/bcryptprimitives.dll \
+    /Windows/System32/cryptbase.dll \
     /Windows/System32/user32.dll \
     /Windows/System32/win32u.dll \
     /Windows/System32/gdi32.dll \
     /Windows/System32/gdi32full.dll \
+    /Windows/System32/shell32.dll \
+    /Windows/System32/shlwapi.dll \
+    /Windows/System32/combase.dll \
     /Windows/System32/cmd.exe \
     /Windows/System32/winver.exe \
-    /Windows/System32/regedit.exe \
+    /Windows/System32/l_intl.nls \
+    /Windows/System32/locale.nls \
+    /Windows/System32/C_1252.NLS \
+    /Windows/System32/C_936.NLS \
+    /Windows/System32/C_437.NLS \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/System32" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/config/SYSTEM \
     /Windows/System32/config/SOFTWARE \
-    --dest-dir="${OUT_DIR}" --no-acls
+    --nullglob --dest-dir="${OUT_DIR}/Windows/System32/config" --no-acls
+  mkdir -p "${OUT_DIR}/Windows/System32/zh-CN" "${OUT_DIR}/Windows/System32/en-US"
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/System32/zh-CN/cmd.exe.mui \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/System32/zh-CN" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/System32/en-US/cmd.exe.mui \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/System32/en-US" --no-acls
 else
   echo "Tip: 'wimtools' (wimextract) is faster; using 7z fallback..."
   7z x -y "${WIM_FILE}" \

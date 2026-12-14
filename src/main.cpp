@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
     std::string root_dir = ".";
     std::string ntdll_path;
     std::string target_exe;
+    std::string extra_args;
     std::vector<std::pair<std::string, std::string>> extra_hives;
     TrapMode trap_mode = TrapMode::Auto;
     bool trace = false;
@@ -74,6 +75,10 @@ int main(int argc, char** argv) {
             trap_mode = TrapMode::Patch;
         } else if (!arg.empty() && arg[0] != '-') {
             target_exe = arg;
+            for (int j = i + 1; j < argc; ++j) {
+                extra_args += " ";
+                extra_args += argv[j];
+            }
             break;
         } else {
             std::fprintf(stderr, "[ntkernel] Unknown option: %s\n", arg.c_str());
@@ -101,7 +106,7 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-        "[ntkernel] winDroid v0.2.0-m1 (%zu built-in NT syscalls registered)\n",
+        "[ntkernel] winDroid v0.3.0 (%zu built-in NT syscalls registered)\n",
         SyscallTable::instance().implemented_count());
 
     GuestProcessContext ctx{};
@@ -133,7 +138,8 @@ int main(int argc, char** argv) {
     }
 
     std::string win_path = "C:\\Windows\\System32\\" + fs::path(target_exe).filename().string();
-    if (!setup_guest_process_env(ctx, win_path, win_path, root_dir, err)) {
+    std::string win_cmd = win_path + extra_args;
+    if (!setup_guest_process_env(ctx, win_path, win_cmd, root_dir, err)) {
         std::fprintf(stderr, "[ntkernel][ERROR] %s\n", err.c_str());
         return 1;
     }

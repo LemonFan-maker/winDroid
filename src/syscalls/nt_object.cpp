@@ -131,7 +131,17 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
     return STATUS_INVALID_INFO_CLASS;
 }
 
+NTSTATUS sys_NtOpenThreadToken(TrapFrame& /*tf*/) {
+    return static_cast<NTSTATUS>(0xC000007Cu);
+}
+
+NTSTATUS sys_NtOpenThreadTokenEx(TrapFrame& /*tf*/) {
+    return static_cast<NTSTATUS>(0xC000007Cu);
+}
+
 REGISTER_NT_SYSCALL(NtQueryInformationToken, 0x0021, sys_NtQueryInformationToken);
+REGISTER_NT_SYSCALL(NtOpenThreadToken, 0x0024, sys_NtOpenThreadToken);
+REGISTER_NT_SYSCALL(NtOpenThreadTokenEx, 0x002F, sys_NtOpenThreadTokenEx);
 REGISTER_NT_SYSCALL(NtOpenProcessTokenEx, 0x0030, sys_NtOpenProcessTokenEx);
 REGISTER_NT_SYSCALL(NtDuplicateObject, 0x003C, sys_NtDuplicateObject);
 REGISTER_NT_SYSCALL(NtOpenDirectoryObject, 0x0058, sys_NtOpenDirectoryObject);

@@ -1,4 +1,5 @@
 #include "ntkernel/pe_loader.hpp"
+#include "ntkernel/vm.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -140,19 +141,23 @@ bool load_pe64_image(const std::string& file_path,
     const size_t image_size = align_up(nt->OptionalHeader.SizeOfImage, page_size);
     const uint64_t pref_base = nt->OptionalHeader.ImageBase;
 
-    void* mapped = mmap(reinterpret_cast<void*>(pref_base),
-        image_size,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1, 0);
-    if (mapped == MAP_FAILED) {
-        mapped = mmap(nullptr,
+    void* mapped = MAP_FAILED;
+    if (pref_base != 0 && pref_base < 0x00007FFFFFFE0000ULL) {
+        mapped = mmap(reinterpret_cast<void*>(pref_base),
             image_size,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS,
             -1, 0);
+        if (mapped != MAP_FAILED && reinterpret_cast<uint64_t>(mapped) >= 0x00007FFFFFFE0000ULL) {
+            munmap(mapped, image_size);
+            mapped = MAP_FAILED;
+        }
+    }
+    if (mapped == MAP_FAILED) {
+        mapped = mmap_win_va(image_size, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
         if (mapped == MAP_FAILED) {
-            err = "mmap failed for PE image";
+            err = "mmap_win_va failed for PE image";
             return false;
         }
     }
@@ -319,8 +324,8 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     }
 
     ctx.stack_size = 2 * 1024 * 1024;
-    void* stack_mem = mmap(nullptr, ctx.stack_size, PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* stack_mem = mmap_win_va(ctx.stack_size, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
     if (stack_mem == MAP_FAILED) {
         err = "Failed to allocate guest stack";
         return false;
@@ -328,8 +333,8 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     ctx.stack_limit = stack_mem;
     ctx.stack_base = reinterpret_cast<uint8_t*>(stack_mem) + ctx.stack_size;
 
-    void* env_mem = mmap(nullptr, 64 * 1024, PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* env_mem = mmap_win_va(64 * 1024, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
     if (env_mem == MAP_FAILED) {
         err = "Failed to allocate guest PEB/TEB";
         return false;
@@ -357,15 +362,32 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     };
 
     ctx.params->MaximumLength = 0x1000;
-    ctx.params->Length = sizeof(RTL_USER_PROCESS_PARAMETERS);
+    ctx.params->Length = 0x440;
     ctx.params->Flags = 1;
     ctx.params->StandardInput = STD_INPUT_HANDLE_VAL;
     ctx.params->StandardOutput = STD_OUTPUT_HANDLE_VAL;
     ctx.params->StandardError = STD_ERROR_HANDLE_VAL;
+    cursor = reinterpret_cast<uint8_t*>(ctx.params) + 0x500;
     alloc_ustr("C:\\Windows\\System32\\", ctx.params->CurrentDirectoryPath);
     alloc_ustr("C:\\Windows\\System32", ctx.params->DllPath);
     alloc_ustr(win_image_path, ctx.params->ImagePathName);
     alloc_ustr(win_cmd_line, ctx.params->CommandLine);
+
+    auto* env_w = reinterpret_cast<uint16_t*>(cursor);
+    const char* env_vars[] = {
+        "SystemRoot=C:\\Windows",
+        "windir=C:\\Windows",
+        "ComSpec=C:\\Windows\\System32\\cmd.exe",
+        "PATH=C:\\Windows\\System32;C:\\Windows",
+    };
+    size_t pos = 0;
+    for (const char* kv : env_vars) {
+        for (size_t k = 0; kv[k]; ++k) env_w[pos++] = static_cast<uint8_t>(kv[k]);
+        env_w[pos++] = 0;
+    }
+    env_w[pos++] = 0;
+    ctx.params->Environment = reinterpret_cast<PVOID>(env_w);
+    cursor += align_up(pos * 2, 16);
 
     ctx.peb->ImageBaseAddress = ctx.main_image.base;
     ctx.peb->ProcessParameters = reinterpret_cast<PVOID>(ctx.params);
@@ -400,6 +422,43 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
                 }
                 break;
             }
+        }
+
+        auto map_nls = [&](const char* name1, const char* name2) -> PVOID {
+            std::string paths[] = {
+                sandbox_root + "/Windows/System32/" + name1,
+                sandbox_root + "/Windows/System32/" + name2,
+            };
+            for (const auto& p : paths) {
+                std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+                if (!ifs) continue;
+                auto sz = static_cast<size_t>(ifs.tellg());
+                if (sz == 0) continue;
+                ifs.seekg(0);
+                void* mem = mmap_win_va(align_up(sz, 4096), PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+                if (mem == MAP_FAILED) continue;
+                ifs.read(reinterpret_cast<char*>(mem), static_cast<std::streamsize>(sz));
+                mprotect(mem, align_up(sz, 4096), PROT_READ);
+                return reinterpret_cast<PVOID>(mem);
+            }
+            return 0;
+        };
+
+        PVOID cp_data = map_nls("C_1252.NLS", "c_1252.nls");
+        if (!cp_data) cp_data = map_nls("C_936.NLS", "c_936.nls");
+        PVOID oem_data = map_nls("C_437.NLS", "c_437.nls");
+        if (!oem_data) oem_data = cp_data;
+        PVOID case_data = map_nls("l_intl.nls", "L_INTL.NLS");
+        ctx.peb->AnsiCodePageData = cp_data;
+        ctx.peb->OemCodePageData = oem_data;
+        ctx.peb->UnicodeCaseTableData = case_data;
+        if (cp_data && case_data) {
+            std::fprintf(stderr,
+                "[ntkernel] Loaded PEB NLS tables (ACP=0x%llx OEM=0x%llx Case=0x%llx)\n",
+                static_cast<unsigned long long>(cp_data),
+                static_cast<unsigned long long>(oem_data),
+                static_cast<unsigned long long>(case_data));
         }
     }
 

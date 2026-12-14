@@ -154,6 +154,26 @@ NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
     return STATUS_WAIT_0;
 }
 
+NTSTATUS sys_NtCreateIoCompletion(TrapFrame& tf) {
+    auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    if (!out_h) return STATUS_INVALID_PARAMETER;
+    auto obj = std::make_shared<NtObject>();
+    obj->type = NtObjectType::Event;
+    obj->name = "\\IoCompletion";
+    *out_h = ObjectManager::instance().insert(std::move(obj));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtCreateWaitCompletionPacket(TrapFrame& tf) {
+    auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    if (!out_h) return STATUS_INVALID_PARAMETER;
+    auto obj = std::make_shared<NtObject>();
+    obj->type = NtObjectType::Event;
+    obj->name = "\\WaitCompletionPacket";
+    *out_h = ObjectManager::instance().insert(std::move(obj));
+    return STATUS_SUCCESS;
+}
+
 REGISTER_NT_SYSCALL(NtWaitForSingleObject, 0x0004, sys_NtWaitForSingleObject);
 REGISTER_NT_SYSCALL(NtReleaseSemaphore, 0x000A, sys_NtReleaseSemaphore);
 REGISTER_NT_SYSCALL(NtSetEvent, 0x000E, sys_NtSetEvent);
@@ -163,8 +183,10 @@ REGISTER_NT_SYSCALL(NtDelayExecution, 0x0034, sys_NtDelayExecution);
 REGISTER_NT_SYSCALL(NtCreateEvent, 0x0048, sys_NtCreateEvent);
 REGISTER_NT_SYSCALL(NtQuerySystemTime, 0x005A, sys_NtQuerySystemTime);
 REGISTER_NT_SYSCALL(NtWaitForMultipleObjects, 0x005B, sys_NtWaitForMultipleObjects);
+REGISTER_NT_SYSCALL(NtCreateIoCompletion, 0x00B2, sys_NtCreateIoCompletion);
 REGISTER_NT_SYSCALL(NtCreateMutant, 0x00B3, sys_NtCreateMutant);
 REGISTER_NT_SYSCALL(NtCreateSemaphore, 0x00C2, sys_NtCreateSemaphore);
+REGISTER_NT_SYSCALL(NtCreateWaitCompletionPacket, 0x00D2, sys_NtCreateWaitCompletionPacket);
 }
 
 void link_syscalls_sync() {}

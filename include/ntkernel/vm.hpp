@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <sys/types.h>
 #include <vector>
 
 namespace ntkernel {
@@ -15,6 +16,8 @@ struct VmRegion {
     ULONG state = 0;
 };
 
+void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t alignment = 65536);
+
 class VirtualMemoryManager {
 public:
     static VirtualMemoryManager& instance();
@@ -24,7 +27,8 @@ public:
     NTSTATUS allocate(uint64_t& base_addr,
         size_t& region_size,
         ULONG alloc_type,
-        ULONG protect);
+        ULONG protect,
+        size_t alignment = 65536);
 
     NTSTATUS free(uint64_t& base_addr,
         size_t& region_size,

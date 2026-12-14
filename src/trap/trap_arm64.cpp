@@ -94,6 +94,47 @@ void sigtrap_handler(int /*sig*/, siginfo_t* /*info*/, void* uctx) {
 #endif
 }
 
+void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
+#if defined(__aarch64__)
+    auto* uc = reinterpret_cast<ucontext_t*>(uctx);
+    uint64_t pc = uc->uc_mcontext.pc;
+
+    if (sig == SIGILL && pc > 0x10000 && (pc & 3) == 0) {
+        uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
+        // linux traps these in el0, windows doesn't
+        if ((insn & 0xFFFFFFE0u) == 0xD5384240u || (insn & 0xFFFFF000u) == 0xD5380000u) {
+            uint32_t rt = insn & 0x1Fu;
+            if (rt < 31) {
+                uc->uc_mcontext.regs[rt] = 0;
+            }
+            uc->uc_mcontext.pc += 4;
+            return;
+        }
+    }
+
+    std::fprintf(stderr,
+        "[ntkernel][CRASH] signal=%d fault_addr=%p pc=0x%llx lr=0x%llx sp=0x%llx x18=0x%llx\n"
+        "                  x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+        sig,
+        info ? info->si_addr : nullptr,
+        static_cast<unsigned long long>(pc),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[30]),
+        static_cast<unsigned long long>(uc->uc_mcontext.sp),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[18]),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[0]),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[1]),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[2]),
+        static_cast<unsigned long long>(uc->uc_mcontext.regs[3]));
+    if (pc > 0x10000 && (pc & 3) == 0 && sig == SIGILL) {
+        uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
+        std::fprintf(stderr, "                  [pc] insn=0x%08x\n", insn);
+    }
+#else
+    (void)sig; (void)info; (void)uctx;
+#endif
+    _exit(139);
+}
+
 bool install_inverted_seccomp_filter(std::string& err) {
 #if defined(__aarch64__)
     if (g_host_exec_ranges.empty()) {
@@ -253,6 +294,14 @@ bool install_trap_engine(TrapMode mode,
         err = "sigaction(SIGSYS) failed";
         return false;
     }
+
+    struct sigaction sa_segv{};
+    sa_segv.sa_sigaction = sigsegv_handler;
+    sa_segv.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa_segv.sa_mask);
+    sigaction(SIGSEGV, &sa_segv, nullptr);
+    sigaction(SIGBUS, &sa_segv, nullptr);
+    sigaction(SIGILL, &sa_segv, nullptr);
 
     auto apply_patch_mode = [&]() -> bool {
         g_active_mode = TrapMode::Patch;

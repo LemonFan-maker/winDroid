@@ -74,7 +74,29 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
     }
     const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
     std::string name = NtVfs::utf16_to_utf8(*ustr);
-    (void)name;
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [OpenSection] name='%s' root=0x%llx\n",
+            name.c_str(), static_cast<unsigned long long>(oa->RootDirectory));
+    }
+
+    if (name == "\\Windows\\SharedSection" || name == "\\Sessions\\1\\Windows\\SharedSection" ||
+        name.find("SharedSection") != std::string::npos) {
+        constexpr size_t kSharedSize = 64 * 1024;
+        int mfd = static_cast<int>(::syscall(SYS_memfd_create, "windroid_csr_shared", 0));
+        if (mfd < 0 || ::ftruncate(mfd, static_cast<off_t>(kSharedSize)) != 0) {
+            if (mfd >= 0) ::close(mfd);
+            return STATUS_NO_MEMORY;
+        }
+        auto sec = std::make_shared<NtObject>();
+        sec->type = NtObjectType::Section;
+        sec->fd = mfd;
+        sec->name = name;
+        sec->section_is_image = false;
+        sec->section_size = kSharedSize;
+        *handle_out = ObjectManager::instance().insert(std::move(sec));
+        return STATUS_SUCCESS;
+    }
+
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
@@ -121,6 +143,12 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
 
         *base_ptr = img.base;
         *view_size_ptr = img.size;
+        std::fprintf(stderr,
+            "[ntkernel] Dynamically mapped DLL '%s' @ 0x%llx (size=0x%zx, ssns=%zu)\n",
+            sec->host_path.c_str(),
+            static_cast<unsigned long long>(img.base),
+            img.size,
+            ssn_cnt);
         return STATUS_SUCCESS;
     }
 
@@ -131,12 +159,18 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
     len = align_up(len, ps);
 
     int prot = VirtualMemoryManager::nt_protect_to_posix(win_protect);
-    void* hint = (*base_ptr != 0) ? reinterpret_cast<void*>(*base_ptr) : nullptr;
-    void* mapped = ::mmap(hint, len, prot, MAP_SHARED, sec->fd, static_cast<off_t>(off));
-    if (mapped == MAP_FAILED) {
-        mapped = ::mmap(hint, len, prot, MAP_PRIVATE, sec->fd, static_cast<off_t>(off));
+    void* mapped = MAP_FAILED;
+    if (*base_ptr != 0 && *base_ptr < 0x00007FFFFFFE0000ULL) {
+        mapped = ::mmap(reinterpret_cast<void*>(*base_ptr), len, prot, MAP_SHARED, sec->fd, static_cast<off_t>(off));
+    }
+    if (mapped == MAP_FAILED || reinterpret_cast<uint64_t>(mapped) >= 0x00007FFFFFFE0000ULL) {
+        if (mapped != MAP_FAILED) ::munmap(mapped, len);
+        mapped = mmap_win_va(len, prot, MAP_SHARED, sec->fd, static_cast<off_t>(off), 65536);
         if (mapped == MAP_FAILED) {
-            return STATUS_NO_MEMORY;
+            mapped = mmap_win_va(len, prot, MAP_PRIVATE, sec->fd, static_cast<off_t>(off), 65536);
+            if (mapped == MAP_FAILED) {
+                return STATUS_NO_MEMORY;
+            }
         }
     }
 

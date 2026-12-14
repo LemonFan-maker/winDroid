@@ -1,7 +1,13 @@
+#include "ntkernel/object.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/vm.hpp"
 
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ntkernel {
@@ -12,7 +18,7 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
     ULONG buf_len = static_cast<ULONG>(arg_at(tf, 2));
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 3));
 
-    if (info_cls == 0) {
+    if (info_cls == 0 || info_cls == 0x3E) {
         struct SYSTEM_BASIC_INFORMATION {
             ULONG Reserved;
             ULONG TimerResolution;
@@ -89,10 +95,211 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
+    if (info_cls == 0x32) {
+        if (ret_len) *ret_len = 8;
+        if (!buf || buf_len < 8) return STATUS_INFO_LENGTH_MISMATCH;
+        uint64_t range_start = 0xFFFF800000000000ULL;
+        std::memcpy(buf, &range_start, 8);
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 0x37) {
+        if (buf_len < 24) return STATUS_INFO_LENGTH_MISMATCH;
+        std::memset(buf, 0, buf_len);
+        long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+        if (nprocs < 1) nprocs = 1;
+        uint64_t mask = (nprocs >= 64) ? ~0ULL : ((1ULL << nprocs) - 1);
+        std::memcpy(buf + 8, &mask, 8);
+        if (ret_len) *ret_len = 24;
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 0xC5) {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
     return STATUS_INVALID_INFO_CLASS;
 }
 
+NTSTATUS sys_NtTraceEvent(TrapFrame& /*tf*/) {
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtManageHotPatch(TrapFrame& /*tf*/) {
+    return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS sys_NtApphelpCacheControl(TrapFrame& /*tf*/) {
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGetNlsSectionPtr(TrapFrame& tf) {
+    ULONG sec_type = static_cast<ULONG>(arg_at(tf, 0));
+    ULONG sec_data = static_cast<ULONG>(arg_at(tf, 1));
+    auto* ptr_out = reinterpret_cast<uint64_t*>(arg_at(tf, 3));
+    auto* size_out = reinterpret_cast<size_t*>(arg_at(tf, 4));
+    if (!ptr_out) return STATUS_INVALID_PARAMETER;
+
+    std::string file_name;
+    if (sec_type == 11) {
+        file_name = "\\??\\C:\\Windows\\System32\\c_" + std::to_string(sec_data) + ".nls";
+    } else if (sec_type == 10) {
+        file_name = "\\??\\C:\\Windows\\System32\\l_intl.nls";
+    } else {
+        file_name = "\\??\\C:\\Windows\\System32\\locale.nls";
+    }
+
+    std::string host_path;
+    if (!NtVfs::instance().resolve_nt_path(file_name, host_path)) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    int fd = ::open(host_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (!NtVfs::instance().resolve_nt_path("\\??\\C:\\Windows\\System32\\l_intl.nls", host_path)) {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        fd = ::open(host_path.c_str(), O_RDONLY);
+        if (fd < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    void* mapped = mmap_win_va(static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0, 65536);
+    ::close(fd);
+    if (mapped == MAP_FAILED) return STATUS_NO_MEMORY;
+
+    *ptr_out = reinterpret_cast<uint64_t>(mapped);
+    if (size_out) *size_out = static_cast<size_t>(st.st_size);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtQuerySystemInformationEx(TrapFrame& tf) {
+    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 0));
+    const auto* in_b = reinterpret_cast<const uint8_t*>(arg_at(tf, 1));
+    ULONG in_len = static_cast<ULONG>(arg_at(tf, 2));
+    auto* out_b = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    ULONG out_len = static_cast<ULONG>(arg_at(tf, 4));
+    auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
+
+    if (info_cls == 0x6B) {
+        ULONG rel = 0xFFFFu;
+        if (in_b && in_len >= 4) {
+            std::memcpy(&rel, in_b, 4);
+        }
+
+        long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+        if (nprocs < 1) nprocs = 1;
+        if (nprocs > 64) nprocs = 64;
+        uint64_t mask = (nprocs == 64) ? ~0ULL : ((1ULL << nprocs) - 1);
+
+        uint8_t record[128] = {0};
+        ULONG rec_size = 0;
+
+        if (rel == 4 /*RelationGroup*/) {
+            rec_size = 0x50;
+            ULONG hdr[2] = {4, rec_size};
+            std::memcpy(record, hdr, 8);
+            USHORT one = 1;
+            std::memcpy(record + 0x08, &one, 2);
+            std::memcpy(record + 0x0A, &one, 2);
+            record[0x20] = static_cast<uint8_t>(nprocs);
+            record[0x21] = static_cast<uint8_t>(nprocs);
+            std::memcpy(record + 0x48, &mask, 8);
+        } else if (rel == 1 /*RelationNumaNode*/ || rel == 6 ) {
+            rec_size = 0x30;
+            ULONG hdr[2] = {1, rec_size};
+            std::memcpy(record, hdr, 8);
+            USHORT one = 1;
+            std::memcpy(record + 0x1E, &one, 2);
+            std::memcpy(record + 0x20, &mask, 8);
+        } else {
+            rec_size = 0x30;
+            ULONG out_rel = (rel == 0xFFFFu) ? 3u : rel;
+            ULONG hdr[2] = {out_rel, rec_size};
+            std::memcpy(record, hdr, 8);
+            USHORT one = 1;
+            std::memcpy(record + 0x1E, &one, 2);
+            std::memcpy(record + 0x20, &mask, 8);
+        }
+
+        if (ret_len) *ret_len = rec_size;
+        if (!out_b || out_len < rec_size) {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        std::memcpy(out_b, record, rec_size);
+        return STATUS_SUCCESS;
+    }
+
+    return STATUS_INVALID_INFO_CLASS;
+}
+
+NTSTATUS sys_NtInitializeNlsFiles(TrapFrame& tf) {
+    auto* base_out = reinterpret_cast<uint64_t*>(arg_at(tf, 0));
+    auto* lcid_out = reinterpret_cast<ULONG*>(arg_at(tf, 1));
+    auto* casing_out = reinterpret_cast<uint64_t*>(arg_at(tf, 2));
+    if (!base_out || !lcid_out) return STATUS_INVALID_PARAMETER;
+
+    std::string host_path;
+    if (!NtVfs::instance().resolve_nt_path("\\??\\C:\\Windows\\System32\\locale.nls", host_path)) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    int fd = ::open(host_path.c_str(), O_RDONLY);
+    if (fd < 0) return STATUS_OBJECT_NAME_NOT_FOUND;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return STATUS_UNSUCCESSFUL;
+    }
+    void* mapped = mmap_win_va(static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0, 65536);
+    ::close(fd);
+    if (mapped == MAP_FAILED) return STATUS_NO_MEMORY;
+
+    *base_out = reinterpret_cast<uint64_t>(mapped);
+    *lcid_out = 0x0804u;
+    if (casing_out) *casing_out = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtQueryInstallUILanguage(TrapFrame& tf) {
+    auto* lang_out = reinterpret_cast<USHORT*>(arg_at(tf, 0));
+    if (!lang_out) return STATUS_INVALID_PARAMETER;
+    *lang_out = 0x0804u;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtIsUILanguageComitted(TrapFrame& /*tf*/) {
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGetMUIRegistryInfo(TrapFrame& /*tf*/) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+NTSTATUS sys_NtQueryLicenseValue(TrapFrame& /*tf*/) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+NTSTATUS sys_NtQueryWnfStateData(TrapFrame& /*tf*/) {
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
 REGISTER_NT_SYSCALL(NtQuerySystemInformation, 0x0036, sys_NtQuerySystemInformation);
+REGISTER_NT_SYSCALL(NtApphelpCacheControl, 0x004C, sys_NtApphelpCacheControl);
+REGISTER_NT_SYSCALL(NtTraceEvent, 0x005E, sys_NtTraceEvent);
+REGISTER_NT_SYSCALL(NtGetMUIRegistryInfo, 0x00FF, sys_NtGetMUIRegistryInfo);
+REGISTER_NT_SYSCALL(NtGetNlsSectionPtr, 0x0102, sys_NtGetNlsSectionPtr);
+REGISTER_NT_SYSCALL(NtInitializeNlsFiles, 0x0108, sys_NtInitializeNlsFiles);
+REGISTER_NT_SYSCALL(NtIsUILanguageComitted, 0x010C, sys_NtIsUILanguageComitted);
+REGISTER_NT_SYSCALL(NtManageHotPatch, 0x011A, sys_NtManageHotPatch);
+REGISTER_NT_SYSCALL(NtQueryInstallUILanguage, 0x015C, sys_NtQueryInstallUILanguage);
+REGISTER_NT_SYSCALL(NtQueryLicenseValue, 0x0160, sys_NtQueryLicenseValue);
+REGISTER_NT_SYSCALL(NtQuerySystemInformationEx, 0x016E, sys_NtQuerySystemInformationEx);
+REGISTER_NT_SYSCALL(NtQueryWnfStateData, 0x0170, sys_NtQueryWnfStateData);
 }
 
 void link_syscalls_system() {}

@@ -70,6 +70,7 @@ extern void link_syscalls_file();
 extern void link_syscalls_section();
 extern void link_syscalls_registry();
 extern void link_syscalls_object();
+extern void link_syscalls_alpc();
 extern void link_syscalls_sync();
 extern void link_syscalls_system();
 
@@ -80,6 +81,7 @@ void register_builtin_syscalls() {
     link_syscalls_section();
     link_syscalls_registry();
     link_syscalls_object();
+    link_syscalls_alpc();
     link_syscalls_sync();
     link_syscalls_system();
 }

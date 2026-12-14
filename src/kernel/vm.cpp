@@ -2,6 +2,7 @@
 #include "ntkernel/trap.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -19,6 +20,38 @@ inline size_t align_up(size_t v, size_t a) {
 inline uint64_t align_down(uint64_t v, size_t a) {
     return v & ~(static_cast<uint64_t>(a) - 1);
 }
+
+std::atomic<uint64_t> g_win_va_cursor{0x00006F0000000000ULL};
+}
+
+void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t alignment) {
+    const size_t ps = page_size();
+    const size_t gran = std::max<size_t>({ps, 65536u, alignment});
+    const size_t map_size = align_up(size, ps);
+
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        uint64_t cur = g_win_va_cursor.load(std::memory_order_relaxed);
+        uint64_t step = align_up(map_size + gran, gran);
+        if (cur <= 0x0000010000000000ULL + step) {
+            cur = 0x00006F0000000000ULL;
+        }
+        uint64_t candidate = align_down(cur - map_size, gran);
+        g_win_va_cursor.store(candidate, std::memory_order_relaxed);
+
+        void* p = mmap(reinterpret_cast<void*>(candidate), map_size, prot, flags, fd, offset);
+        if (p == MAP_FAILED) {
+            continue;
+        }
+        uint64_t addr = reinterpret_cast<uint64_t>(p);
+        if (addr < 0x00007FFFFFFE0000ULL && (addr & (gran - 1)) == 0) {
+            return p;
+        }
+        munmap(p, map_size);
+    }
+
+    uint64_t fallback = align_down(g_win_va_cursor.fetch_sub(align_up(map_size + gran, gran)) - map_size, gran);
+    void* p = mmap(reinterpret_cast<void*>(fallback), map_size, prot, flags | MAP_FIXED_NOREPLACE, fd, offset);
+    return p;
 }
 
 VirtualMemoryManager& VirtualMemoryManager::instance() {
@@ -43,7 +76,8 @@ int VirtualMemoryManager::nt_protect_to_posix(ULONG protect) {
 NTSTATUS VirtualMemoryManager::allocate(uint64_t& base_addr,
     size_t& region_size,
     ULONG alloc_type,
-    ULONG protect) {
+    ULONG protect,
+    size_t alignment) {
     if (region_size == 0) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -56,32 +90,58 @@ NTSTATUS VirtualMemoryManager::allocate(uint64_t& base_addr,
 
     if (base_addr != 0 && !(alloc_type & MEM_RESERVE) && (alloc_type & MEM_COMMIT)) {
         uint64_t aligned_base = align_down(base_addr, ps);
+        size_t commit_size = align_up((base_addr - aligned_base) + region_size, ps);
         for (auto& r : regions_) {
-            if (aligned_base >= r.base && aligned_base + aligned_size <= r.base + r.size) {
-                if (mprotect(reinterpret_cast<void*>(aligned_base), aligned_size, posix_prot) != 0) {
+            if (aligned_base >= r.base && aligned_base + commit_size <= r.base + r.size) {
+                if (mprotect(reinterpret_cast<void*>(aligned_base), commit_size, posix_prot) != 0) {
                     return STATUS_NO_MEMORY;
                 }
                 if (posix_prot & PROT_EXEC) {
-                    patch_svc_in_range(aligned_base, aligned_size);
+                    patch_svc_in_range(aligned_base, commit_size);
                 }
                 r.state |= MEM_COMMIT;
                 r.protect = protect;
                 base_addr = aligned_base;
-                region_size = aligned_size;
+                region_size = commit_size;
                 return STATUS_SUCCESS;
             }
         }
+        if (mprotect(reinterpret_cast<void*>(aligned_base), commit_size, posix_prot) == 0) {
+            if (posix_prot & PROT_EXEC) {
+                patch_svc_in_range(aligned_base, commit_size);
+            }
+            base_addr = aligned_base;
+            region_size = commit_size;
+            return STATUS_SUCCESS;
+        }
+        return STATUS_CONFLICTING_ADDRESSES;
     }
 
-    void* hint = base_addr ? reinterpret_cast<void*>(align_down(base_addr, ps)) : nullptr;
-    void* mapped = mmap(hint, aligned_size, posix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped == MAP_FAILED) {
-        return STATUS_NO_MEMORY;
+    const size_t kGranularity = std::max<size_t>(65536, alignment);
+    const size_t reserve_size = align_up(aligned_size, ps);
+    void* mapped = MAP_FAILED;
+
+    if (base_addr != 0) {
+        uint64_t aligned_hint = align_down(base_addr, kGranularity);
+        mapped = mmap(reinterpret_cast<void*>(aligned_hint),
+            reserve_size, posix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+
+    if (mapped == MAP_FAILED ||
+        reinterpret_cast<uint64_t>(mapped) >= 0x00007FFFFFFE0000ULL ||
+        (reinterpret_cast<uint64_t>(mapped) & (kGranularity - 1)) != 0) {
+        if (mapped != MAP_FAILED) {
+            munmap(mapped, reserve_size);
+        }
+        mapped = mmap_win_va(reserve_size, posix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, kGranularity);
+        if (mapped == MAP_FAILED) {
+            return STATUS_NO_MEMORY;
+        }
     }
 
     VmRegion reg{};
     reg.base = reinterpret_cast<uint64_t>(mapped);
-    reg.size = aligned_size;
+    reg.size = reserve_size;
     reg.protect = protect;
     reg.state = alloc_type & (MEM_RESERVE | MEM_COMMIT);
     regions_.push_back(reg);
