@@ -6,8 +6,10 @@
 #include "ntkernel/vm.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -151,6 +153,44 @@ void blit_rgba_image(uint32_t* fb, int fw, int fh, int dx, int dy, const RgbaIma
     }
 }
 
+std::string strip_menu_mnemonic(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '&') {
+            if (i + 1 < s.size() && s[i + 1] == '&') {
+                out.push_back('&');
+                ++i;
+            }
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+std::vector<std::string> split_text_lines(const std::string& s) {
+    std::vector<std::string> lines;
+    std::string cur;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char ch = s[i];
+        if (ch == '\r') {
+            if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+            lines.push_back(cur);
+            cur.clear();
+        } else if (ch == '\n') {
+            lines.push_back(cur);
+            cur.clear();
+        } else if (ch == '\t') {
+            cur.append("    ");
+        } else {
+            cur.push_back(ch);
+        }
+    }
+    lines.push_back(cur);
+    return lines;
+}
+
 std::string reg_value_to_utf8(const RegistryValue& rv) {
     if ((rv.type == 1 || rv.type == 2) && rv.data.size() >= 2) {
         size_t chars = rv.data.size() / 2;
@@ -175,6 +215,16 @@ std::string strip_mui_placeholders(std::string s) {
     while (!s.empty() && s.back() == ' ') s.pop_back();
     return s;
 }
+}
+
+std::string Win32kState::lower_ascii(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        if (ch == '\0') break;
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
 }
 
 void Win32Window::ensure_canvas() {
@@ -228,7 +278,7 @@ void Win32kState::ensure_initialized() {
     if (initialized_) return;
     initialized_ = true;
 
-    constexpr size_t kSharedWin32kSize = 512 * 1024;
+    constexpr size_t kSharedWin32kSize = 2 * 1024 * 1024;
     void* mem = mmap_win_va(kSharedWin32kSize, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
     if (mem == MAP_FAILED) {
@@ -241,7 +291,8 @@ void Win32kState::ensure_initialized() {
     server_info_addr_ = base;
     handle_table_addr_ = base + 0x8000;
     disp_info_addr_ = base + 0x28000;
-    desktop_heap_addr_ = base + 0x30000;
+    callback_scratch_addr_ = base + 0x30000;
+    desktop_heap_addr_ = base + 0x40000;
 
     // win11 24h2 offsets, don't ask
     auto* si = reinterpret_cast<uint8_t*>(server_info_addr_);
@@ -275,6 +326,30 @@ void Win32kState::ensure_initialized() {
     std::memcpy(mon + 0x1C, rc_mon, 16);
     std::memcpy(mon + 0x2C, rc_work, 16);
     std::memcpy(mon + 0x3C, &dpi, 2);
+
+    auto* desk_info = reinterpret_cast<uint8_t*>(disp_info_addr_ + 0x1800);
+    std::memcpy(desk_info + 0x00, &desktop_heap_addr_, 8);
+
+    {
+        uint32_t cur_slot = 1;
+        uint64_t cur_h = (1ULL << 16) | cur_slot;
+        uint64_t cur_obj = desktop_heap_addr_ + static_cast<uint64_t>(cur_slot) * 512ULL;
+        uint64_t pti = disp_info_addr_ + 0x1000;
+        auto* cs = reinterpret_cast<uint8_t*>(cur_obj);
+        std::memset(cs, 0, 512);
+        std::memcpy(cs + 0x00, &cur_h, 8);
+        std::memcpy(cs + 0x08, &cur_obj, 8);
+        auto* he = reinterpret_cast<uint8_t*>(handle_table_addr_ + static_cast<uint64_t>(cur_slot) * 32ULL);
+        std::memset(he, 0, 32);
+        std::memcpy(he + 0x00, &cur_obj, 8);
+        std::memcpy(he + 0x08, &pti, 8);
+        std::memcpy(he + 0x10, &desktop_heap_addr_, 8);
+        he[0x18] = 3;
+        uint16_t uniq = 1;
+        std::memcpy(he + 0x1A, &uniq, 2);
+        default_cursor_handle_ = cur_h;
+        current_cursor_ = cur_h;
+    }
 
     constexpr size_t kGdiSharedSize = 2 * 1024 * 1024;
     void* gdi_mem = mmap_win_va(kGdiSharedSize, PROT_READ | PROT_WRITE,
@@ -434,6 +509,174 @@ void Win32kState::fill_user_connect_info(void* user_connect_buf, size_t len) {
     fill_shared_info(out + 0x08, len - 0x08);
 }
 
+uint16_t Win32kState::register_window_class(const Win32WindowClass& cls) {
+    ensure_initialized();
+    if (cls.class_name.empty()) return 0;
+
+    std::string key = lower_ascii(cls.class_name);
+    auto it = class_atoms_by_name_.find(key);
+    uint16_t atom = 0;
+    if (it != class_atoms_by_name_.end()) {
+        atom = it->second;
+    } else {
+        atom = next_class_atom_++;
+        if (next_class_atom_ >= 0xFFFEu) next_class_atom_ = 0xC200u;
+        class_atoms_by_name_[key] = atom;
+    }
+
+    Win32WindowClass stored = cls;
+    stored.atom = atom;
+    classes_by_atom_[atom] = std::move(stored);
+    return atom;
+}
+
+bool Win32kState::unregister_window_class(const std::string& name_or_atom) {
+    const auto* cls = find_window_class(name_or_atom);
+    if (!cls) return false;
+    uint16_t atom = cls->atom;
+    std::string key = lower_ascii(cls->class_name);
+    class_atoms_by_name_.erase(key);
+    classes_by_atom_.erase(atom);
+    return true;
+}
+
+const Win32WindowClass* Win32kState::find_window_class_by_atom(uint16_t atom) const {
+    auto it = classes_by_atom_.find(atom);
+    return (it != classes_by_atom_.end()) ? &it->second : nullptr;
+}
+
+const Win32WindowClass* Win32kState::find_window_class(const std::string& name_or_atom) const {
+    if (name_or_atom.empty()) return nullptr;
+    if (name_or_atom[0] == '#' && name_or_atom.size() > 1) {
+        long parsed = std::strtol(name_or_atom.c_str() + 1, nullptr, 10);
+        if (parsed > 0 && parsed <= 0xFFFFL) {
+            if (const auto* by_atom = find_window_class_by_atom(static_cast<uint16_t>(parsed))) {
+                return by_atom;
+            }
+        }
+    }
+    std::string key = lower_ascii(name_or_atom);
+    auto it = class_atoms_by_name_.find(key);
+    if (it == class_atoms_by_name_.end()) return nullptr;
+    return find_window_class_by_atom(it->second);
+}
+
+uint64_t Win32kState::create_menu(bool is_popup, uint64_t pti) {
+    ensure_initialized();
+    uint32_t slot = next_hwnd_slot_++;
+    uint64_t hmenu = (1ULL << 16) | slot;
+
+    Win32Menu m{};
+    m.hmenu = hmenu;
+    m.is_popup = is_popup;
+
+    if (slot < 3584 && desktop_heap_addr_ != 0) {
+        m.menu_struct = desktop_heap_addr_ + static_cast<uint64_t>(slot) * 512ULL;
+        auto* ms = reinterpret_cast<uint8_t*>(m.menu_struct);
+        std::memset(ms, 0, 512);
+        std::memcpy(ms + 0x00, &hmenu, 8);
+        std::memcpy(ms + 0x08, &m.menu_struct, 8);
+        uint32_t flags = is_popup ? 1u : 0u;
+        std::memcpy(ms + 0x28, &flags, 4);
+
+        auto* he = reinterpret_cast<uint8_t*>(handle_table_addr_ + static_cast<uint64_t>(slot) * 32ULL);
+        std::memset(he, 0, 32);
+        std::memcpy(he + 0x00, &m.menu_struct, 8);
+        std::memcpy(he + 0x08, &pti, 8);
+        std::memcpy(he + 0x10, &desktop_heap_addr_, 8);
+        he[0x18] = 2;
+        uint16_t uniq = 1;
+        std::memcpy(he + 0x1A, &uniq, 2);
+    }
+
+    menus_[hmenu] = std::move(m);
+    return hmenu;
+}
+
+bool Win32kState::destroy_menu(uint64_t hmenu) {
+    return menus_.erase(hmenu) > 0;
+}
+
+Win32Menu* Win32kState::get_menu(uint64_t hmenu) {
+    auto it = menus_.find(hmenu);
+    return (it != menus_.end()) ? &it->second : nullptr;
+}
+
+const Win32Menu* Win32kState::get_menu(uint64_t hmenu) const {
+    auto it = menus_.find(hmenu);
+    return (it != menus_.end()) ? &it->second : nullptr;
+}
+
+uint64_t Win32kState::set_cursor(uint64_t hcur) {
+    uint64_t prev = current_cursor_;
+    if (hcur != 0) current_cursor_ = hcur;
+    return prev;
+}
+
+bool Win32kState::open_clipboard(uint64_t hwnd) {
+    clipboard_open_ = true;
+    clipboard_owner_ = hwnd;
+    return true;
+}
+
+bool Win32kState::close_clipboard() {
+    clipboard_open_ = false;
+    return true;
+}
+
+bool Win32kState::empty_clipboard() {
+    clipboard_data_.clear();
+    clipboard_blobs_.clear();
+    return true;
+}
+
+uint64_t Win32kState::set_clipboard_data(uint32_t format, uint64_t data_handle) {
+    clipboard_data_[format] = data_handle;
+    return data_handle;
+}
+
+uint64_t Win32kState::get_clipboard_data(uint32_t format) const {
+    auto it = clipboard_data_.find(format);
+    return (it != clipboard_data_.end()) ? it->second : 0;
+}
+
+bool Win32kState::is_clipboard_format_available(uint32_t format) const {
+    return clipboard_data_.find(format) != clipboard_data_.end();
+}
+
+uint64_t Win32kState::convert_clipboard_mem(const uint8_t* data, size_t len) {
+    if (!data || len == 0 || len > 16 * 1024 * 1024) return 0;
+    uint64_t h = next_clip_mem_handle_++;
+    clipboard_blobs_[h].assign(data, data + len);
+    return h;
+}
+
+const std::vector<uint8_t>* Win32kState::find_clipboard_mem(uint64_t handle) const {
+    auto it = clipboard_blobs_.find(handle);
+    return (it != clipboard_blobs_.end()) ? &it->second : nullptr;
+}
+
+void Win32kState::post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam) {
+    if (msg == 0x0012u) {
+        quit_posted_ = true;
+        quit_code_ = wparam;
+    }
+    msg_queue_.push_back(Win32Msg{hwnd, msg, wparam, lparam});
+}
+
+void Win32kState::post_quit(uint64_t exit_code) {
+    quit_posted_ = true;
+    quit_code_ = exit_code;
+    msg_queue_.push_back(Win32Msg{0, 0x0012u, exit_code, 0});
+}
+
+bool Win32kState::pop_message(Win32Msg& out_msg, bool remove) {
+    if (msg_queue_.empty()) return false;
+    out_msg = msg_queue_.front();
+    if (remove) msg_queue_.pop_front();
+    return true;
+}
+
 uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
     ensure_initialized();
     uint32_t slot = next_hwnd_slot_++;
@@ -443,7 +686,22 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
     w.hwnd = hwnd;
     w.title = expand_branding_tokens(spec.title);
 
-    if (slot < 512 && desktop_heap_addr_ != 0) {
+    if (const auto* reg_cls = find_window_class(w.class_name)) {
+        w.class_name = reg_cls->class_name;
+        w.class_atom = reg_cls->atom;
+        w.class_style = reg_cls->style;
+        w.wnd_proc = reg_cls->wnd_proc;
+        w.hbr_background = reg_cls->hbr_background;
+        w.is_ansi = reg_cls->is_ansi;
+    }
+
+    if (w.parent == 0 && w.menu_or_id != 0 && get_menu(w.menu_or_id) != nullptr) {
+        w.hmenu = w.menu_or_id;
+    }
+    if ((w.style & 0x00200000u) != 0) w.vscroll.visible = true;
+    if ((w.style & 0x00100000u) != 0) w.hscroll.visible = true;
+
+    if (slot < 3584 && desktop_heap_addr_ != 0) {
         w.wnd_struct = desktop_heap_addr_ + static_cast<uint64_t>(slot) * 512ULL;
         auto* ws = reinterpret_cast<uint8_t*>(w.wnd_struct);
         std::memset(ws, 0, 512);
@@ -453,6 +711,15 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         std::memcpy(ws + 0x10, &pti, 8);
         std::memcpy(ws + 0x18, &w.ex_style, 4);
         std::memcpy(ws + 0x1C, &w.style, 4);
+        std::memcpy(ws + 0x20, &w.hinstance, 8);
+
+        if (w.wnd_proc != 0) {
+            ws[0x12] = w.is_ansi ? 0x08u : 0x00u;
+            std::memcpy(ws + 0x78, &w.wnd_proc, 8);
+        } else {
+            ws[0x12] = 0x04u; // WF_SERVERSIDEPROC routes built-in controls to NtUserMessageCall
+        }
+
         if (w.class_name == "#32770") {
             uint16_t fnid_dialog = 0x02A4;
             std::memcpy(ws + 0x2A, &fnid_dialog, 2);
@@ -468,6 +735,14 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         std::memcpy(ws + 0x128, &extra_ptr, 8);
         std::memcpy(ws + 0x168, &dlg_ptr, 8);
         std::memcpy(ws + 0x140, &w.menu_or_id, 8);
+
+        auto* cls_mem = ws + 0x1E0;
+        uint16_t atom_val = (w.class_atom != 0) ? w.class_atom : 0xC000u;
+        uint16_t fnid_val = (w.class_name == "#32770") ? 0x02A4u : 0x0000u;
+        std::memcpy(cls_mem + 0x02, &atom_val, 2);
+        std::memcpy(cls_mem + 0x04, &fnid_val, 2);
+        std::memcpy(cls_mem + 0x06, &atom_val, 2);
+        std::memcpy(cls_mem + 0x08, &w.class_style, 4);
 
         if (w.parent != 0) {
             auto pit = windows_.find(w.parent);
@@ -502,14 +777,23 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         he[0x18] = 1;
         uint16_t uniq = 1;
         std::memcpy(he + 0x1A, &uniq, 2);
-
-        auto* desk_info = reinterpret_cast<uint8_t*>(disp_info_addr_ + 0x1800);
-        std::memcpy(desk_info + 0x00, &desktop_heap_addr_, 8);
     }
 
     windows_[hwnd] = std::move(w);
     window_order_.push_back(hwnd);
     return hwnd;
+}
+
+bool Win32kState::destroy_window(uint64_t hwnd) {
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end()) return false;
+    it->second.visible = false;
+    if (caret_.hwnd == hwnd) {
+        caret_.visible = false;
+        caret_.created = false;
+        caret_.hwnd = 0;
+    }
+    return true;
 }
 
 Win32Window* Win32kState::get_window(uint64_t hwnd) {
@@ -615,12 +899,15 @@ void Win32kState::composite_desktop() {
             }
         }
 
+        const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
+        const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
         const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
         const int title_h = has_caption ? 34 : 0;
+        const int menu_h = has_menubar ? 28 : 0;
         const int client_w = std::max(120, win.w);
         const int client_h = std::max(60, win.h + banner_pad);
         const int outer_w = client_w;
-        const int outer_h = title_h + client_h;
+        const int outer_h = title_h + menu_h + client_h;
 
         int outer_x = win.x;
         int outer_y = win.y;
@@ -639,9 +926,20 @@ void Win32kState::composite_desktop() {
             fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h, outer_w - 2, 10, 0xFFF5F5F5u);
             fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h - 1, outer_w - 2, 1, 0xFFE3E3E3u);
 
+            int title_tx = outer_x + 16;
+            if (win.class_name != "#32770") {
+                int ix = outer_x + 12;
+                int iy = outer_y + 9;
+                fill_round_rect_aa(fb, fw, fh, ix, iy, 16, 16, 3.0f, 0xFF0078D4u, 0xFF005A9Eu, 1.0f);
+                fill_rect_alpha(fb, fw, fh, ix + 3, iy + 4, 10, 2, 0xFFFFFFFFu);
+                fill_rect_alpha(fb, fw, fh, ix + 3, iy + 8, 10, 2, 0xCCFFFFFFu);
+                fill_rect_alpha(fb, fw, fh, ix + 3, iy + 12, 7, 2, 0xAAFFFFFFu);
+                title_tx = outer_x + 34;
+            }
+
             if (!win.title.empty()) {
                 FontEngine::instance().draw_text_line(
-                    fb, fw, fh, outer_x + 16, outer_y + 9, win.title, 14, 0xFF1A1A1Au);
+                    fb, fw, fh, title_tx, outer_y + 9, win.title, 14, 0xFF1A1A1Au);
             }
 
             int btn_right = outer_x + outer_w - 24;
@@ -666,8 +964,37 @@ void Win32kState::composite_desktop() {
             }
         }
 
+        if (has_menubar) {
+            int my = outer_y + title_h;
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, my, outer_w - 2, menu_h, 0xFFF8F9FAu);
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, my + menu_h - 1, outer_w - 2, 1, 0xFFE1E4E8u);
+
+            int mx = outer_x + 12;
+            for (size_t mi = 0; mi < top_menu->items.size(); ++mi) {
+                const auto& item = top_menu->items[mi];
+                if ((item.f_type & 0x0800u) != 0) {
+                    fill_rect_alpha(fb, fw, fh, mx + 4, my + 6, 1, menu_h - 12, 0xFFD0D5DDu);
+                    mx += 10;
+                    continue;
+                }
+                std::string label = strip_menu_mnemonic(item.text);
+                if (label.empty()) continue;
+                int tw = FontEngine::instance().measure_text_width(label, 13);
+                int item_w = tw + 18;
+                if (mx + item_w > outer_x + outer_w - 8) break;
+                if (mi == 0) {
+                    fill_round_rect_aa(fb, fw, fh, mx, my + 3, item_w, menu_h - 7, 4.0f,
+                        0xFFEFF4F9u, 0x00000000u, 0.0f);
+                }
+                uint32_t tc = ((item.f_state & 0x3u) != 0) ? 0xFF9CA3AFu : 0xFF1F2937u;
+                FontEngine::instance().draw_text_line(
+                    fb, fw, fh, mx + 9, my + 6, label, 13, tc);
+                mx += item_w + 4;
+            }
+        }
+
         const int client_x = outer_x;
-        const int client_y = outer_y + title_h;
+        const int client_y = outer_y + title_h + menu_h;
 
         if (!win.client_canvas.empty() && win.w > 0 && win.h > 0) {
             int max_cy = std::min(win.h, client_h);
@@ -703,6 +1030,7 @@ void Win32kState::composite_desktop() {
             int cy = client_y + ch->y + banner_pad;
             int cw = ch->w;
             int ch_h = ch->h;
+            std::string cls_lo = lower_ascii(ch->class_name);
 
             if (!ch->client_canvas.empty() && cw > 0 && ch_h > 0) {
                 for (int py = 0; py < ch_h; ++py) {
@@ -715,7 +1043,7 @@ void Win32kState::composite_desktop() {
                 }
             }
 
-            if (ch->class_name == "Static") {
+            if (cls_lo == "static") {
                 uint32_t st_type = ch->style & 0x1Fu;
                 if (st_type == 0x10u) {
                     fill_rect_alpha(fb, fw, fh, cx, cy, cw, 1, 0xFFD6D6D6u);
@@ -729,35 +1057,194 @@ void Win32kState::composite_desktop() {
                             fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF1A1A1Au, false);
                     }
                 }
-            } else if (ch->class_name == "SysLink") {
+            } else if (cls_lo == "syslink") {
                 if (!ch->title.empty()) {
                     FontEngine::instance().draw_text_wrapped(
                         fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF1A1A1Au, true, 0xFF0067C0u);
                 }
-            } else if (ch->class_name == "Button") {
+            } else if (cls_lo == "button") {
                 bool is_def = (ch->style & 0x0Fu) == 0x01u;
-                uint32_t fill_col = 0xFFFFFFFFu;
-                uint32_t border_col = is_def ? 0xFF0067C0u : 0xFFC8C8C8u;
+                uint32_t fill_col = is_def ? 0xFF0067C0u : 0xFFFFFFFFu;
+                uint32_t border_col = is_def ? 0xFF005A9Eu : 0xFFC8C8C8u;
+                uint32_t text_col = is_def ? 0xFFFFFFFFu : 0xFF141414u;
+                if (win.class_name == "#32770") {
+                    fill_col = 0xFFFFFFFFu;
+                    border_col = is_def ? 0xFF0067C0u : 0xFFC8C8C8u;
+                    text_col = 0xFF141414u;
+                }
                 float border_th = is_def ? 1.8f : 1.0f;
                 fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.5f,
                     fill_col, border_col, border_th);
                 if (!ch->title.empty()) {
-                    int tw = FontEngine::instance().measure_text_width(ch->title, 14);
+                    std::string label = strip_menu_mnemonic(ch->title);
+                    int tw = FontEngine::instance().measure_text_width(label, 14);
                     int tx = cx + std::max(4, (cw - tw) / 2);
                     int ty = cy + std::max(2, (ch_h - 15) / 2);
                     FontEngine::instance().draw_text_line(
-                        fb, fw, fh, tx, ty, ch->title, 14, 0xFF141414u);
+                        fb, fw, fh, tx, ty, label, 14, text_col);
                 }
-            } else if (ch->class_name == "Edit") {
+            } else if (cls_lo == "edit") {
+                bool is_multiline = ((ch->style & 0x0004u) != 0) || (ch_h > 44);
                 fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
-                    0xFFFFFFFFu, 0xFFD0D0D0u, 1.0f);
-                fill_rect_alpha(fb, fw, fh, cx + 2, cy + ch_h - 2, cw - 4, 2, 0xFF0067C0u);
+                    0xFFFFFFFFu, 0xFFD0D5DDu, 1.0f);
+                if (!is_multiline) {
+                    fill_rect_alpha(fb, fw, fh, cx + 2, cy + ch_h - 2, cw - 4, 2, 0xFF0067C0u);
+                    if (!ch->title.empty()) {
+                        FontEngine::instance().draw_text_line(
+                            fb, fw, fh, cx + 8, cy + std::max(2, (ch_h - 15) / 2),
+                            ch->title, 14, 0xFF141414u);
+                    }
+                } else {
+                    int sb_w = ch->vscroll.visible ? 14 : 0;
+                    if (sb_w > 0 && cw > 32) {
+                        int sx = cx + cw - sb_w - 1;
+                        fill_rect_alpha(fb, fw, fh, sx, cy + 1, sb_w, ch_h - 2, 0xFFF8F9FAu);
+                        fill_rect_alpha(fb, fw, fh, sx, cy + 1, 1, ch_h - 2, 0xFFE5E7EBu);
+                        int thumb_h = std::clamp(ch_h / 3, 24, std::max(24, ch_h - 12));
+                        fill_round_rect_aa(fb, fw, fh, sx + 4, cy + 6, 6, thumb_h, 3.0f,
+                            0xFFC0C6CFu, 0, 0.0f);
+                    }
+
+                    auto lines = split_text_lines(ch->title);
+                    const int line_h = 20;
+                    int pad_x = 12;
+                    int pad_y = 10;
+
+                    if (caret_.hwnd == ch->hwnd && caret_.visible) {
+                        int active_line_y = cy + std::clamp(caret_.y - 2, 2, std::max(2, ch_h - line_h - 2));
+                        fill_rect_alpha(fb, fw, fh, cx + 2, active_line_y,
+                            std::max(10, cw - sb_w - 4), line_h, 0xFFF3F8FDu);
+                    }
+
+                    int cur_y = cy + pad_y;
+                    for (size_t li = 0; li < lines.size(); ++li) {
+                        if (cur_y + 15 > cy + ch_h - 4) break;
+                        if (!lines[li].empty()) {
+                            FontEngine::instance().draw_text_line(
+                                fb, fw, fh, cx + pad_x, cur_y, lines[li], 14, 0xFF111827u);
+                        }
+                        cur_y += line_h;
+                    }
+                }
+
+                if (caret_.hwnd == ch->hwnd && caret_.visible) {
+                    int car_x = cx + caret_.x;
+                    int car_y = cy + caret_.y;
+                    int car_w = std::clamp(caret_.width, 2, 8);
+                    int car_h = std::clamp(caret_.height, 12, 24);
+                    fill_rect_alpha(fb, fw, fh, car_x, car_y, car_w, car_h, 0xFF0067C0u);
+                }
+            } else if (cls_lo == "listbox" || cls_lo == "combobox") {
+                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
+                    0xFFFFFFFFu, 0xFFD0D5DDu, 1.0f);
+                const int row_h = 24;
+                int ry = cy + 4;
+                for (size_t i = 0; i < ch->items.size(); ++i) {
+                    if (ry + row_h > cy + ch_h - 2) break;
+                    bool sel = (static_cast<int32_t>(i) == ch->selected_index);
+                    if (sel) {
+                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry, cw - 8, row_h - 2, 4.0f,
+                            0xFFE5F1FBu, 0, 0.0f);
+                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry + 4, 3, row_h - 10, 1.5f,
+                            0xFF0067C0u, 0, 0.0f);
+                    }
+                    FontEngine::instance().draw_text_line(
+                        fb, fw, fh, cx + 14, ry + 4, ch->items[i], 13,
+                        sel ? 0xFF0F172Au : 0xFF334155u);
+                    ry += row_h;
+                }
+            } else if (cls_lo == "systreeview32") {
+                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
+                    0xFFFCFCFDu, 0xFFD0D5DDu, 1.0f);
+                const int row_h = 24;
+                int ry = cy + 6;
+                for (size_t i = 0; i < ch->items.size(); ++i) {
+                    if (ry + row_h > cy + ch_h - 4) break;
+                    const std::string& raw_node = ch->items[i];
+                    int depth = 0;
+                    size_t pos = 0;
+                    while (pos < raw_node.size() && raw_node[pos] == ' ') { ++depth; ++pos; }
+                    int indent = 10 + (depth / 2) * 14;
+                    bool sel = (static_cast<int32_t>(i) == ch->selected_index);
+                    if (sel) {
+                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry, cw - 8, row_h - 2, 4.0f,
+                            0xFFE5F1FBu, 0, 0.0f);
+                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry + 4, 3, row_h - 10, 1.5f,
+                            0xFF0067C0u, 0, 0.0f);
+                    }
+                    int gx = cx + indent;
+                    int gy = ry + 8;
+                    fill_rect_alpha(fb, fw, fh, gx, gy + 1, 5, 1, 0xFF64748Bu);
+                    fill_rect_alpha(fb, fw, fh, gx + 1, gy + 2, 3, 1, 0xFF64748Bu);
+                    fill_rect_alpha(fb, fw, fh, gx + 2, gy + 3, 1, 1, 0xFF64748Bu);
+                    fill_round_rect_aa(fb, fw, fh, gx + 9, ry + 5, 12, 10, 2.0f,
+                        sel ? 0xFF0284C7u : 0xFFF59E0Bu, 0, 0.0f);
+
+                    FontEngine::instance().draw_text_line(
+                        fb, fw, fh, gx + 26, ry + 4, raw_node.substr(pos), 13,
+                        sel ? 0xFF0F172Au : 0xFF1E293Bu);
+                    ry += row_h;
+                }
+            } else if (cls_lo == "syslistview32") {
+                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
+                    0xFFFFFFFFu, 0xFFD0D5DDu, 1.0f);
+                const int hdr_h = 26;
+                fill_rect_alpha(fb, fw, fh, cx + 1, cy + 1, cw - 2, hdr_h, 0xFFF3F4F6u);
+                fill_rect_alpha(fb, fw, fh, cx + 1, cy + hdr_h, cw - 2, 1, 0xFFE2E8F0u);
+
+                int col_x = cx + 10;
+                for (size_t ci = 0; ci < ch->lv_columns.size(); ++ci) {
+                    const auto& col = ch->lv_columns[ci];
+                    if (col_x >= cx + cw - 8) break;
+                    FontEngine::instance().draw_text_line(
+                        fb, fw, fh, col_x, cy + 6, col.text, 12, 0xFF475569u);
+                    col_x += col.width;
+                    if (col_x < cx + cw - 4) {
+                        fill_rect_alpha(fb, fw, fh, col_x - 6, cy + 5, 1, hdr_h - 10, 0xFFD1D5DBu);
+                    }
+                }
+
+                const int row_h = 23;
+                int ry = cy + hdr_h + 2;
+                for (size_t ri = 0; ri < ch->lv_rows.size(); ++ri) {
+                    if (ry + row_h > cy + ch_h - 2) break;
+                    bool sel = (static_cast<int32_t>(ri) == ch->selected_index);
+                    if (sel) {
+                        fill_rect_alpha(fb, fw, fh, cx + 2, ry, cw - 4, row_h, 0xFFE5F1FBu);
+                    } else if ((ri & 1u) == 1u) {
+                        fill_rect_alpha(fb, fw, fh, cx + 2, ry, cw - 4, row_h, 0xFFF9FAFBu);
+                    }
+                    int cell_x = cx + 10;
+                    const auto& row = ch->lv_rows[ri];
+                    for (size_t ci = 0; ci < row.size(); ++ci) {
+                        int col_w = (ci < ch->lv_columns.size()) ? ch->lv_columns[ci].width : 140;
+                        if (cell_x >= cx + cw - 8) break;
+                        if (!row[ci].empty()) {
+                            FontEngine::instance().draw_text_line(
+                                fb, fw, fh, cell_x, ry + 4, row[ci], 13, 0xFF1E293Bu);
+                        }
+                        cell_x += col_w;
+                    }
+                    ry += row_h;
+                }
+            } else if (cls_lo == "msctls_statusbar32") {
+                fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFF1F5F9u);
+                fill_rect_alpha(fb, fw, fh, cx, cy, cw, 1, 0xFFE2E8F0u);
                 if (!ch->title.empty()) {
                     FontEngine::instance().draw_text_line(
-                        fb, fw, fh, cx + 8, cy + std::max(2, (ch_h - 15) / 2),
-                        ch->title, 14, 0xFF141414u);
+                        fb, fw, fh, cx + 12, cy + std::max(2, (ch_h - 14) / 2),
+                        ch->title, 12, 0xFF475569u);
                 }
             }
+        }
+
+        if (caret_.hwnd == win.hwnd && caret_.visible) {
+            int car_x = client_x + caret_.x;
+            int car_y = client_y + caret_.y;
+            fill_rect_alpha(fb, fw, fh, car_x, car_y,
+                std::clamp(caret_.width, 2, 8),
+                std::clamp(caret_.height, 12, 24),
+                0xFF0067C0u);
         }
     }
 

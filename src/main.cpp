@@ -38,7 +38,7 @@ void print_usage(const char* argv0) {
         "  --dump-bmp <path>        Render Win32k desktop & GUI windows to a 32-bit BMP file on exit\n"
         "  --fbdev <dev>            Present Win32k desktop directly to Linux fbdev (e.g. /dev/fb0)\n"
         "  --font <ttf_path>        Preferred TrueType (.ttf/.ttc) UI font for Win32k text rendering\n"
-        "  --headless-frames <N>    Idle PeekMessage cycles before delivering WM_QUIT (default: 3)\n"
+        "  --headless-frames <N>    Idle PeekMessage cycles before delivering WM_QUIT (default: 4)\n"
         "  --trace                  Log every trapped Windows NT / Win32k syscall\n"
         "  -h, --help               Show this help\n",
         argv0, argv0);
@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     std::string fbdev_path;
     std::string custom_font_path;
     std::string listen_spec;
-    int headless_frames = 3;
+    int headless_frames = 4;
     std::vector<std::pair<std::string, std::string>> extra_hives;
     TrapMode trap_mode = TrapMode::Auto;
     bool trace = false;
@@ -144,6 +144,12 @@ int main(int argc, char** argv) {
     register_builtin_syscalls();
     SyscallTable::instance().set_trace(trace);
     NtVfs::instance().set_root(root_dir);
+    if (boot_ntdll && ntdll_path.empty()) {
+        std::string resolved_ntdll;
+        if (NtVfs::instance().resolve_nt_path("C:\\Windows\\System32\\ntdll.dll", resolved_ntdll)) {
+            ntdll_path = resolved_ntdll;
+        }
+    }
     ObjectManager::instance().init_standard_handles();
 
     Win32kState::instance().set_dump_ppm_path(dump_ppm_path);
@@ -179,7 +185,7 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-        "[ntkernel] winDroid v0.5.1 (%zu built-in NT & Win32k syscalls registered)\n",
+        "[ntkernel] winDroid v0.6.0 (%zu built-in NT & Win32k syscalls registered)\n",
         SyscallTable::instance().implemented_count());
 
     GuestProcessContext ctx{};

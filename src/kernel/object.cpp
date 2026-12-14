@@ -1,5 +1,6 @@
 #include "ntkernel/object.hpp"
 
+#include <cctype>
 #include <unistd.h>
 
 namespace ntkernel {
@@ -53,5 +54,39 @@ std::shared_ptr<NtObject> ObjectManager::get(HANDLE h) {
 bool ObjectManager::close(HANDLE h) {
     std::lock_guard<std::mutex> lk(mu_);
     return table_.erase(h) > 0;
+}
+
+std::string ObjectManager::normalize_obj_name(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char ch : raw) {
+        if (ch == '\0') break;
+        if (ch == '/') ch = '\\';
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+void ObjectManager::register_named(const std::string& full_name, std::shared_ptr<NtObject> obj) {
+    if (full_name.empty() || !obj) return;
+    std::string key = normalize_obj_name(full_name);
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    named_objects_[key] = obj;
+}
+
+std::shared_ptr<NtObject> ObjectManager::find_named(const std::string& full_name, NtObjectType expected_type) {
+    if (full_name.empty()) return nullptr;
+    std::string key = normalize_obj_name(full_name);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = named_objects_.find(key);
+    if (it == named_objects_.end()) return nullptr;
+    auto sp = it->second.lock();
+    if (!sp) {
+        named_objects_.erase(it);
+        return nullptr;
+    }
+    if (sp->type != expected_type) return nullptr;
+    return sp;
 }
 }

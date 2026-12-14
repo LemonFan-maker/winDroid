@@ -2,7 +2,9 @@
 
 #include "ntkernel/nt_types.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -23,6 +25,17 @@ enum class NtObjectType {
     Process,
     Thread,
     Token,
+    IoCompletion,
+    WaitCompletionPacket,
+    WorkerFactory,
+    Timer,
+};
+
+struct IoCompletionPacket {
+    uint64_t key_context = 0;
+    uint64_t apc_context = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    uint64_t information = 0;
 };
 
 struct NtObject {
@@ -49,6 +62,20 @@ struct NtObject {
     std::string child_host_exe;
     std::string child_cmdline;
     std::shared_ptr<NtObject> owner_process;
+    std::deque<IoCompletionPacket> iocp_queue;
+    HANDLE wf_iocp_handle = 0;
+    HANDLE wf_process_handle = 0;
+    uint64_t wf_start_routine = 0;
+    uint64_t wf_start_parameter = 0;
+    uint32_t wf_max_threads = 4;
+    uint32_t wf_min_threads = 0;
+    uint64_t wf_stack_reserve = 0;
+    uint64_t wf_stack_commit = 0;
+    bool wf_paused = false;
+    bool wf_shutdown = false;
+    bool timer_armed = false;
+    int32_t timer_period_ms = 0;
+    std::chrono::steady_clock::time_point timer_deadline{};
     bool close_fd_on_destroy = true;
 
     virtual ~NtObject();
@@ -65,12 +92,17 @@ public:
     std::shared_ptr<NtObject> get(HANDLE h);
     bool close(HANDLE h);
 
+    void register_named(const std::string& full_name, std::shared_ptr<NtObject> obj);
+    std::shared_ptr<NtObject> find_named(const std::string& full_name, NtObjectType expected_type);
+    static std::string normalize_obj_name(const std::string& raw);
+
 private:
     ObjectManager() = default;
 
     std::mutex mu_;
     HANDLE next_handle_ = 0x100;
     std::unordered_map<HANDLE, std::shared_ptr<NtObject>> table_;
+    std::unordered_map<std::string, std::weak_ptr<NtObject>> named_objects_;
 };
 
 class NtVfs {

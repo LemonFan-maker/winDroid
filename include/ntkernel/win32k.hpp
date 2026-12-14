@@ -5,17 +5,89 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace ntkernel {
+struct Win32WindowClass {
+    uint16_t atom = 0;
+    uint32_t style = 0;
+    uint64_t wnd_proc = 0;
+    int32_t cb_cls_extra = 0;
+    int32_t cb_wnd_extra = 0;
+    uint64_t hinstance = 0;
+    uint64_t hicon = 0;
+    uint64_t hcursor = 0;
+    uint64_t hbr_background = 0;
+    uint64_t hicon_sm = 0;
+    bool is_ansi = false;
+    std::string class_name;
+    std::string menu_name;
+};
+
+struct Win32MenuItem {
+    uint32_t f_type = 0;
+    uint32_t f_state = 0;
+    uint32_t w_id = 0;
+    uint64_t h_sub_menu = 0;
+    uint64_t item_data = 0;
+    std::string text;
+};
+
+struct Win32Menu {
+    uint64_t hmenu = 0;
+    uint64_t menu_struct = 0;
+    bool is_popup = false;
+    std::vector<Win32MenuItem> items;
+};
+
+struct Win32CaretState {
+    uint64_t hwnd = 0;
+    uint64_t hbitmap = 0;
+    int32_t width = 2;
+    int32_t height = 16;
+    int32_t x = 8;
+    int32_t y = 8;
+    bool created = false;
+    bool visible = false;
+};
+
+struct Win32ScrollInfo {
+    int32_t min_pos = 0;
+    int32_t max_pos = 100;
+    uint32_t page = 10;
+    int32_t pos = 0;
+    int32_t track_pos = 0;
+    bool visible = false;
+    bool enabled = true;
+};
+
+struct Win32ListViewColumn {
+    std::string text;
+    int32_t width = 140;
+};
+
+struct Win32Msg {
+    uint64_t hwnd = 0;
+    uint32_t message = 0;
+    uint64_t wparam = 0;
+    uint64_t lparam = 0;
+};
+
 struct Win32Window {
     uint64_t hwnd = 0;
     uint64_t parent = 0;
     uint64_t menu_or_id = 0;
+    uint64_t hmenu = 0;
     uint64_t hinstance = 0;
     uint64_t wnd_struct = 0;
+    uint64_t wnd_proc = 0;
+    uint64_t user_data = 0;
+    uint64_t hbr_background = 0;
+    uint16_t class_atom = 0;
+    uint32_t class_style = 0;
     uint32_t style = 0;
     uint32_t ex_style = 0;
     int32_t x = 0;
@@ -23,10 +95,23 @@ struct Win32Window {
     int32_t w = 0;
     int32_t h = 0;
     bool visible = false;
+    bool is_ansi = false;
+    bool initial_paint_queued = false;
     uint64_t font_handle = 0;
     std::string class_name;
     std::string title;
-
+    int32_t sel_start = 0;
+    int32_t sel_end = 0;
+    bool modified = false;
+    bool read_only = false;
+    std::vector<std::string> items;
+    std::vector<uint64_t> item_data;
+    int32_t selected_index = -1;
+    std::vector<Win32ListViewColumn> lv_columns;
+    std::vector<std::vector<std::string>> lv_rows;
+    Win32ScrollInfo hscroll{};
+    Win32ScrollInfo vscroll{};
+    std::unordered_map<std::string, uint64_t> props;
     std::vector<uint32_t> client_canvas;
 
     void ensure_canvas();
@@ -47,7 +132,7 @@ struct GdiObject {
     uint32_t bk_color = 0xFFFFFFFFu;
     uint32_t dc_brush_color = 0xFFFFFFFFu;
     uint32_t dc_pen_color = 0xFF000000u;
-    int32_t bk_mode = 2;
+    int32_t bk_mode = 1;
     std::string font_name;
     int32_t font_height = 14;
     int32_t font_weight = 400;
@@ -75,10 +160,44 @@ public:
     void fill_user_connect_info(void* user_connect_buf, size_t len);
     void fill_shared_info(void* shared_info_buf, size_t len);
 
+    uint16_t register_window_class(const Win32WindowClass& cls);
+    bool unregister_window_class(const std::string& name_or_atom);
+    const Win32WindowClass* find_window_class(const std::string& name_or_atom) const;
+    const Win32WindowClass* find_window_class_by_atom(uint16_t atom) const;
+
     uint64_t create_window(const Win32Window& spec, uint64_t pti);
+    bool destroy_window(uint64_t hwnd);
     Win32Window* get_window(uint64_t hwnd);
     const std::vector<uint64_t>& window_order() const { return window_order_; }
     bool has_visible_windows() const;
+
+    uint64_t create_menu(bool is_popup, uint64_t pti);
+    bool destroy_menu(uint64_t hmenu);
+    Win32Menu* get_menu(uint64_t hmenu);
+    const Win32Menu* get_menu(uint64_t hmenu) const;
+
+    uint64_t default_cursor_handle() { ensure_initialized(); return default_cursor_handle_; }
+    uint64_t current_cursor() const { return current_cursor_; }
+    uint64_t set_cursor(uint64_t hcur);
+
+    Win32CaretState& caret() { return caret_; }
+    const Win32CaretState& caret() const { return caret_; }
+
+    bool open_clipboard(uint64_t hwnd);
+    bool close_clipboard();
+    bool empty_clipboard();
+    uint64_t set_clipboard_data(uint32_t format, uint64_t data_handle);
+    uint64_t get_clipboard_data(uint32_t format) const;
+    bool is_clipboard_format_available(uint32_t format) const;
+    uint64_t convert_clipboard_mem(const uint8_t* data, size_t len);
+    const std::vector<uint8_t>* find_clipboard_mem(uint64_t handle) const;
+
+    void post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam);
+    void post_quit(uint64_t exit_code);
+    bool pop_message(Win32Msg& out_msg, bool remove);
+    bool has_queued_messages() const { return !msg_queue_.empty(); }
+    bool quit_posted() const { return quit_posted_; }
+    uint64_t quit_code() const { return quit_code_; }
 
     uint64_t create_gdi_object(const GdiObject& spec);
     GdiObject* get_gdi_object(uint64_t h);
@@ -104,12 +223,12 @@ public:
     bool present_fbdev(const std::string& dev_path);
 
     void present_frame();
-
     void present_outputs();
 
     uint64_t server_info_addr() const { return server_info_addr_; }
     uint64_t handle_table_addr() const { return handle_table_addr_; }
     uint64_t disp_info_addr() const { return disp_info_addr_; }
+    uint64_t callback_scratch_addr() const { return callback_scratch_addr_; }
     uint64_t gdi_shared_table_addr() const { return gdi_shared_table_addr_; }
 
 private:
@@ -117,6 +236,7 @@ private:
 
     void load_branding_assets();
     void flush_configured_outputs();
+    static std::string lower_ascii(const std::string& s);
 
     bool initialized_ = false;
     bool branding_loaded_ = false;
@@ -125,15 +245,34 @@ private:
     uint64_t server_info_addr_ = 0;
     uint64_t handle_table_addr_ = 0;
     uint64_t disp_info_addr_ = 0;
+    uint64_t callback_scratch_addr_ = 0;
     uint64_t desktop_heap_addr_ = 0;
     uint64_t gdi_shared_table_addr_ = 0;
 
-    uint32_t next_hwnd_slot_ = 1;
+    uint32_t next_hwnd_slot_ = 2;
     uint32_t next_gdi_slot_ = 0x100;
+    uint16_t next_class_atom_ = 0xC200;
+    uint64_t next_clip_mem_handle_ = 0xC1B00001ULL;
+    uint64_t default_cursor_handle_ = 0;
+    uint64_t current_cursor_ = 0;
+
+    std::unordered_map<uint16_t, Win32WindowClass> classes_by_atom_;
+    std::unordered_map<std::string, uint16_t> class_atoms_by_name_;
     std::unordered_map<uint64_t, Win32Window> windows_;
     std::vector<uint64_t> window_order_;
+    std::unordered_map<uint64_t, Win32Menu> menus_;
     std::unordered_map<uint64_t, GdiObject> gdi_objects_;
     uint64_t stock_objects_[32] = {0};
+
+    Win32CaretState caret_{};
+    bool clipboard_open_ = false;
+    uint64_t clipboard_owner_ = 0;
+    std::unordered_map<uint32_t, uint64_t> clipboard_data_;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> clipboard_blobs_;
+
+    std::deque<Win32Msg> msg_queue_;
+    bool quit_posted_ = false;
+    uint64_t quit_code_ = 0;
 
     RgbaImage banner_logo_;
     std::unordered_map<std::string, std::string> branding_tokens_;
@@ -142,7 +281,7 @@ private:
     std::string dump_bmp_path_;
     std::string fbdev_path_;
     std::string custom_font_;
-    int headless_frames_ = 3;
+    int headless_frames_ = 4;
 
     uint32_t fb_width_ = 1280;
     uint32_t fb_height_ = 720;

@@ -584,6 +584,73 @@ NTSTATUS sys_NtGdiGetDeviceCaps(TrapFrame& tf) {
     }
 }
 
+uint32_t resolve_brush_handle_argb(GdiObject* dc, uint64_t hbr) {
+    if (hbr == 0) return resolve_dc_brush_argb(dc);
+    if (hbr == Win32kState::instance().get_stock_object(18) && dc) {
+        return dc->dc_brush_color;
+    }
+    if (auto* br = Win32kState::instance().get_gdi_object(hbr)) {
+        return br->color;
+    }
+    if (hbr <= 32) {
+        switch (hbr - 1) {
+            case 4: case 15: return 0xFFF0F0F0u;
+            case 5: return 0xFFFFFFFFu;
+            case 13: case 26: return 0xFF0078D4u;
+            default: return 0xFFFFFFFFu;
+        }
+    }
+    return resolve_dc_brush_argb(dc);
+}
+
+NTSTATUS sys_NtGdiPolyPatBlt(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    uint32_t rop = static_cast<uint32_t>(arg_at(tf, 1));
+    const auto* poly = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
+    uint32_t count = static_cast<uint32_t>(arg_at(tf, 3));
+    if (!poly || count == 0 || count > 4096) return 1;
+
+    SurfaceTarget dst{};
+    if (!resolve_dc_surface(dc, dst)) return 1;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        int32_t rx = 0, ry = 0, rcx = 0, rcy = 0;
+        uint64_t hbr = 0;
+        const uint8_t* p = poly + static_cast<size_t>(i) * 24;
+        std::memcpy(&rx, p + 0, 4);
+        std::memcpy(&ry, p + 4, 4);
+        std::memcpy(&rcx, p + 8, 4);
+        std::memcpy(&rcy, p + 12, 4);
+        std::memcpy(&hbr, p + 16, 8);
+
+        uint32_t col = resolve_brush_handle_argb(dc, hbr);
+        if (rop == 0x00000042u) col = 0xFF000000u;
+        else if (rop == 0x00FF0062u) col = 0xFFFFFFFFu;
+        if ((col >> 24) == 0) continue;
+
+        int x0 = std::max(0, rx);
+        int y0 = std::max(0, ry);
+        int x1 = std::min(dst.width, rx + rcx);
+        int y1 = std::min(dst.height, ry + rcy);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = dst.pixels + static_cast<size_t>(y) * dst.width;
+            for (int x = x0; x < x1; ++x) row[x] = col;
+        }
+    }
+    return 1;
+}
+
+NTSTATUS sys_NtGdiGetRealizationInfo(TrapFrame& tf) {
+    uint64_t out_va = arg_at(tf, 1);
+    if (out_va > 0x10000ULL) {
+        auto* out = reinterpret_cast<uint32_t*>(out_va);
+        out[0] = 1;
+        out[1] = 1;
+        out[2] = 0;
+    }
+    return 1;
+}
+
 REGISTER_NT_SYSCALL(NtGdiInit, 0x1200, sys_NtGdiInit);
 REGISTER_NT_SYSCALL(NtGdiInit2, 0x1201, sys_NtGdiInit2);
 REGISTER_NT_SYSCALL(NtGdiGetDeviceCaps, 0x1202, sys_NtGdiGetDeviceCaps);
@@ -613,6 +680,8 @@ REGISTER_NT_SYSCALL(NtGdiStretchBlt, 0x1219, sys_NtGdiStretchBlt);
 REGISTER_NT_SYSCALL(NtGdiTransparentBlt, 0x121A, sys_NtGdiTransparentBlt);
 REGISTER_NT_SYSCALL(NtGdiAlphaBlend, 0x121B, sys_NtGdiAlphaBlend);
 REGISTER_NT_SYSCALL(NtGdiExtTextOutW, 0x121C, sys_NtGdiExtTextOutW);
+REGISTER_NT_SYSCALL(NtGdiPolyPatBlt, 0x121D, sys_NtGdiPolyPatBlt);
+REGISTER_NT_SYSCALL(NtGdiGetRealizationInfo, 0x12D7, sys_NtGdiGetRealizationInfo);
 }
 
 void link_syscalls_win32k_gdi() {}

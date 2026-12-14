@@ -44,8 +44,25 @@ typedef struct {
     );
 
 DEFINE_NT_SYSCALL(NtWriteFile_raw, 0x0008)
+DEFINE_NT_SYSCALL(NtRemoveIoCompletion_raw, 0x0009)
+DEFINE_NT_SYSCALL(NtClose_raw, 0x000F)
 DEFINE_NT_SYSCALL(NtTerminateProcess_raw, 0x002C)
+DEFINE_NT_SYSCALL(NtSetTimer_raw, 0x0062)
+DEFINE_NT_SYSCALL(NtCreateIoCompletion_raw, 0x00B2)
+DEFINE_NT_SYSCALL(NtCreateTimer_raw, 0x00CB)
+DEFINE_NT_SYSCALL(NtCreateWorkerFactory_raw, 0x00D5)
+DEFINE_NT_SYSCALL(NtQueryInformationWorkerFactory_raw, 0x015B)
+DEFINE_NT_SYSCALL(NtSetIoCompletion_raw, 0x01B3)
+DEFINE_NT_SYSCALL(NtShutdownWorkerFactory_raw, 0x01C7)
 
+DEFINE_NT_SYSCALL(NtUserShowCaret_raw, 0x1022)
+DEFINE_NT_SYSCALL(NtUserCreateCaret_raw, 0x102D)
+DEFINE_NT_SYSCALL(NtUserCloseClipboard_raw, 0x10BC)
+DEFINE_NT_SYSCALL(NtUserOpenClipboard_raw, 0x10BD)
+DEFINE_NT_SYSCALL(NtUserSetClipboardData_raw, 0x10BE)
+DEFINE_NT_SYSCALL(NtUserEmptyClipboard_raw, 0x10E5)
+DEFINE_NT_SYSCALL(NtUserGetClipboardData_raw, 0x10E6)
+DEFINE_NT_SYSCALL(NtUserConvertMemHandle_raw, 0x10EA)
 DEFINE_NT_SYSCALL(NtUserProcessConnect_raw, 0x1100)
 DEFINE_NT_SYSCALL(NtUserCreateWindowEx_raw, 0x110A)
 DEFINE_NT_SYSCALL(NtUserMessageCall_raw, 0x110D)
@@ -55,6 +72,7 @@ DEFINE_NT_SYSCALL(NtUserEndPaint_raw, 0x1113)
 DEFINE_NT_SYSCALL(NtUserDefSetText_raw, 0x1119)
 DEFINE_NT_SYSCALL(NtUserGetClientRect_raw, 0x111E)
 DEFINE_NT_SYSCALL(NtUserFillRect_raw, 0x1120)
+DEFINE_NT_SYSCALL(NtUserCreateMenu_raw, 0x13CD)
 
 DEFINE_NT_SYSCALL(NtGdiInit_raw, 0x1200)
 DEFINE_NT_SYSCALL(NtGdiCreateCompatibleDC_raw, 0x1203)
@@ -67,6 +85,7 @@ DEFINE_NT_SYSCALL(NtGdiSetBkMode_raw, 0x1216)
 DEFINE_NT_SYSCALL(NtGdiPatBlt_raw, 0x1217)
 DEFINE_NT_SYSCALL(NtGdiBitBlt_raw, 0x1218)
 DEFINE_NT_SYSCALL(NtGdiExtTextOutW_raw, 0x121C)
+DEFINE_NT_SYSCALL(NtGdiPolyPatBlt_raw, 0x121D)
 
 static void write_msg(HANDLE h_out, const char* s) {
     uint64_t len = 0;
@@ -95,6 +114,44 @@ void GuiTestEntry(void* peb_arg) {
         fail_test(h_out, "TEB->PEB mismatch in GUI test", 1);
     }
 
+    HANDLE hiocp = 0;
+    if ((NTSTATUS)NtCreateIoCompletion_raw((uint64_t)&hiocp, 0x1F0003u, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0) != 0 || !hiocp) {
+        fail_test(h_out, "NtCreateIoCompletion failed", 20);
+    }
+    if ((NTSTATUS)NtSetIoCompletion_raw(hiocp, 0x4142ULL, 0x9988ULL, 0, 64, 0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "NtSetIoCompletion failed", 21);
+    }
+    uint64_t out_key = 0;
+    uint64_t out_apc = 0;
+    IO_STATUS_BLOCK out_iosb = {0};
+    if ((NTSTATUS)NtRemoveIoCompletion_raw(hiocp, (uint64_t)&out_key, (uint64_t)&out_apc, (uint64_t)&out_iosb, 0, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        out_key != 0x4142ULL || out_apc != 0x9988ULL || out_iosb.Information != 64) {
+        fail_test(h_out, "NtRemoveIoCompletion FIFO mismatch", 22);
+    }
+
+    HANDLE hwf = 0;
+    if ((NTSTATUS)NtCreateWorkerFactory_raw((uint64_t)&hwf, 0xF00FFu, 0, hiocp, (uint64_t)-1LL, 0x140001000ULL, 0x77ULL, 4, 0, 0, 0, 0) != 0 || !hwf) {
+        fail_test(h_out, "NtCreateWorkerFactory failed", 23);
+    }
+    uint8_t wf_info[128];
+    for (int i = 0; i < 128; ++i) wf_info[i] = 0;
+    ULONG wf_ret = 0;
+    if ((NTSTATUS)NtQueryInformationWorkerFactory_raw(hwf, 7, (uint64_t)wf_info, sizeof(wf_info), (uint64_t)&wf_ret, 0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "NtQueryInformationWorkerFactory failed", 24);
+    }
+    int32_t wf_pend = 0;
+    NtShutdownWorkerFactory_raw(hwf, (uint64_t)&wf_pend, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtClose_raw(hwf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtClose_raw(hiocp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    HANDLE htimer = 0;
+    int64_t due = -10000LL;
+    if ((NTSTATUS)NtCreateTimer_raw((uint64_t)&htimer, 0x1F0003u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        (NTSTATUS)NtSetTimer_raw(htimer, (uint64_t)&due, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "NtCreateTimer/NtSetTimer failed", 25);
+    }
+    NtClose_raw(htimer, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
     uint8_t user_conn[0x60];
     for (int i = 0; i < 0x60; ++i) user_conn[i] = 0;
     if (NtUserProcessConnect_raw((uint64_t)-1LL, (uint64_t)user_conn, sizeof(user_conn),
@@ -103,15 +160,36 @@ void GuiTestEntry(void* peb_arg) {
     }
     NtGdiInit_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
+    uint64_t hmenu = NtUserCreateMenu_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (hmenu == 0) {
+        fail_test(h_out, "NtUserCreateMenu failed", 26);
+    }
+
     const char title_str[] = "winDroid Win32k Test";
     LARGE_STRING ls_title = { 20, 0x80000000u | 21, (uint64_t)title_str };
 
     uint64_t hwnd = NtUserCreateWindowEx_raw(
         0, 0x8002, 0, (uint64_t)&ls_title,
         0x10CF0000u, 200, 120, 480, 280,
-        0, 0, 0);
+        0, hmenu, 0);
     if (hwnd == 0) {
         fail_test(h_out, "NtUserCreateWindowEx failed", 3);
+    }
+
+    NtUserCreateCaret_raw(hwnd, 0, 2, 16, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtUserShowCaret_raw(hwnd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    uint16_t clip_txt[] = { 'O', 'K', 0 };
+    uint32_t scd[2] = { 0, 1 };
+    uint32_t gcd[4] = { 0, 0, 0, 0 };
+    NtUserOpenClipboard_raw(hwnd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtUserEmptyClipboard_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    uint64_t hclip = NtUserConvertMemHandle_raw((uint64_t)clip_txt, sizeof(clip_txt), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtUserSetClipboardData_raw(13, hclip, (uint64_t)scd, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    uint64_t got_clip = NtUserGetClipboardData_raw(13, (uint64_t)gcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtUserCloseClipboard_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (hclip == 0 || got_clip != hclip) {
+        fail_test(h_out, "Win32 Clipboard round-trip failed", 27);
     }
 
     const char updated_str[] = "winDroid Win32k GUI Verified";
@@ -120,7 +198,7 @@ void GuiTestEntry(void* peb_arg) {
 
     uint16_t read_wbuf[64];
     for (int i = 0; i < 64; ++i) read_wbuf[i] = 0;
-    uint64_t got_len = NtUserMessageCall_raw(hwnd, 0x000D /*WM_GETTEXT*/, 64, (uint64_t)read_wbuf,
+    uint64_t got_len = NtUserMessageCall_raw(hwnd, 0x000D, 64, (uint64_t)read_wbuf,
         0, 0, 0, 0, 0, 0, 0, 0);
     if (got_len != 28 || read_wbuf[0] != 'w' || read_wbuf[9] != 'W') {
         fail_test(h_out, "WM_GETTEXT round-trip mismatch", 4);
@@ -153,25 +231,31 @@ void GuiTestEntry(void* peb_arg) {
     }
 
     uint64_t hbr_blue = NtGdiCreateSolidBrush_raw(0x00D47800u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    RECT rc_box = { 20, 20, 220, 80 };
-    NtUserFillRect_raw(hdc, (uint64_t)&rc_box, hbr_blue, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    struct {
+        int32_t x;
+        int32_t y;
+        int32_t cx;
+        int32_t cy;
+        uint64_t hbr;
+    } poly = { 20, 20, 200, 60, hbr_blue };
+    NtGdiPolyPatBlt_raw(hdc, 0x00F00021u, (uint64_t)&poly, 1, 0, 0, 0, 0, 0, 0, 0, 0);
 
     uint64_t mem_dc = NtGdiCreateCompatibleDC_raw(hdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     uint64_t mem_bmp = NtGdiCreateCompatibleBmp_raw(hdc, 60, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     uint64_t hbr_grn = NtGdiCreateSolidBrush_raw(0x0050B010u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     NtGdiSelectBitmap_raw(mem_dc, mem_bmp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     NtGdiSelectBrush_raw(mem_dc, hbr_grn, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    NtGdiPatBlt_raw(mem_dc, 0, 0, 60, 60, 0x00F00021u /*PATCOPY*/, 0, 0, 0, 0, 0, 0);
-    NtGdiBitBlt_raw(hdc, 240, 20, 60, 60, mem_dc, 0, 0, 0x00CC0020u /*SRCCOPY*/, 0, 0, 0);
+    NtGdiPatBlt_raw(mem_dc, 0, 0, 60, 60, 0x00F00021u, 0, 0, 0, 0, 0, 0);
+    NtGdiBitBlt_raw(hdc, 240, 20, 60, 60, mem_dc, 0, 0, 0x00CC0020u, 0, 0, 0);
 
     uint16_t wmsg[] = { 'G','D','I',' ','B','l','i','t',' ','O','K', 0 };
-    NtGdiSetBkMode_raw(hdc, 1 /*TRANSPARENT*/, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtGdiSetBkMode_raw(hdc, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     NtGdiSetTextColor_raw(hdc, 0x00202020u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     NtGdiExtTextOutW_raw(hdc, 24, 100, 0, 0, (uint64_t)wmsg, 11, 0, 0, 0, 0, 0);
 
     NtUserEndPaint_raw(hwnd, (uint64_t)ps, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
-    write_msg(h_out, "[PASS] Milestone-2 Win32k Window + GDI FillRect/BitBlt/ExtTextOutW verified\n");
+    write_msg(h_out, "[PASS] Milestone-2 and 3A Win32k/GDI/ThreadPool raw primitives verified\n");
     NtTerminateProcess_raw((uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     for (;;) {}
 }

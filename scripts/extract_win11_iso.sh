@@ -11,7 +11,7 @@ OUT_DIR="$2"
 WIM_INDEX="${3:-1}"
 
 if ! command -v 7z >/dev/null 2>&1; then
-  echo "Error: '7z' (p7zip) is required. Install with: sudo pacman -S 7zip  (or apt install p7zip-full)"
+  echo "Error: '7z' (p7zip) is required. Install with: sudo pacman -S 7zip (or apt install p7zip-full)"
   exit 1
 fi
 
@@ -32,7 +32,7 @@ else
   exit 1
 fi
 
-echo "[2/3] Extracting core Windows ARM64 System32 DLLs, cmd.exe, winver.exe, Branding, Fonts, and Hives..."
+echo "[2/3] Extracting Windows ARM64 System32 DLLs, cmd/winver/notepad/regedit, Branding, Fonts, and Hives..."
 if command -v wimextract >/dev/null 2>&1; then
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/ntdll.dll \
@@ -60,6 +60,7 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/imm32.dll \
     /Windows/System32/uxtheme.dll \
     /Windows/System32/comctl32.dll \
+    /Windows/System32/comdlg32.dll \
     /Windows/System32/winbrand.dll \
     /Windows/System32/WindowsCodecs.dll \
     /Windows/System32/msimg32.dll \
@@ -68,6 +69,8 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/oleaut32.dll \
     /Windows/System32/cmd.exe \
     /Windows/System32/winver.exe \
+    /Windows/System32/notepad.exe \
+    /Windows/System32/regedt32.exe \
     /Windows/System32/l_intl.nls \
     /Windows/System32/locale.nls \
     /Windows/System32/C_1252.NLS \
@@ -75,10 +78,15 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/C_437.NLS \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/notepad.exe \
+    /Windows/regedit.exe \
+    --nullglob --dest-dir="${OUT_DIR}/Windows" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/config/SYSTEM \
     /Windows/System32/config/SOFTWARE \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/config" --no-acls
   mkdir -p "${OUT_DIR}/Windows/System32/zh-CN" "${OUT_DIR}/Windows/System32/en-US" \
+    "${OUT_DIR}/Windows/zh-CN" "${OUT_DIR}/Windows/en-US" \
     "${OUT_DIR}/Windows/Branding/Basebrd/zh-CN" "${OUT_DIR}/Windows/Branding/Basebrd/en-US" \
     "${OUT_DIR}/Windows/Branding/ShellBrd" "${OUT_DIR}/Windows/Globalization/Sorting" \
     "${OUT_DIR}/Windows/Fonts"
@@ -92,15 +100,27 @@ if command -v wimextract >/dev/null 2>&1; then
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/zh-CN/cmd.exe.mui \
     /Windows/System32/zh-CN/winver.exe.mui \
+    /Windows/System32/zh-CN/notepad.exe.mui \
     /Windows/System32/zh-CN/shell32.dll.mui \
     /Windows/System32/zh-CN/user32.dll.mui \
+    /Windows/System32/zh-CN/comdlg32.dll.mui \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/zh-CN" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/en-US/cmd.exe.mui \
     /Windows/System32/en-US/winver.exe.mui \
+    /Windows/System32/en-US/notepad.exe.mui \
     /Windows/System32/en-US/shell32.dll.mui \
     /Windows/System32/en-US/user32.dll.mui \
+    /Windows/System32/en-US/comdlg32.dll.mui \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/en-US" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/zh-CN/regedit.exe.mui \
+    /Windows/zh-CN/notepad.exe.mui \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/zh-CN" --no-acls
+  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
+    /Windows/en-US/regedit.exe.mui \
+    /Windows/en-US/notepad.exe.mui \
+    --nullglob --dest-dir="${OUT_DIR}/Windows/en-US" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/Branding/Basebrd/basebrd.dll \
     --nullglob --dest-dir="${OUT_DIR}/Windows/Branding/Basebrd" --no-acls
@@ -122,14 +142,17 @@ else
     "${WIM_INDEX}/Windows/System32/apisetschema.dll" \
     "${WIM_INDEX}/Windows/System32/ucrtbase.dll" \
     "${WIM_INDEX}/Windows/System32/msvcrt.dll" \
+    "${WIM_INDEX}/Windows/System32/comdlg32.dll" \
     "${WIM_INDEX}/Windows/System32/cmd.exe" \
     "${WIM_INDEX}/Windows/System32/winver.exe" \
+    "${WIM_INDEX}/Windows/System32/notepad.exe" \
+    "${WIM_INDEX}/Windows/regedit.exe" \
     "${WIM_INDEX}/Windows/System32/config/SYSTEM" \
     "${WIM_INDEX}/Windows/System32/config/SOFTWARE" \
     -o"${WORK_TMP}/wim" >/dev/null
   cp -a "${WORK_TMP}/wim/${WIM_INDEX}/Windows/." "${OUT_DIR}/Windows/"
 fi
 
-echo "[3/3] Done! Minimal Windows ARM64 rootfs extracted to: ${OUT_DIR}"
+echo "[3/3] Done. Minimal Windows ARM64 rootfs extracted to: ${OUT_DIR}"
 echo "Try running:"
 echo "  ./build-arm64/ntkernel --root ${OUT_DIR} --ntdll ${OUT_DIR}/Windows/System32/ntdll.dll --boot-ntdll --dump-bmp winver.bmp ${OUT_DIR}/Windows/System32/winver.exe"

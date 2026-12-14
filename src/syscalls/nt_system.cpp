@@ -333,7 +333,19 @@ NTSTATUS sys_NtQueryWnfStateNameInformation(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 NTSTATUS sys_NtSetSystemInformation(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+NTSTATUS sys_NtTraceControl(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+NTSTATUS sys_NtSetWnfProcessNotificationEvent(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+NTSTATUS sys_NtSubscribeWnfStateChange(TrapFrame& tf) {
+    auto* out_sub = reinterpret_cast<uint64_t*>(arg_at(tf, 0));
+    if (out_sub) *out_sub = 0x574E4601ULL;
+    return STATUS_SUCCESS;
+}
+NTSTATUS sys_NtUnsubscribeWnfStateChange(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 
+REGISTER_NT_SYSCALL(NtSetWnfProcessNotificationEvent, 0x01C5, sys_NtSetWnfProcessNotificationEvent);
+REGISTER_NT_SYSCALL(NtSubscribeWnfStateChange, 0x01CD, sys_NtSubscribeWnfStateChange);
+REGISTER_NT_SYSCALL(NtTraceControl, 0x01D6, sys_NtTraceControl);
+REGISTER_NT_SYSCALL(NtUnsubscribeWnfStateChange, 0x01E0, sys_NtUnsubscribeWnfStateChange);
 REGISTER_NT_SYSCALL(NtTestAlert, 0x01D3, sys_NtTestAlert);
 REGISTER_NT_SYSCALL(NtQueryDebugFilterState, 0x014C, sys_NtQueryDebugFilterState);
 REGISTER_NT_SYSCALL(NtQueryWnfStateNameInformation, 0x0171, sys_NtQueryWnfStateNameInformation);

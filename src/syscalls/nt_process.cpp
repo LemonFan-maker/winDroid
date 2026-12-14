@@ -593,7 +593,17 @@ NTSTATUS sys_NtRaiseHardError(TrapFrame& tf) {
         }
         std::fprintf(stderr, ")");
     }
-    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, " lr=0x%llx bt=[",
+        static_cast<unsigned long long>(tf.x[30] & 0x00007FFFFFFFFFFFULL));
+    uint64_t fp = tf.x[29];
+    for (int k = 0; k < 8 && fp > 0x10000ULL && fp < 0x00007FFFFFFF0000ULL && (fp & 7) == 0; ++k) {
+        const auto* fr = reinterpret_cast<const uint64_t*>(fp);
+        std::fprintf(stderr, "%s0x%llx", k ? " <- " : "",
+            static_cast<unsigned long long>(fr[1] & 0x00007FFFFFFFFFFFULL));
+        if (fr[0] <= fp) break;
+        fp = fr[0];
+    }
+    std::fprintf(stderr, "]\n");
     return STATUS_SUCCESS;
 }
 

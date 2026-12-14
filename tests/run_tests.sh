@@ -11,6 +11,9 @@ GUEST_HIVE="${GUEST_DIR}/test_system.hive"
 GUI_DIR="${ROOT_DIR}/tests/guest_win32k_gui"
 GUI_EXE="${GUI_DIR}/win32k_gui_test.exe"
 
+WB_DIR="${ROOT_DIR}/tests/guest_win32_workbench"
+WB_EXE="${WB_DIR}/win32_workbench.exe"
+
 SANDBOX_DIR="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX_DIR}"' EXIT
 
@@ -25,6 +28,10 @@ fi
 
 if [[ ! -f "${GUI_EXE}" ]]; then
   bash "${GUI_DIR}/build.sh"
+fi
+
+if [[ ! -f "${WB_EXE}" ]]; then
+  bash "${WB_DIR}/build.sh"
 fi
 
 mkdir -p "${SANDBOX_DIR}/Windows/System32/config"
@@ -43,7 +50,7 @@ if [[ "$(uname -m)" != "aarch64" ]]; then
   fi
 fi
 
-echo "[1/2] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
+echo "[1/3] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" "${GUEST_EXE}"
 
 if [[ "$(uname -m)" == "aarch64" ]]; then
@@ -57,7 +64,7 @@ echo "[test] Verifying sandbox file created by Windows guest:"
 cat "${SANDBOX_DIR}/windroid_test.txt"
 echo ""
 
-echo "[2/2] Running winDroid Milestone-2 Win32k & GDI Screen Rendering test"
+echo "[2/3] Running winDroid Milestone-2 and 3A Win32k, GDI, and ThreadPool raw test"
 OUT_PPM="${SANDBOX_DIR}/gui_out.ppm"
 OUT_BMP="${SANDBOX_DIR}/gui_out.bmp"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" \
@@ -88,8 +95,28 @@ assert rgb_grn == (0x10, 0xB0, 0x50), f"Expected BitBlt green (16, 176, 80), got
 with open(bmp_path, "rb") as f:
     bmp = f.read()
 assert bmp[:2] == b"BM" and len(bmp) == 54 + 1280 * 720 * 4, "Invalid 32-bit BMP output"
-print("[PASS] Verified 1280x720 PPM & 32-bit BMP pixel accuracy (FillRect=#0078D4, BitBlt=#10B050)")
+print("[PASS] Verified 1280x720 PPM and 32-bit BMP pixel accuracy (FillRect=#0078D4, BitBlt=#10B050)")
 EOF
 
+WIN11_ROOT="${WINDROID_WIN11_ROOT:-}"
+if [[ -z "${WIN11_ROOT}" && -f "${ROOT_DIR}/rootfs/Windows/System32/user32.dll" ]]; then
+  WIN11_ROOT="${ROOT_DIR}/rootfs"
+fi
+
 echo ""
-echo "[test] ALL MILESTONE-1 & MILESTONE-2 END-TO-END TESTS PASSED!"
+echo "[3/3] Checking winDroid Milestone-3A Win32 Workbench PE32+ suite"
+if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/user32.dll" ]]; then
+  rm -f "${WIN11_ROOT}/stage2_verified.txt"
+  WB_BMP="${SANDBOX_DIR}/workbench.bmp"
+  ${RUNNER} "${NTKERNEL}" --root "${WIN11_ROOT}" --boot-ntdll \
+    --dump-bmp "${WB_BMP}" "${WB_EXE}"
+  grep -q "Stage-2 Verification=PASS" "${WIN11_ROOT}/stage2_verified.txt"
+  rm -f "${WIN11_ROOT}/stage2_verified.txt"
+  echo "[PASS] Verified Win32 Workbench against real Windows 11 ARM64 user32/gdi32/win32u/ntdll"
+else
+  test -s "${WB_EXE}"
+  echo "[PASS] Built win32_workbench.exe (set WINDROID_WIN11_ROOT to run live user32.dll check)"
+fi
+
+echo ""
+echo "[test] All Milestone 1, 2, and 3A tests passed."

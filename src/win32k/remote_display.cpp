@@ -1,5 +1,6 @@
 #include "ntkernel/remote_display.hpp"
 #include "ntkernel/drm_panthor.hpp"
+#include "ntkernel/ttf_font.hpp"
 #include "ntkernel/win32k.hpp"
 
 #include <algorithm>
@@ -41,6 +42,22 @@ std::string query_param_str(const std::string& target, const std::string& key) {
     return target.substr(start, (end == std::string::npos) ? std::string::npos : (end - start));
 }
 
+std::string strip_amp(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '&') {
+            if (i + 1 < s.size() && s[i + 1] == '&') {
+                out.push_back('&');
+                ++i;
+            }
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
 const char* kViewerHtml = R"HTML(<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -76,7 +93,7 @@ const char* kViewerHtml = R"HTML(<!doctype html>
 </head>
 <body>
 <header>
-  <div><strong>winDroid v0.5.1</strong> · Windows 11 ARM64 Headless Display</div>
+  <div><strong>winDroid v0.6.0</strong> · Windows 11 ARM64 Headless Display</div>
   <div id="gpu" class="badge">Connecting...</div>
 </header>
 <div class="stage">
@@ -215,7 +232,8 @@ static bool get_top_window_outer_rect(Win32Window& win,
     int fw, int fh,
     int& out_x, int& out_y,
     int& out_w, int& out_h,
-    int& out_title_h, int& out_banner_pad) {
+    int& out_title_h, int& out_menu_h,
+    int& out_banner_pad) {
     if (win.parent != 0 || !win.visible) return false;
     out_banner_pad = 0;
     if (win.class_name == "#32770") {
@@ -227,10 +245,13 @@ static bool get_top_window_outer_rect(Win32Window& win,
             }
         }
     }
+    const auto* top_menu = (win.hmenu != 0) ? Win32kState::instance().get_menu(win.hmenu) : nullptr;
+    bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
     bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
     out_title_h = has_caption ? 34 : 0;
+    out_menu_h = has_menubar ? 28 : 0;
     out_w = std::max(120, win.w);
-    out_h = out_title_h + std::max(60, win.h + out_banner_pad);
+    out_h = out_title_h + out_menu_h + std::max(60, win.h + out_banner_pad);
     out_x = win.x;
     out_y = win.y;
     if (win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
@@ -249,8 +270,8 @@ void RemoteDisplayServer::handle_click(int x, int y) {
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* win = w32.get_window(*it);
         if (!win) continue;
-        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, bpad = 0;
-        if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, bpad)) continue;
+        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0, bpad = 0;
+        if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, menu_h, bpad)) continue;
 
         if (x < ox || x >= ox + ow || y < oy || y >= oy + oh) continue;
 
@@ -261,12 +282,39 @@ void RemoteDisplayServer::handle_click(int x, int y) {
             return;
         }
 
+        if (menu_h > 0 && y >= oy + title_h && y < oy + title_h + menu_h) {
+            if (const auto* menu = w32.get_menu(win->hmenu)) {
+                int mx = ox + 12;
+                for (const auto& item : menu->items) {
+                    if ((item.f_type & 0x0800u) != 0) { mx += 10; continue; }
+                    std::string label = strip_amp(item.text);
+                    if (label.empty()) continue;
+                    int item_w = FontEngine::instance().measure_text_width(label, 13) + 18;
+                    if (x >= mx && x < mx + item_w) {
+                        uint32_t cmd_id = item.w_id;
+                        if (cmd_id == 0 && item.h_sub_menu != 0) {
+                            if (const auto* sub = w32.get_menu(item.h_sub_menu)) {
+                                if (!sub->items.empty()) cmd_id = sub->items.front().w_id;
+                            }
+                        }
+                        if (cmd_id != 0) {
+                            w32.post_message(win->hwnd, 0x0111u, cmd_id, 0);
+                            bump_revision();
+                        }
+                        return;
+                    }
+                    mx += item_w + 4;
+                }
+            }
+            return;
+        }
+
         int client_x = ox;
-        int client_y = oy + title_h;
+        int client_y = oy + title_h + menu_h;
         for (uint64_t ch_id : order) {
             auto* ch = w32.get_window(ch_id);
             if (!ch || ch->parent != win->hwnd || !ch->visible) continue;
-            if (ch->class_name == "Button") {
+            if (ch->class_name == "Button" || ch->class_name == "button") {
                 int bx = client_x + ch->x;
                 int by = client_y + ch->y + bpad;
                 if (x >= bx && x < bx + ch->w && y >= by && y < by + ch->h) {
@@ -275,7 +323,10 @@ void RemoteDisplayServer::handle_click(int x, int y) {
                         ch->title.c_str(),
                         static_cast<unsigned long long>(ch->menu_or_id),
                         static_cast<unsigned long long>(win->hwnd));
-                    if (ch->menu_or_id == 1 || ch->menu_or_id == 2) {
+                    if (win->wnd_proc > 0x10000ULL) {
+                        w32.post_message(win->hwnd, 0x0111u, ch->menu_or_id & 0xFFFFULL, ch->hwnd);
+                        bump_revision();
+                    } else if (ch->menu_or_id == 1 || ch->menu_or_id == 2) {
                         quit_requested_ = true;
                     }
                     return;
@@ -295,8 +346,8 @@ void RemoteDisplayServer::handle_move_window(int x0, int y0, int x1, int y1) {
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* win = w32.get_window(*it);
         if (!win) continue;
-        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, bpad = 0;
-        if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, bpad)) continue;
+        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0, bpad = 0;
+        if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, menu_h, bpad)) continue;
 
         if (title_h > 0 && x0 >= ox && x0 < ox + ow && y0 >= oy && y0 < oy + title_h) {
             int nx = std::clamp(ox + (x1 - x0), 4, std::max(4, fw - ow - 4));
