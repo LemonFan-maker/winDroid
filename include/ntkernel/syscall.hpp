@@ -58,5 +58,15 @@ struct SyscallAutoRegistrar {
 #define REGISTER_NT_SYSCALL(name, default_ssn, fn) \
     static ::ntkernel::SyscallAutoRegistrar g_reg_##name(#name, (default_ssn), (fn))
 
+struct KernelLaunchConfig {
+    std::string self_exe;
+    std::string root_dir;
+    std::string ntdll_path;
+    std::string trap_arg;
+    bool trace = false;
+};
+
+KernelLaunchConfig& kernel_launch_config();
+
 void register_builtin_syscalls();
 }

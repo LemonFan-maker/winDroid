@@ -22,6 +22,7 @@ void print_usage(const char* argv0) {
         "  --root <dir>             Sandbox C:\\ root directory (default: current dir)\n"
         "  --ntdll <path>           Real Windows ARM64 ntdll.dll (auto-resolves SSNs)\n"
         "  --boot-ntdll             Enter via ntdll!LdrInitializeThunk(PCONTEXT, ntdll_base)\n"
+        "  --cmdline <str>          Explicit Windows CommandLine for PEB\n"
         "  --hive <prefix>=<file>   Mount an extra regf registry hive file\n"
         "  --trap=<auto|seccomp|patch>\n"
         "                           Syscall interception engine (default: auto)\n"
@@ -40,6 +41,8 @@ int main(int argc, char** argv) {
     std::string ntdll_path;
     std::string target_exe;
     std::string extra_args;
+    std::string explicit_cmdline;
+    std::string trap_arg = "--trap=auto";
     std::vector<std::pair<std::string, std::string>> extra_hives;
     TrapMode trap_mode = TrapMode::Auto;
     bool trace = false;
@@ -58,6 +61,8 @@ int main(int argc, char** argv) {
             root_dir = argv[++i];
         } else if (arg == "--ntdll" && i + 1 < argc) {
             ntdll_path = argv[++i];
+        } else if (arg == "--cmdline" && i + 1 < argc) {
+            explicit_cmdline = argv[++i];
         } else if (arg == "--hive" && i + 1 < argc) {
             std::string spec = argv[++i];
             auto eq = spec.find('=');
@@ -69,10 +74,13 @@ int main(int argc, char** argv) {
             extra_hives.emplace_back(spec.substr(0, eq), spec.substr(eq + 1));
         } else if (arg == "--trap=auto") {
             trap_mode = TrapMode::Auto;
+            trap_arg = arg;
         } else if (arg == "--trap=seccomp") {
             trap_mode = TrapMode::Seccomp;
+            trap_arg = arg;
         } else if (arg == "--trap=patch") {
             trap_mode = TrapMode::Patch;
+            trap_arg = arg;
         } else if (!arg.empty() && arg[0] != '-') {
             target_exe = arg;
             for (int j = i + 1; j < argc; ++j) {
@@ -97,6 +105,17 @@ int main(int argc, char** argv) {
     NtVfs::instance().set_root(root_dir);
     ObjectManager::instance().init_standard_handles();
 
+    {
+        auto& cfg = kernel_launch_config();
+        std::error_code ec;
+        auto self_path = fs::read_symlink("/proc/self/exe", ec);
+        cfg.self_exe = (!ec && !self_path.empty()) ? self_path.string() : argv[0];
+        cfg.root_dir = root_dir;
+        cfg.ntdll_path = ntdll_path;
+        cfg.trap_arg = trap_arg;
+        cfg.trace = trace;
+    }
+
     RegistryManager::instance().mount_standard_hives(root_dir);
     for (const auto& [prefix, path] : extra_hives) {
         if (!RegistryManager::instance().mount_hive(prefix, path)) {
@@ -106,7 +125,7 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-        "[ntkernel] winDroid v0.3.0 (%zu built-in NT syscalls registered)\n",
+        "[ntkernel] winDroid v0.4.0 (%zu built-in NT syscalls registered)\n",
         SyscallTable::instance().implemented_count());
 
     GuestProcessContext ctx{};
@@ -138,7 +157,7 @@ int main(int argc, char** argv) {
     }
 
     std::string win_path = "C:\\Windows\\System32\\" + fs::path(target_exe).filename().string();
-    std::string win_cmd = win_path + extra_args;
+    std::string win_cmd = explicit_cmdline.empty() ? (win_path + extra_args) : explicit_cmdline;
     if (!setup_guest_process_env(ctx, win_path, win_cmd, root_dir, err)) {
         std::fprintf(stderr, "[ntkernel][ERROR] %s\n", err.c_str());
         return 1;

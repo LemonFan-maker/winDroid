@@ -3,10 +3,36 @@
 
 #include <chrono>
 #include <ctime>
+#include <sys/wait.h>
 #include <thread>
 
 namespace ntkernel {
 namespace {
+NTSTATUS wait_on_child_process(const std::shared_ptr<NtObject>& proc, const int64_t* timeout_ptr) {
+    if (!proc) return STATUS_WAIT_0;
+    if (proc->child_exited || proc->child_pid <= 0) {
+        return STATUS_WAIT_0;
+    }
+    int flags = (timeout_ptr && *timeout_ptr == 0) ? WNOHANG : 0;
+    int wstatus = 0;
+    pid_t r = ::waitpid(static_cast<pid_t>(proc->child_pid), &wstatus, flags);
+    if (r == 0 && (flags & WNOHANG)) {
+        return STATUS_TIMEOUT;
+    }
+    if (r == static_cast<pid_t>(proc->child_pid)) {
+        proc->child_exited = true;
+        proc->signaled = true;
+        if (WIFEXITED(wstatus)) {
+            proc->child_exit_status = static_cast<NTSTATUS>(WEXITSTATUS(wstatus));
+        } else if (WIFSIGNALED(wstatus)) {
+            proc->child_exit_status = static_cast<NTSTATUS>(0xC0000005u);
+        } else {
+            proc->child_exit_status = STATUS_SUCCESS;
+        }
+    }
+    return STATUS_WAIT_0;
+}
+
 NTSTATUS sys_NtDelayExecution(TrapFrame& tf) {
     auto* interval_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 1));
     if (!interval_ptr) return STATUS_INVALID_PARAMETER;
@@ -116,9 +142,16 @@ NTSTATUS sys_NtReleaseSemaphore(TrapFrame& tf) {
 
 NTSTATUS sys_NtWaitForSingleObject(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
+    auto* timeout_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 2));
     auto obj = ObjectManager::instance().get(h);
     if (!obj) return STATUS_INVALID_HANDLE;
 
+    if (obj->type == NtObjectType::Process) {
+        return wait_on_child_process(obj, timeout_ptr);
+    }
+    if (obj->type == NtObjectType::Thread && obj->owner_process) {
+        return wait_on_child_process(obj->owner_process, timeout_ptr);
+    }
     if (obj->type == NtObjectType::Event) {
         if (obj->signaled) {
             if (!obj->manual_reset) obj->signaled = false;
@@ -143,10 +176,22 @@ NTSTATUS sys_NtWaitForSingleObject(TrapFrame& tf) {
 NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
     ULONG count = static_cast<ULONG>(arg_at(tf, 0));
     auto* handles = reinterpret_cast<const HANDLE*>(arg_at(tf, 1));
+    auto* timeout_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 4));
     if (count == 0 || !handles) return STATUS_INVALID_PARAMETER;
     for (ULONG i = 0; i < count; ++i) {
         auto obj = ObjectManager::instance().get(handles[i]);
-        if (obj && obj->signaled) {
+        if (!obj) continue;
+        if (obj->type == NtObjectType::Process) {
+            NTSTATUS st = wait_on_child_process(obj, timeout_ptr);
+            if (st == STATUS_WAIT_0) return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
+            return st;
+        }
+        if (obj->type == NtObjectType::Thread && obj->owner_process) {
+            NTSTATUS st = wait_on_child_process(obj->owner_process, timeout_ptr);
+            if (st == STATUS_WAIT_0) return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
+            return st;
+        }
+        if (obj->signaled) {
             if (obj->type == NtObjectType::Event && !obj->manual_reset) obj->signaled = false;
             return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
         }

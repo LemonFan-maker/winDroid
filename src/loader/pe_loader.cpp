@@ -361,8 +361,8 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
         cursor += align_up((chars + 1) * 2, 16);
     };
 
-    ctx.params->MaximumLength = 0x1000;
-    ctx.params->Length = 0x440;
+    ctx.params->MaximumLength = 0x2000;
+    ctx.params->Length = 0x2000;
     ctx.params->Flags = 1;
     ctx.params->StandardInput = STD_INPUT_HANDLE_VAL;
     ctx.params->StandardOutput = STD_OUTPUT_HANDLE_VAL;
@@ -375,10 +375,17 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
 
     auto* env_w = reinterpret_cast<uint16_t*>(cursor);
     const char* env_vars[] = {
+        "SystemDrive=C:",
         "SystemRoot=C:\\Windows",
         "windir=C:\\Windows",
         "ComSpec=C:\\Windows\\System32\\cmd.exe",
         "PATH=C:\\Windows\\System32;C:\\Windows",
+        "PATHEXT=.COM;.EXE;.BAT;.CMD",
+        "TEMP=C:\\Windows\\Temp",
+        "TMP=C:\\Windows\\Temp",
+        "USERPROFILE=C:\\Windows",
+        "HOMEDRIVE=C:",
+        "HOMEPATH=\\Windows",
     };
     size_t pos = 0;
     for (const char* kv : env_vars) {
@@ -387,6 +394,8 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     }
     env_w[pos++] = 0;
     ctx.params->Environment = reinterpret_cast<PVOID>(env_w);
+    uint64_t env_bytes = pos * 2;
+    std::memcpy(reinterpret_cast<uint8_t*>(ctx.params) + 0x3F0, &env_bytes, sizeof(env_bytes));
     cursor += align_up(pos * 2, 16);
 
     ctx.peb->ImageBaseAddress = ctx.main_image.base;

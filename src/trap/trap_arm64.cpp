@@ -163,6 +163,10 @@ bool install_inverted_seccomp_filter(std::string& err) {
     const uint32_t off_ip_lo = static_cast<uint32_t>(offsetof(seccomp_data, instruction_pointer));
     const uint32_t off_ip_hi = off_ip_lo + 4;
 
+    prog.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, off_ip_hi));
+    prog.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x00008000u, 0, 1));
+    prog.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
     for (const auto& [start, end] : ranges) {
         uint32_t start_hi = static_cast<uint32_t>(start >> 32);
         uint32_t start_lo = static_cast<uint32_t>(start & 0xFFFFFFFFu);
@@ -277,6 +281,12 @@ bool install_trap_engine(TrapMode mode,
     const GuestProcessContext& ctx,
     TrapMode& active_mode,
     std::string& err) {
+    sigset_t unblock_mask;
+    sigemptyset(&unblock_mask);
+    sigaddset(&unblock_mask, SIGTRAP);
+    sigaddset(&unblock_mask, SIGSYS);
+    sigprocmask(SIG_UNBLOCK, &unblock_mask, nullptr);
+
     struct sigaction sa_trap{};
     sa_trap.sa_sigaction = sigtrap_handler;
     sa_trap.sa_flags = SA_SIGINFO;

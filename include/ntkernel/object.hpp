@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ntkernel {
 enum class NtObjectType {
@@ -38,6 +39,16 @@ struct NtObject {
     uint64_t section_size = 0;
     uint32_t key_hive_id = 0;
     uint32_t key_cell_offset = 0;
+    std::vector<std::string> dir_entries;
+    size_t dir_index = 0;
+    bool dir_initialized = false;
+    int child_pid = -1;
+    NTSTATUS child_exit_status = STATUS_PENDING;
+    bool child_exited = false;
+    bool child_started = false;
+    std::string child_host_exe;
+    std::string child_cmdline;
+    std::shared_ptr<NtObject> owner_process;
     bool close_fd_on_destroy = true;
 
     virtual ~NtObject();

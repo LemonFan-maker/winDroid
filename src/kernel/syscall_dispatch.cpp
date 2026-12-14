@@ -64,6 +64,11 @@ NTSTATUS SyscallTable::dispatch(TrapFrame& tf) {
     return st;
 }
 
+KernelLaunchConfig& kernel_launch_config() {
+    static KernelLaunchConfig cfg;
+    return cfg;
+}
+
 extern void link_syscalls_process();
 extern void link_syscalls_vm();
 extern void link_syscalls_file();

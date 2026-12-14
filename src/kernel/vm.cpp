@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -226,12 +227,38 @@ NTSTATUS VirtualMemoryManager::protect(uint64_t& base_addr,
 }
 
 NTSTATUS VirtualMemoryManager::query(uint64_t addr, VmRegion& out_region) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& r : regions_) {
-        if (addr >= r.base && addr < r.base + r.size) {
-            out_region = r;
-            return STATUS_SUCCESS;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& r : regions_) {
+            if (addr >= r.base && addr < r.base + r.size) {
+                out_region = r;
+                return STATUS_SUCCESS;
+            }
         }
+    }
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (f) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long start = 0, end = 0;
+            char perms[8] = {0};
+            if (std::sscanf(line, "%llx-%llx %7s", &start, &end, perms) == 3) {
+                if (addr >= start && addr < end) {
+                    out_region.base = start;
+                    out_region.size = static_cast<size_t>(end - start);
+                    out_region.state = MEM_COMMIT;
+                    bool r = (perms[0] == 'r'), w = (perms[1] == 'w'), x = (perms[2] == 'x');
+                    if (x && w) out_region.protect = PAGE_EXECUTE_READWRITE;
+                    else if (x && r) out_region.protect = PAGE_EXECUTE_READ;
+                    else if (w) out_region.protect = PAGE_READWRITE;
+                    else if (r) out_region.protect = PAGE_READONLY;
+                    else out_region.protect = PAGE_NOACCESS;
+                    std::fclose(f);
+                    return STATUS_SUCCESS;
+                }
+            }
+        }
+        std::fclose(f);
     }
     return STATUS_INVALID_PARAMETER;
 }

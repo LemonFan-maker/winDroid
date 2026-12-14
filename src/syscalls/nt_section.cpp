@@ -5,6 +5,8 @@
 #include "ntkernel/vm.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -179,6 +181,97 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtQuerySection(TrapFrame& tf) {
+    HANDLE sec_h = arg_at(tf, 0);
+    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 1));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    size_t buf_len = static_cast<size_t>(arg_at(tf, 3));
+    auto* ret_len = reinterpret_cast<size_t*>(arg_at(tf, 4));
+
+    auto sec = ObjectManager::instance().get(sec_h);
+    if (!sec || sec->type != NtObjectType::Section) return STATUS_INVALID_HANDLE;
+
+    if (info_cls == 0) {
+        struct SECTION_BASIC_INFORMATION {
+            PVOID BaseAddress;
+            ULONG AllocationAttributes;
+            ULONG Padding;
+            uint64_t MaximumSize;
+        };
+        if (ret_len) *ret_len = sizeof(SECTION_BASIC_INFORMATION);
+        if (!buf || buf_len < sizeof(SECTION_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+        SECTION_BASIC_INFORMATION sbi{};
+        sbi.AllocationAttributes = sec->section_is_image ? SEC_IMAGE : 0x08000000u;
+        sbi.MaximumSize = sec->section_size;
+        std::memcpy(buf, &sbi, sizeof(sbi));
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 1) {
+        struct SECTION_IMAGE_INFORMATION {
+            PVOID TransferAddress;
+            ULONG ZeroBits;
+            ULONG Padding0;
+            SIZE_T MaximumStackSize;
+            SIZE_T CommittedStackSize;
+            ULONG SubSystemType;
+            USHORT SubSystemMinorVersion;
+            USHORT SubSystemMajorVersion;
+            USHORT MajorOperatingSystemVersion;
+            USHORT MinorOperatingSystemVersion;
+            USHORT ImageCharacteristics;
+            USHORT DllCharacteristics;
+            USHORT Machine;
+            BOOLEAN ImageContainsCode;
+            UCHAR ImageFlags;
+            ULONG LoaderFlags;
+            ULONG ImageFileSize;
+            ULONG CheckSum;
+        };
+        static_assert(sizeof(SECTION_IMAGE_INFORMATION) == 0x40);
+
+        if (ret_len) *ret_len = sizeof(SECTION_IMAGE_INFORMATION);
+        if (!buf || buf_len < sizeof(SECTION_IMAGE_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!sec->section_is_image || sec->host_path.empty()) return STATUS_SECTION_NOT_IMAGE;
+
+        std::ifstream f(sec->host_path, std::ios::binary);
+        if (!f) return STATUS_INVALID_HANDLE;
+        IMAGE_DOS_HEADER dos{};
+        f.read(reinterpret_cast<char*>(&dos), sizeof(dos));
+        if (!f || dos.e_magic != IMAGE_DOS_SIGNATURE) return STATUS_INVALID_IMAGE_FORMAT;
+        f.seekg(dos.e_lfanew, std::ios::beg);
+        uint32_t sig = 0;
+        IMAGE_FILE_HEADER fh{};
+        IMAGE_OPTIONAL_HEADER64 oh{};
+        f.read(reinterpret_cast<char*>(&sig), sizeof(sig));
+        f.read(reinterpret_cast<char*>(&fh), sizeof(fh));
+        f.read(reinterpret_cast<char*>(&oh), sizeof(oh));
+        if (!f || sig != IMAGE_NT_SIGNATURE || oh.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+
+        SECTION_IMAGE_INFORMATION sii{};
+        sii.TransferAddress = oh.ImageBase + oh.AddressOfEntryPoint;
+        sii.MaximumStackSize = oh.SizeOfStackReserve ? oh.SizeOfStackReserve : 0x100000;
+        sii.CommittedStackSize = oh.SizeOfStackCommit ? oh.SizeOfStackCommit : 0x10000;
+        sii.SubSystemType = oh.Subsystem;
+        sii.SubSystemMajorVersion = oh.MajorSubsystemVersion;
+        sii.SubSystemMinorVersion = oh.MinorSubsystemVersion;
+        sii.MajorOperatingSystemVersion = oh.MajorOperatingSystemVersion;
+        sii.MinorOperatingSystemVersion = oh.MinorOperatingSystemVersion;
+        sii.ImageCharacteristics = fh.Characteristics;
+        sii.DllCharacteristics = oh.DllCharacteristics;
+        sii.Machine = fh.Machine;
+        sii.ImageContainsCode = 1;
+        sii.ImageFileSize = oh.SizeOfImage;
+        sii.CheckSum = oh.CheckSum;
+        std::memcpy(buf, &sii, sizeof(sii));
+        return STATUS_SUCCESS;
+    }
+
+    return STATUS_INVALID_INFO_CLASS;
+}
+
 NTSTATUS sys_NtUnmapViewOfSection(TrapFrame& tf) {
     uint64_t base = arg_at(tf, 1);
     if (base == 0) return STATUS_INVALID_PARAMETER;
@@ -189,6 +282,7 @@ REGISTER_NT_SYSCALL(NtCreateSection, 0x004A, sys_NtCreateSection);
 REGISTER_NT_SYSCALL(NtOpenSection, 0x0037, sys_NtOpenSection);
 REGISTER_NT_SYSCALL(NtMapViewOfSection, 0x0028, sys_NtMapViewOfSection);
 REGISTER_NT_SYSCALL(NtUnmapViewOfSection, 0x002A, sys_NtUnmapViewOfSection);
+REGISTER_NT_SYSCALL(NtQuerySection, 0x0051, sys_NtQuerySection);
 }
 
 void link_syscalls_section() {}

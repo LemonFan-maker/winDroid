@@ -1,27 +1,29 @@
-winDroid (v0.3.0)
+winDroid (v0.4.0)
 
 User-mode Windows NT kernel (ntkernel) for ARM64 Linux and unrooted
 Android. Runs unmodified Windows on ARM64 PE32+ binaries directly on
 AArch64 silicon with no VM, no hypervisor, no CPU emulator, and no Wine
 DLL rewrites.
 
-Unmodified Microsoft Windows 11 24H2 (26100.1) ARM64 cmd.exe boots and
-runs interactively on RK3588S under zero-patch --trap=seccomp.
+Unmodified Microsoft Windows 11 24H2 (26100.1) ARM64 cmd.exe runs ver,
+dir, MUI localization, and nested child processes via NtCreateUserProcess
+on RK3588S under zero-patch --trap=seccomp.
 
 HOW IT WORKS
 
-ntkernel maps guest PE32+ images into the Windows 47-bit user VA space
-(mmap_win_va), sets KUSER_SHARED_DATA at 0x7FFE0000, keeps guest TEB in
-x18 (-ffixed-x18), and traps Windows svc #<SSN> instructions:
+ntkernel maps guest PE32+ images into the Windows 47-bit user VA space,
+populates KUSER_SHARED_DATA at 0x7FFE0000, preserves guest TEB in x18
+(-ffixed-x18), and traps Windows svc #<SSN> instructions:
 
---trap=seccomp: Inverted seccomp BPF allowing only host executable ranges
-from /proc/self/maps. Traps guest svc via SIGSYS with zero code patching.
+--trap=seccomp: Inverted seccomp BPF allowing host exec ranges and
+upper-half vdso, trapping all guest svc via SIGSYS. Survives
+fork()+execve() for child Windows processes.
 
---trap=patch: Rewrites svc #imm to brk #imm (SIGTRAP) under qemu-user or
-restricted kernels.
+--trap=patch: Load-time svc #imm -> brk #imm rewrite (SIGTRAP) for
+qemu-user.
 
-EL0 mrs Xt, CurrentEL instructions (used by unmodified ucrtbase.dll) are
-emulated in the SIGILL handler.
+EL0 mrs Xt, CurrentEL is emulated on SIGILL. NT SSNs are harvested
+dynamically from ntdll.dll exports at load time (489 SSNs on 26100.1).
 
 BUILDING
 
@@ -36,15 +38,11 @@ TESTING
 
 RUNNING WINDOWS 11 CMD.EXE
 
-Extract minimal system files from an official Windows 11 ARM64 ISO:
-
     ./scripts/extract_win11_iso.sh Win11_ARM64.iso ./rootfs
-
-Run cmd.exe natively on ARM64 Linux:
 
     ./build-arm64/ntkernel --trap=seccomp --root ./rootfs \
         --ntdll ./rootfs/Windows/System32/ntdll.dll \
-        --boot-ntdll ./rootfs/Windows/System32/cmd.exe
+        --boot-ntdll ./rootfs/Windows/System32/cmd.exe /c ver
 
 STATUS
 
@@ -54,12 +52,15 @@ engine, dynamic ntdll SSN resolver.
 Milestone 1A (done): inverted seccomp BPF, SEC_IMAGE sections, regf hive
 parser, ApiSetMap, NtContinue, --boot-ntdll.
 
-Milestone 1B (done): 47-bit Windows VA allocator with 16 MiB alignment,
-EL0 mrs CurrentEL emulation, minimal CSR/LPC and ConDrv console bridge,
-72 built-in NT syscalls, 489 dynamically resolved ntdll SSNs, interactive
-Win11 24H2 cmd.exe on RK3588S native seccomp.
+Milestone 1B (done): 47-bit Windows VA allocator, EL0 CurrentEL trap
+emulation, CSR/LPC and ConDrv console bridge, interactive cmd.exe.
 
-Next: NtCreateUserProcess child spawning, directory enumeration, MUI.
+Milestone 1C (done): NtCreateUserProcess, NtResumeThread, waitpid child
+waiting and exit status propagation, seccomp across fork()+execve(),
+NtQueryDirectoryFile wildcards, NtQueryVolumeInformationFile, cmd.exe
+MUI support, 83 built-in NT syscalls.
+
+Next: Win32k/GDI syscall layer (win32u.dll) for unmodified winver.exe.
 
 CLEAN-ROOM NOTICE
 

@@ -1,12 +1,18 @@
 #include "ntkernel/object.hpp"
 #include "ntkernel/syscall.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
+
+namespace fs = std::filesystem;
 
 namespace ntkernel {
 namespace {
@@ -96,6 +102,28 @@ NTSTATUS sys_NtReadFile(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+bool resolve_oa_path(const OBJECT_ATTRIBUTES* oa, std::string& out_nt_path, std::string& out_host_path) {
+    if (!oa || !oa->ObjectName) return false;
+    const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
+    std::string rel = NtVfs::utf16_to_utf8(*ustr);
+
+    if (oa->RootDirectory != 0) {
+        auto root_obj = ObjectManager::instance().get(oa->RootDirectory);
+        if (root_obj && !root_obj->name.empty()) {
+            std::string base = root_obj->name;
+            if (!base.empty() && base.back() != '\\' && base.back() != '/' &&
+                !rel.empty() && rel.front() != '\\' && rel.front() != '/') {
+                base.push_back('\\');
+            }
+            out_nt_path = base + rel;
+            return NtVfs::instance().resolve_nt_path(out_nt_path, out_host_path);
+        }
+    }
+
+    out_nt_path = rel;
+    return NtVfs::instance().resolve_nt_path(out_nt_path, out_host_path);
+}
+
 NTSTATUS sys_NtCreateFile(TrapFrame& tf) {
     auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     ULONG access = static_cast<ULONG>(arg_at(tf, 1));
@@ -138,9 +166,10 @@ NTSTATUS sys_NtCreateFile(TrapFrame& tf) {
     }
 
     std::string host_path;
-    if (!NtVfs::instance().resolve_nt_path(nt_path, host_path)) {
+    if (!resolve_oa_path(oa, nt_path, host_path)) {
         if (SyscallTable::instance().trace_enabled()) {
-            std::fprintf(stderr, "    [CreateFile] path_not_found '%s'\n", nt_path.c_str());
+            std::fprintf(stderr, "    [CreateFile] path_not_found '%s' root=0x%llx\n",
+                nt_path.c_str(), static_cast<unsigned long long>(oa->RootDirectory));
         }
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
@@ -152,9 +181,19 @@ NTSTATUS sys_NtCreateFile(TrapFrame& tf) {
     else if (disp == 0 || disp == 5) flags |= O_CREAT | O_TRUNC;
     else if (disp == 4) flags |= O_TRUNC;
 
+    struct stat st_check{};
+    if (::stat(host_path.c_str(), &st_check) == 0 && S_ISDIR(st_check.st_mode)) {
+        flags = O_RDONLY;
+    }
+
     int fd = ::open(host_path.c_str(), flags, 0644);
     if (fd < 0) {
         return (errno == ENOENT) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_ACCESS_DENIED;
+    }
+
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [OpenFile] '%s' -> '%s' (fd=%d)\n",
+            nt_path.c_str(), host_path.c_str(), fd);
     }
 
     auto obj = std::make_shared<NtObject>();
@@ -211,17 +250,32 @@ NTSTATUS sys_NtOpenFile(TrapFrame& tf) {
     }
 
     std::string host_path;
-    if (!NtVfs::instance().resolve_nt_path(nt_path, host_path)) {
+    if (!resolve_oa_path(oa, nt_path, host_path)) {
         if (SyscallTable::instance().trace_enabled()) {
-            std::fprintf(stderr, "    [CreateFile] path_not_found '%s'\n", nt_path.c_str());
+            std::fprintf(stderr, "    [OpenFile] path_not_found '%s' root=0x%llx\n",
+                nt_path.c_str(), static_cast<unsigned long long>(oa->RootDirectory));
         }
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
 
     bool want_write = (access & (0x40000000u | 0x00000002u | 0x00000004u)) != 0;
-    int fd = ::open(host_path.c_str(), want_write ? O_RDWR : O_RDONLY);
+    int open_flags = want_write ? O_RDWR : O_RDONLY;
+    struct stat st_check{};
+    if (::stat(host_path.c_str(), &st_check) == 0 && S_ISDIR(st_check.st_mode)) {
+        open_flags = O_RDONLY;
+    }
+    int fd = ::open(host_path.c_str(), open_flags);
     if (fd < 0) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [OpenFile] not_found '%s' -> '%s'\n",
+                nt_path.c_str(), host_path.c_str());
+        }
         return (errno == ENOENT) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_ACCESS_DENIED;
+    }
+
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [OpenFile] '%s' -> '%s' (fd=%d)\n",
+            nt_path.c_str(), host_path.c_str(), fd);
     }
 
     auto obj = std::make_shared<NtObject>();
@@ -244,12 +298,27 @@ NTSTATUS sys_NtQueryAttributesFile(TrapFrame& tf) {
     if (!oa || !oa->ObjectName || !info) return STATUS_INVALID_PARAMETER;
 
     const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
+    std::string nt_path = NtVfs::utf16_to_utf8(*ustr);
+    if (nt_path.find('*') != std::string::npos || nt_path.find('?') != std::string::npos) {
+        size_t check_from = (nt_path.rfind("\\??\\", 0) == 0) ? 4 : 0;
+        if (nt_path.find('*', check_from) != std::string::npos ||
+            nt_path.find('?', check_from) != std::string::npos) {
+            return static_cast<NTSTATUS>(0xC0000033u);
+        }
+    }
     std::string host_path;
-    if (!NtVfs::instance().resolve_nt_path(NtVfs::utf16_to_utf8(*ustr), host_path)) {
+    if (!resolve_oa_path(oa, nt_path, host_path)) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [QueryAttr] path_not_found '%s'\n", nt_path.c_str());
+        }
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
     struct stat st{};
     if (::stat(host_path.c_str(), &st) != 0) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [QueryAttr] not_found '%s' (host='%s')\n",
+                nt_path.c_str(), host_path.c_str());
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
@@ -277,12 +346,27 @@ NTSTATUS sys_NtQueryFullAttributesFile(TrapFrame& tf) {
     if (!oa || !oa->ObjectName || !info) return STATUS_INVALID_PARAMETER;
 
     const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
+    std::string nt_path = NtVfs::utf16_to_utf8(*ustr);
+    if (nt_path.find('*') != std::string::npos || nt_path.find('?') != std::string::npos) {
+        size_t check_from = (nt_path.rfind("\\??\\", 0) == 0) ? 4 : 0;
+        if (nt_path.find('*', check_from) != std::string::npos ||
+            nt_path.find('?', check_from) != std::string::npos) {
+            return static_cast<NTSTATUS>(0xC0000033u);
+        }
+    }
     std::string host_path;
-    if (!NtVfs::instance().resolve_nt_path(NtVfs::utf16_to_utf8(*ustr), host_path)) {
+    if (!resolve_oa_path(oa, nt_path, host_path)) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [QueryAttr] path_not_found '%s'\n", nt_path.c_str());
+        }
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
     struct stat st{};
     if (::stat(host_path.c_str(), &st) != 0) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [QueryAttr] not_found '%s' (host='%s')\n",
+                nt_path.c_str(), host_path.c_str());
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
@@ -344,6 +428,31 @@ NTSTATUS sys_NtQueryInformationFile(TrapFrame& tf) {
         if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(fsi); }
         return STATUS_SUCCESS;
     }
+    if (info_cls == 9) {
+        std::string rel = obj->name;
+        if (rel.rfind("\\??\\", 0) == 0) rel.erase(0, 4);
+        if (rel.size() >= 2 && rel[1] == ':') rel.erase(0, 2);
+        if (rel.empty() || rel[0] != '\\') rel = "\\" + rel;
+        const ULONG name_bytes = static_cast<ULONG>(rel.size() * 2);
+        const ULONG needed = 4 + name_bytes;
+        if (buf_len < 4) return STATUS_INFO_LENGTH_MISMATCH;
+        std::memcpy(buf, &name_bytes, 4);
+        if (buf_len < needed) {
+            size_t fit_chars = (buf_len - 4) / 2;
+            for (size_t i = 0; i < fit_chars; ++i) {
+                uint16_t ch = static_cast<uint8_t>(rel[i]);
+                std::memcpy(buf + 4 + i * 2, &ch, 2);
+            }
+            if (iosb) { iosb->Status = STATUS_BUFFER_OVERFLOW; iosb->Information = 4 + fit_chars * 2; }
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        for (size_t i = 0; i < rel.size(); ++i) {
+            uint16_t ch = static_cast<uint8_t>(rel[i]);
+            std::memcpy(buf + 4 + i * 2, &ch, 2);
+        }
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = needed; }
+        return STATUS_SUCCESS;
+    }
     if (info_cls == 14) {
         if (buf_len < 8) return STATUS_INFO_LENGTH_MISMATCH;
         off_t pos = ::lseek(obj->fd, 0, SEEK_CUR);
@@ -375,6 +484,179 @@ NTSTATUS sys_NtSetInformationFile(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+bool win_wildcard_match(const std::string& pattern, const std::string& text) {
+    if (pattern.empty() || pattern == "*" || pattern == "*.*") return true;
+    size_t p = 0, t = 0, star_p = std::string::npos, star_t = 0;
+    while (t < text.size()) {
+        char pc = (p < pattern.size()) ? static_cast<char>(std::tolower(static_cast<unsigned char>(pattern[p]))) : 0;
+        char tc = static_cast<char>(std::tolower(static_cast<unsigned char>(text[t])));
+        if (p < pattern.size() && (pc == '?' || pc == '>' || pc == tc)) {
+            ++p; ++t;
+        } else if (p < pattern.size() && (pc == '*' || pc == '<')) {
+            star_p = p++;
+            star_t = t;
+        } else if (star_p != std::string::npos) {
+            p = star_p + 1;
+            t = ++star_t;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && (pattern[p] == '*' || pattern[p] == '<' || pattern[p] == '"')) {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
+NTSTATUS query_directory_common(HANDLE h,
+    IO_STATUS_BLOCK* iosb,
+    uint8_t* buf,
+    ULONG buf_len,
+    ULONG info_cls,
+    bool return_single,
+    const UNICODE_STRING* file_name_filter,
+    bool restart_scan) {
+    auto obj = ObjectManager::instance().get(h);
+    if (!obj || obj->host_path.empty()) return STATUS_INVALID_HANDLE;
+    if (!buf || buf_len < 32) return STATUS_INFO_LENGTH_MISMATCH;
+
+    std::string pattern = file_name_filter ? NtVfs::utf16_to_utf8(*file_name_filter) : "*";
+    if (!obj->dir_initialized || restart_scan) {
+        obj->dir_entries.clear();
+        obj->dir_index = 0;
+        obj->dir_initialized = true;
+
+        if (!fs::exists(obj->host_path) || !fs::is_directory(obj->host_path)) {
+            return STATUS_NO_SUCH_FILE;
+        }
+        if (win_wildcard_match(pattern, ".")) obj->dir_entries.push_back(".");
+        if (win_wildcard_match(pattern, "..")) obj->dir_entries.push_back("..");
+
+        std::vector<std::string> names;
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(obj->host_path, ec)) {
+            std::string name = entry.path().filename().string();
+            if (win_wildcard_match(pattern, name)) {
+                names.push_back(std::move(name));
+            }
+        }
+        std::sort(names.begin(), names.end());
+        for (auto& n : names) obj->dir_entries.push_back(std::move(n));
+    }
+
+    if (obj->dir_index >= obj->dir_entries.size()) {
+        if (iosb) { iosb->Status = STATUS_NO_MORE_FILES; iosb->Information = 0; }
+        return STATUS_NO_MORE_FILES;
+    }
+
+    size_t hdr_size = 0;
+    size_t name_len_off = 60;
+    switch (info_cls) {
+        case 1: hdr_size = 64; name_len_off = 60; break;
+        case 2: hdr_size = 68; name_len_off = 60; break;
+        case 3: hdr_size = 94; name_len_off = 60; break;
+        case 12: hdr_size = 12; name_len_off = 8; break;
+        case 37: hdr_size = 104; name_len_off = 60; break;
+        case 38: hdr_size = 80; name_len_off = 60; break;
+        default: return STATUS_INVALID_INFO_CLASS;
+    }
+
+    size_t pos = 0;
+    size_t prev_off = 0;
+    bool wrote_any = false;
+
+    while (obj->dir_index < obj->dir_entries.size()) {
+        const std::string& name = obj->dir_entries[obj->dir_index];
+        const size_t name_bytes = name.size() * 2;
+        const size_t rec_size = (hdr_size + name_bytes + 7) & ~7ULL;
+
+        if (pos + hdr_size + name_bytes > buf_len) {
+            if (!wrote_any) return STATUS_BUFFER_OVERFLOW;
+            break;
+        }
+
+        if (wrote_any) {
+            ULONG delta = static_cast<ULONG>(pos - prev_off);
+            std::memcpy(buf + prev_off, &delta, 4);
+        }
+
+        prev_off = pos;
+        std::memset(buf + pos, 0, std::min<size_t>(rec_size, buf_len - pos));
+
+        fs::path full_p = (name == ".") ? fs::path(obj->host_path)
+                        : (name == "..") ? fs::path(obj->host_path).parent_path()
+                            : (fs::path(obj->host_path) / name);
+        struct stat st{};
+        ::stat(full_p.c_str(), &st);
+
+        if (info_cls != 12) {
+            uint64_t ct = timespec_to_filetime(st.st_ctim);
+            uint64_t at = timespec_to_filetime(st.st_atim);
+            uint64_t wt = timespec_to_filetime(st.st_mtim);
+            uint64_t eof = S_ISDIR(st.st_mode) ? 0ULL : static_cast<uint64_t>(st.st_size);
+            uint64_t alloc = (eof + 4095ULL) & ~4095ULL;
+            ULONG attrs = stat_to_file_attrs(st);
+            std::memcpy(buf + pos + 8, &ct, 8);
+            std::memcpy(buf + pos + 16, &at, 8);
+            std::memcpy(buf + pos + 24, &wt, 8);
+            std::memcpy(buf + pos + 32, &wt, 8);
+            std::memcpy(buf + pos + 40, &eof, 8);
+            std::memcpy(buf + pos + 48, &alloc, 8);
+            std::memcpy(buf + pos + 56, &attrs, 4);
+            if (info_cls == 37) {
+                uint64_t fid = static_cast<uint64_t>(st.st_ino);
+                std::memcpy(buf + pos + 96, &fid, 8);
+            } else if (info_cls == 38) {
+                uint64_t fid = static_cast<uint64_t>(st.st_ino);
+                std::memcpy(buf + pos + 72, &fid, 8);
+            }
+        }
+
+        ULONG nb = static_cast<ULONG>(name_bytes);
+        std::memcpy(buf + pos + name_len_off, &nb, 4);
+        for (size_t k = 0; k < name.size(); ++k) {
+            uint16_t ch = static_cast<uint8_t>(name[k]);
+            std::memcpy(buf + pos + hdr_size + k * 2, &ch, 2);
+        }
+
+        pos += rec_size;
+        ++obj->dir_index;
+        wrote_any = true;
+        if (return_single) break;
+    }
+
+    if (iosb) {
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = pos;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtQueryDirectoryFile(TrapFrame& tf) {
+    HANDLE h = arg_at(tf, 0);
+    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 4));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 5));
+    ULONG buf_len = static_cast<ULONG>(arg_at(tf, 6));
+    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 7));
+    bool single = (arg_at(tf, 8) & 0xFFu) != 0;
+    auto* filter = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 9));
+    bool restart = (arg_at(tf, 10) & 0xFFu) != 0;
+    return query_directory_common(h, iosb, buf, buf_len, info_cls, single, filter, restart);
+}
+
+NTSTATUS sys_NtQueryDirectoryFileEx(TrapFrame& tf) {
+    HANDLE h = arg_at(tf, 0);
+    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 4));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 5));
+    ULONG buf_len = static_cast<ULONG>(arg_at(tf, 6));
+    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 7));
+    ULONG qflags = static_cast<ULONG>(arg_at(tf, 8));
+    auto* filter = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 9));
+    bool restart = (qflags & 0x01u) != 0;
+    bool single = (qflags & 0x02u) != 0;
+    return query_directory_common(h, iosb, buf, buf_len, info_cls, single, filter, restart);
+}
+
 NTSTATUS sys_NtQueryVolumeInformationFile(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 1));
@@ -385,6 +667,46 @@ NTSTATUS sys_NtQueryVolumeInformationFile(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj) return STATUS_INVALID_HANDLE;
 
+    if (info_cls == 1) {
+        const char* label = "winDroid";
+        const ULONG label_bytes = 8 * 2;
+        const ULONG needed = 18 + label_bytes;
+        if (!buf || buf_len < needed) return STATUS_BUFFER_OVERFLOW;
+        std::memset(buf, 0, needed);
+        ULONG serial = 0x20261214u;
+        std::memcpy(buf + 8, &serial, 4);
+        std::memcpy(buf + 12, &label_bytes, 4);
+        for (size_t i = 0; i < 8; ++i) {
+            uint16_t ch = static_cast<uint8_t>(label[i]);
+            std::memcpy(buf + 18 + i * 2, &ch, 2);
+        }
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = needed; }
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 3 || info_cls == 7) {
+        struct statvfs sv{};
+        uint64_t total_units = 1024ULL * 1024ULL;
+        uint64_t free_units = 512ULL * 1024ULL;
+        if (::statvfs(NtVfs::instance().root().c_str(), &sv) == 0 && sv.f_frsize > 0) {
+            total_units = (static_cast<uint64_t>(sv.f_blocks) * sv.f_frsize) / 4096ULL;
+            free_units = (static_cast<uint64_t>(sv.f_bavail) * sv.f_frsize) / 4096ULL;
+        }
+        if (info_cls == 3) {
+            if (!buf || buf_len < 24) return STATUS_INFO_LENGTH_MISMATCH;
+            struct { uint64_t total, avail; ULONG spau, bps; } fsi{ total_units, free_units, 8, 512 };
+            std::memcpy(buf, &fsi, 24);
+            if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 24; }
+            return STATUS_SUCCESS;
+        } else {
+            if (!buf || buf_len < 32) return STATUS_INFO_LENGTH_MISMATCH;
+            struct { uint64_t total, caller_avail, actual_avail; ULONG spau, bps; } ffsi{
+                total_units, free_units, free_units, 8, 512
+            };
+            std::memcpy(buf, &ffsi, 32);
+            if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 32; }
+            return STATUS_SUCCESS;
+        }
+    }
     if (info_cls == 4) {
         if (!buf || buf_len < 8) return STATUS_INFO_LENGTH_MISMATCH;
         ULONG dev[2] = {
@@ -393,6 +715,21 @@ NTSTATUS sys_NtQueryVolumeInformationFile(TrapFrame& tf) {
         };
         std::memcpy(buf, dev, 8);
         if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 8; }
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 5) {
+        const char* fsname = "NTFS";
+        const ULONG fs_bytes = 4 * 2;
+        const ULONG needed = 12 + fs_bytes;
+        if (!buf || buf_len < needed) return STATUS_BUFFER_OVERFLOW;
+        std::memset(buf, 0, needed);
+        ULONG hdr[3] = { 0x00000003u, 255u, fs_bytes };
+        std::memcpy(buf, hdr, 12);
+        for (size_t i = 0; i < 4; ++i) {
+            uint16_t ch = static_cast<uint8_t>(fsname[i]);
+            std::memcpy(buf + 12 + i * 2, &ch, 2);
+        }
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = needed; }
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_INFO_CLASS;
@@ -453,6 +790,17 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
                 if (out_msg && out_msg_sz >= 4) {
                     uint32_t mode = 0x0007u;
                     std::memcpy(out_msg, &mode, 4);
+                }
+            } else if (api_num == 0x02000007u) {
+                if (out_msg && out_msg_sz >= 22) {
+                    std::memset(out_msg, 0, out_msg_sz);
+                    int16_t sz[2] = {80, 300};
+                    int16_t win[2] = {80, 25};
+                    uint16_t attr = 0x0007u;
+                    std::memcpy(out_msg + 0x00, sz, 4);
+                    std::memcpy(out_msg + 0x0C, &attr, 2);
+                    std::memcpy(out_msg + 0x0E, win, 4);
+                    std::memcpy(out_msg + 0x12, win, 4);
                 }
             } else if (api_num == 0x01000005u && uio->OutputCount >= 2 &&
                 bufs[uio->InputCount + 1].Buffer != 0) {
@@ -558,10 +906,12 @@ REGISTER_NT_SYSCALL(NtClose, 0x000F, sys_NtClose);
 REGISTER_NT_SYSCALL(NtQueryInformationFile, 0x0011, sys_NtQueryInformationFile);
 REGISTER_NT_SYSCALL(NtSetInformationFile, 0x0027, sys_NtSetInformationFile);
 REGISTER_NT_SYSCALL(NtOpenFile, 0x0033, sys_NtOpenFile);
+REGISTER_NT_SYSCALL(NtQueryDirectoryFile, 0x0035, sys_NtQueryDirectoryFile);
 REGISTER_NT_SYSCALL(NtQueryAttributesFile, 0x003D, sys_NtQueryAttributesFile);
 REGISTER_NT_SYSCALL(NtQueryVolumeInformationFile, 0x0049, sys_NtQueryVolumeInformationFile);
 REGISTER_NT_SYSCALL(NtCreateFile, 0x0055, sys_NtCreateFile);
 REGISTER_NT_SYSCALL(NtQueryFullAttributesFile, 0x00E4, sys_NtQueryFullAttributesFile);
+REGISTER_NT_SYSCALL(NtQueryDirectoryFileEx, 0x0158, sys_NtQueryDirectoryFileEx);
 }
 
 void link_syscalls_file() {}

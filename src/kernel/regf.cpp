@@ -192,6 +192,55 @@ bool RegfHive::find_key(uint32_t start_cell, const std::string& subkey_path, uin
     return true;
 }
 
+bool RegfHive::list_values(uint32_t key_cell, std::vector<RegistryValue>& out_vals) const {
+    size_t sz = 0;
+    const uint8_t* nk = cell_data(key_cell, sz);
+    if (!nk || sz < 0x4C || std::memcmp(nk, "nk", 2) != 0) return false;
+
+    uint32_t val_count = rd32(nk + 0x24);
+    uint32_t list_off = rd32(nk + 0x28);
+    if (val_count == 0 || list_off == kInvalidCell) return true;
+
+    size_t list_sz = 0;
+    const uint8_t* list_ptr = cell_data(list_off, list_sz);
+    if (!list_ptr) return false;
+
+    out_vals.reserve(val_count);
+    for (uint32_t i = 0; i < val_count; ++i) {
+        if ((i + 1) * 4 > list_sz) break;
+        uint32_t vk_off = rd32(list_ptr + i * 4);
+        size_t vk_sz = 0;
+        const uint8_t* vk = cell_data(vk_off, vk_sz);
+        if (!vk || vk_sz < 0x14 || std::memcmp(vk, "vk", 2) != 0) continue;
+
+        uint16_t name_len = rd16(vk + 0x02);
+        uint32_t data_len = rd32(vk + 0x04);
+        uint32_t data_off = rd32(vk + 0x08);
+        uint32_t data_typ = rd32(vk + 0x0C);
+        uint16_t flags = rd16(vk + 0x10);
+
+        RegistryValue rv{};
+        if (name_len > 0 && 0x14u + static_cast<size_t>(name_len) <= vk_sz) {
+            bool is_ascii = (flags & 0x0001u) != 0;
+            rv.name = read_name(vk + 0x14, name_len, is_ascii);
+        }
+        rv.type = data_typ;
+        if (data_len & 0x80000000u) {
+            uint32_t real_len = std::min<uint32_t>(data_len & 0x7FFFFFFFu, 4u);
+            rv.data.assign(vk + 0x08, vk + 0x08 + real_len);
+        } else if (data_len > 0) {
+            size_t dsz = 0;
+            const uint8_t* dptr = cell_data(data_off, dsz);
+            if (dptr) {
+                size_t copy_len = std::min<size_t>(data_len, dsz);
+                rv.data.assign(dptr, dptr + copy_len);
+            }
+        }
+        out_vals.push_back(std::move(rv));
+    }
+    return true;
+}
+
 bool RegfHive::query_value(uint32_t key_cell, const std::string& value_name, RegistryValue& out_val) const {
     size_t sz = 0;
     const uint8_t* nk = cell_data(key_cell, sz);
@@ -345,6 +394,17 @@ bool RegistryManager::list_subkeys(uint32_t hive_id,
     for (const auto& mh : hives_) {
         if (mh.id == hive_id) {
             return mh.hive.list_subkeys(key_cell, out_names);
+        }
+    }
+    return false;
+}
+
+bool RegistryManager::list_values(uint32_t hive_id,
+    uint32_t key_cell,
+    std::vector<RegistryValue>& out_vals) const {
+    for (const auto& mh : hives_) {
+        if (mh.id == hive_id) {
+            return mh.hive.list_values(key_cell, out_vals);
         }
     }
     return false;

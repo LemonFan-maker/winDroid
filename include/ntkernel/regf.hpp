@@ -24,6 +24,8 @@ public:
 
     bool list_subkeys(uint32_t key_cell, std::vector<std::string>& out_names) const;
 
+    bool list_values(uint32_t key_cell, std::vector<RegistryValue>& out_vals) const;
+
     std::string key_name(uint32_t key_cell) const;
 
 private:
@@ -66,6 +68,10 @@ public:
     bool list_subkeys(uint32_t hive_id,
         uint32_t key_cell,
         std::vector<std::string>& out_names) const;
+
+    bool list_values(uint32_t hive_id,
+        uint32_t key_cell,
+        std::vector<RegistryValue>& out_vals) const;
 
 private:
     RegistryManager() = default;

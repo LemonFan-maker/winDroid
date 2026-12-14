@@ -1,3 +1,4 @@
+#include "ntkernel/object.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/vm.hpp"
 
@@ -73,6 +74,38 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
     size_t buf_len = static_cast<size_t>(arg_at(tf, 4));
     auto* ret_len = reinterpret_cast<size_t*>(arg_at(tf, 5));
+
+    if (info_cls == 3) {
+        struct MEMORY_REGION_INFORMATION {
+            PVOID AllocationBase;
+            ULONG AllocationProtect;
+            ULONG RegionType;
+            SIZE_T RegionSize;
+            SIZE_T CommitSize;
+            ULONG_PTR PartitionId;
+            ULONG_PTR NodePreference;
+        };
+        const size_t out_sz = (buf_len >= sizeof(MEMORY_REGION_INFORMATION))
+            ? sizeof(MEMORY_REGION_INFORMATION)
+                : 32;
+        if (ret_len) *ret_len = out_sz;
+        if (!buf || buf_len < 32) return STATUS_INFO_LENGTH_MISMATCH;
+
+        VmRegion reg{};
+        if (VirtualMemoryManager::instance().query(addr, reg) != STATUS_SUCCESS) {
+            reg.base = addr & ~0xFFFULL;
+            reg.size = 0x10000;
+            reg.protect = PAGE_READONLY;
+        }
+        MEMORY_REGION_INFORMATION mri{};
+        mri.AllocationBase = reg.base;
+        mri.AllocationProtect = reg.protect;
+        mri.RegionType = 0x00000002u;
+        mri.RegionSize = reg.size;
+        mri.CommitSize = reg.size;
+        std::memcpy(buf, &mri, out_sz);
+        return STATUS_SUCCESS;
+    }
 
     if (info_cls == 6) {
         struct MEMORY_IMAGE_INFORMATION {
@@ -198,10 +231,60 @@ NTSTATUS sys_NtAllocateVirtualMemoryEx(TrapFrame& tf) {
     return st;
 }
 
+NTSTATUS sys_NtReadVirtualMemory(TrapFrame& tf) {
+    HANDLE proc_h = arg_at(tf, 0);
+    uint64_t addr = arg_at(tf, 1);
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    size_t len = static_cast<size_t>(arg_at(tf, 3));
+    auto* read_p = reinterpret_cast<size_t*>(arg_at(tf, 4));
+    if (!buf) return STATUS_INVALID_PARAMETER;
+
+    if (proc_h == 0 || proc_h == NT_CURRENT_PROCESS) {
+        if (addr == 0) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(buf, reinterpret_cast<const void*>(addr), len);
+        if (read_p) *read_p = len;
+        return STATUS_SUCCESS;
+    }
+
+    auto obj = ObjectManager::instance().get(proc_h);
+    if (!obj || obj->type != NtObjectType::Process) return STATUS_INVALID_HANDLE;
+
+    std::memset(buf, 0, len);
+    if (len == 8 && (addr & 0xFFFu) == 0x10u) {
+        uint64_t synthetic_base = 0x140000000ULL;
+        std::memcpy(buf, &synthetic_base, 8);
+    }
+    if (read_p) *read_p = len;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtWriteVirtualMemory(TrapFrame& tf) {
+    HANDLE proc_h = arg_at(tf, 0);
+    uint64_t addr = arg_at(tf, 1);
+    const auto* buf = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
+    size_t len = static_cast<size_t>(arg_at(tf, 3));
+    auto* written_p = reinterpret_cast<size_t*>(arg_at(tf, 4));
+    if (!buf) return STATUS_INVALID_PARAMETER;
+
+    if (proc_h == 0 || proc_h == NT_CURRENT_PROCESS) {
+        if (addr == 0) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(reinterpret_cast<void*>(addr), buf, len);
+        if (written_p) *written_p = len;
+        return STATUS_SUCCESS;
+    }
+
+    auto obj = ObjectManager::instance().get(proc_h);
+    if (!obj || obj->type != NtObjectType::Process) return STATUS_INVALID_HANDLE;
+    if (written_p) *written_p = len;
+    return STATUS_SUCCESS;
+}
+
 REGISTER_NT_SYSCALL(NtAllocateVirtualMemory, 0x0018, sys_NtAllocateVirtualMemory);
 REGISTER_NT_SYSCALL(NtFreeVirtualMemory, 0x001E, sys_NtFreeVirtualMemory);
-REGISTER_NT_SYSCALL(NtProtectVirtualMemory, 0x0050, sys_NtProtectVirtualMemory);
 REGISTER_NT_SYSCALL(NtQueryVirtualMemory, 0x0023, sys_NtQueryVirtualMemory);
+REGISTER_NT_SYSCALL(NtWriteVirtualMemory, 0x003A, sys_NtWriteVirtualMemory);
+REGISTER_NT_SYSCALL(NtReadVirtualMemory, 0x003F, sys_NtReadVirtualMemory);
+REGISTER_NT_SYSCALL(NtProtectVirtualMemory, 0x0050, sys_NtProtectVirtualMemory);
 REGISTER_NT_SYSCALL(NtAllocateVirtualMemoryEx, 0x0078, sys_NtAllocateVirtualMemoryEx);
 }
 

@@ -50,23 +50,23 @@ NTSTATUS sys_NtOpenKeyEx(TrapFrame& tf) {
     return open_key_common(tf);
 }
 
-NTSTATUS sys_NtQueryValueKey(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
-    auto* val_ustr = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 1));
-    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 2));
-    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
-    ULONG buf_len = static_cast<ULONG>(arg_at(tf, 4));
-    auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
-
-    auto obj = ObjectManager::instance().get(h);
-    if (!obj || obj->type != NtObjectType::Key) {
-        return STATUS_INVALID_HANDLE;
-    }
-
-    std::string val_name = val_ustr ? NtVfs::utf16_to_utf8(*val_ustr) : "";
-    RegistryValue rv{};
-    if (!RegistryManager::instance().query_value(obj->key_hive_id, obj->key_cell_offset, val_name, rv)) {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+NTSTATUS write_key_value_info(const RegistryValue& rv,
+    ULONG info_cls,
+    uint8_t* buf,
+    ULONG buf_len,
+    ULONG* ret_len) {
+    if (info_cls == 0) {
+        const ULONG name_bytes = static_cast<ULONG>(rv.name.size() * 2);
+        const ULONG needed = 12 + name_bytes;
+        if (ret_len) *ret_len = needed;
+        if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+        ULONG hdr[3] = {0, rv.type, name_bytes};
+        std::memcpy(buf, hdr, sizeof(hdr));
+        for (size_t i = 0; i < rv.name.size(); ++i) {
+            uint16_t ch = static_cast<uint8_t>(rv.name[i]);
+            std::memcpy(buf + 12 + i * 2, &ch, 2);
+        }
+        return STATUS_SUCCESS;
     }
 
     if (info_cls == 2) {
@@ -105,6 +105,96 @@ NTSTATUS sys_NtQueryValueKey(TrapFrame& tf) {
     return STATUS_INVALID_INFO_CLASS;
 }
 
+NTSTATUS sys_NtQueryValueKey(TrapFrame& tf) {
+    HANDLE h = arg_at(tf, 0);
+    auto* val_ustr = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 1));
+    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 2));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    ULONG buf_len = static_cast<ULONG>(arg_at(tf, 4));
+    auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
+
+    auto obj = ObjectManager::instance().get(h);
+    if (!obj || obj->type != NtObjectType::Key) {
+        return STATUS_INVALID_HANDLE;
+    }
+
+    std::string val_name = val_ustr ? NtVfs::utf16_to_utf8(*val_ustr) : "";
+    RegistryValue rv{};
+    if (!RegistryManager::instance().query_value(obj->key_hive_id, obj->key_cell_offset, val_name, rv)) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    return write_key_value_info(rv, info_cls, buf, buf_len, ret_len);
+}
+
+NTSTATUS sys_NtEnumerateValueKey(TrapFrame& tf) {
+    HANDLE h = arg_at(tf, 0);
+    ULONG index = static_cast<ULONG>(arg_at(tf, 1));
+    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 2));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    ULONG buf_len = static_cast<ULONG>(arg_at(tf, 4));
+    auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
+
+    auto obj = ObjectManager::instance().get(h);
+    if (!obj || obj->type != NtObjectType::Key) return STATUS_INVALID_HANDLE;
+
+    std::vector<RegistryValue> vals;
+    RegistryManager::instance().list_values(obj->key_hive_id, obj->key_cell_offset, vals);
+    if (index >= vals.size()) return STATUS_NO_MORE_ENTRIES;
+
+    return write_key_value_info(vals[index], info_cls, buf, buf_len, ret_len);
+}
+
+NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
+    HANDLE h = arg_at(tf, 0);
+    ULONG info_cls = static_cast<ULONG>(arg_at(tf, 1));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    ULONG buf_len = static_cast<ULONG>(arg_at(tf, 3));
+    auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 4));
+
+    auto obj = ObjectManager::instance().get(h);
+    if (!obj || obj->type != NtObjectType::Key) return STATUS_INVALID_HANDLE;
+
+    if (info_cls == 2) {
+        std::vector<std::string> subkeys;
+        std::vector<RegistryValue> vals;
+        RegistryManager::instance().list_subkeys(obj->key_hive_id, obj->key_cell_offset, subkeys);
+        RegistryManager::instance().list_values(obj->key_hive_id, obj->key_cell_offset, vals);
+
+        ULONG max_sub_len = 0, max_val_name = 0, max_val_data = 0;
+        for (const auto& s : subkeys) max_sub_len = std::max<ULONG>(max_sub_len, static_cast<ULONG>(s.size() * 2));
+        for (const auto& v : vals) {
+            max_val_name = std::max<ULONG>(max_val_name, static_cast<ULONG>(v.name.size() * 2));
+            max_val_data = std::max<ULONG>(max_val_data, static_cast<ULONG>(v.data.size()));
+        }
+
+        struct KEY_FULL_INFORMATION {
+            uint64_t LastWriteTime;
+            ULONG TitleIndex;
+            ULONG ClassOffset;
+            ULONG ClassLength;
+            ULONG SubKeys;
+            ULONG MaxNameLen;
+            ULONG MaxClassLen;
+            ULONG Values;
+            ULONG MaxValueNameLen;
+            ULONG MaxValueDataLen;
+            uint16_t Class[1];
+        };
+        const ULONG needed = sizeof(KEY_FULL_INFORMATION);
+        if (ret_len) *ret_len = needed;
+        if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+        KEY_FULL_INFORMATION kfi{};
+        kfi.SubKeys = static_cast<ULONG>(subkeys.size());
+        kfi.MaxNameLen = max_sub_len;
+        kfi.Values = static_cast<ULONG>(vals.size());
+        kfi.MaxValueNameLen = max_val_name;
+        kfi.MaxValueDataLen = max_val_data;
+        std::memcpy(buf, &kfi, sizeof(kfi));
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_INFO_CLASS;
+}
+
 NTSTATUS sys_NtEnumerateKey(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     ULONG index = static_cast<ULONG>(arg_at(tf, 1));
@@ -139,6 +229,8 @@ NTSTATUS sys_NtEnumerateKey(TrapFrame& tf) {
 }
 
 REGISTER_NT_SYSCALL(NtOpenKey, 0x0012, sys_NtOpenKey);
+REGISTER_NT_SYSCALL(NtEnumerateValueKey, 0x0013, sys_NtEnumerateValueKey);
+REGISTER_NT_SYSCALL(NtQueryKey, 0x0016, sys_NtQueryKey);
 REGISTER_NT_SYSCALL(NtQueryValueKey, 0x0017, sys_NtQueryValueKey);
 REGISTER_NT_SYSCALL(NtEnumerateKey, 0x0032, sys_NtEnumerateKey);
 REGISTER_NT_SYSCALL(NtOpenKeyEx, 0x011A, sys_NtOpenKeyEx);
