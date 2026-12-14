@@ -1,0 +1,355 @@
+#include "ntkernel/pe_loader.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+
+namespace ntkernel {
+namespace {
+inline size_t align_up(size_t val, size_t align) {
+    return (val + align - 1) & ~(align - 1);
+}
+
+uint64_t unix_ns_to_filetime(uint64_t unix_ns) {
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    return (unix_ns / 100ULL) + kEpochDiff100ns;
+}
+
+void write_ksystem_time(KSYSTEM_TIME& dst, uint64_t ticks_100ns) {
+    ULONG low = static_cast<ULONG>(ticks_100ns & 0xFFFFFFFFULL);
+    LONG high = static_cast<LONG>(ticks_100ns >> 32);
+    dst.High2Time = high;
+    dst.LowPart = low;
+    dst.High1Time = high;
+}
+
+void write_utf16_ascii(uint16_t* dst, size_t max_chars, const std::string& s) {
+    size_t n = std::min(s.size(), max_chars - 1);
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = static_cast<uint8_t>(s[i]);
+    }
+    dst[n] = 0;
+}
+}
+
+void refresh_kuser_shared_data_time(KUSER_SHARED_DATA* data) {
+    if (!data) {
+        return;
+    }
+    auto now_sys = std::chrono::system_clock::now().time_since_epoch();
+    auto sys_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now_sys).count());
+    write_ksystem_time(data->SystemTime, unix_ns_to_filetime(sys_ns));
+
+    auto now_mono = std::chrono::steady_clock::now().time_since_epoch();
+    auto mono_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now_mono).count());
+    write_ksystem_time(data->InterruptTime, mono_ns / 100ULL);
+    write_ksystem_time(data->TickCount, mono_ns / 1000000ULL);
+    data->TickCountLowDeprecated = data->TickCount.LowPart;
+}
+
+KUSER_SHARED_DATA* map_kuser_shared_data() {
+    void* addr = mmap(reinterpret_cast<void*>(KUSER_SHARED_DATA_ADDR),
+        sizeof(KUSER_SHARED_DATA),
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+        -1, 0);
+    if (addr == MAP_FAILED) {
+        addr = mmap(reinterpret_cast<void*>(KUSER_SHARED_DATA_ADDR),
+            sizeof(KUSER_SHARED_DATA),
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            -1, 0);
+        if (addr == MAP_FAILED) {
+            return nullptr;
+        }
+    }
+
+    auto* data = reinterpret_cast<KUSER_SHARED_DATA*>(addr);
+    std::memset(data, 0, sizeof(KUSER_SHARED_DATA));
+
+    data->TickCountMultiplier = 0x0FA00000u;
+    data->NtBuildNumber = 26100;
+    data->NtProductType = 1;
+    data->ProductTypeIsValid = 1;
+    data->NativeProcessorArchitecture = 12;
+    data->NtMajorVersion = 10;
+    data->NtMinorVersion = 0;
+    data->LargePageMinimum = 2 * 1024 * 1024;
+    write_utf16_ascii(data->NtSystemRoot, 260, "C:\\Windows");
+
+    data->ProcessorFeatures[29] = 1;
+    data->ProcessorFeatures[30] = 1;
+    data->ProcessorFeatures[31] = 1;
+
+    refresh_kuser_shared_data_time(data);
+    return data;
+}
+
+bool load_pe64_image(const std::string& file_path, LoadedImage& out_image, std::string& err) {
+    std::ifstream ifs(file_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        err = "Cannot open PE file: " + file_path;
+        return false;
+    }
+    const auto file_size = static_cast<size_t>(ifs.tellg());
+    if (file_size < sizeof(IMAGE_DOS_HEADER)) {
+        err = "File too small to be a PE image";
+        return false;
+    }
+    ifs.seekg(0);
+    std::vector<uint8_t> raw(file_size);
+    ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(file_size));
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(raw.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        err = "Invalid DOS signature (expected 'MZ')";
+        return false;
+    }
+    if (dos->e_lfanew < 0 ||
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > file_size) {
+        err = "Invalid e_lfanew offset";
+        return false;
+    }
+
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(raw.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        err = "Invalid PE signature (expected 'PE\\0\\0')";
+        return false;
+    }
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64) {
+        err = "PE image is not ARM64 (expected Machine 0xAA64)";
+        return false;
+    }
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        err = "PE image is not PE32+ (expected Magic 0x020B)";
+        return false;
+    }
+
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t image_size = align_up(nt->OptionalHeader.SizeOfImage, page_size);
+    const uint64_t pref_base = nt->OptionalHeader.ImageBase;
+
+    void* mapped = mmap(reinterpret_cast<void*>(pref_base),
+        image_size,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1, 0);
+    if (mapped == MAP_FAILED) {
+        mapped = mmap(nullptr,
+            image_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1, 0);
+        if (mapped == MAP_FAILED) {
+            err = "mmap failed for PE image";
+            return false;
+        }
+    }
+
+    auto* base_ptr = reinterpret_cast<uint8_t*>(mapped);
+    const uint64_t actual_base = reinterpret_cast<uint64_t>(mapped);
+
+    const size_t hdr_size = std::min<size_t>(nt->OptionalHeader.SizeOfHeaders, file_size);
+    std::memcpy(base_ptr, raw.data(), hdr_size);
+
+    const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(
+        raw.data() + dos->e_lfanew + sizeof(uint32_t) +
+        sizeof(IMAGE_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader);
+
+    for (uint16_t i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const auto& sec = sections[i];
+        if (sec.SizeOfRawData == 0) {
+            continue;
+        }
+        if (static_cast<size_t>(sec.PointerToRawData) + sec.SizeOfRawData > file_size ||
+            static_cast<size_t>(sec.VirtualAddress) + sec.SizeOfRawData > image_size) {
+            err = "Section out of bounds in PE image";
+            munmap(mapped, image_size);
+            return false;
+        }
+        std::memcpy(base_ptr + sec.VirtualAddress,
+            raw.data() + sec.PointerToRawData,
+            sec.SizeOfRawData);
+    }
+
+    const int64_t delta = static_cast<int64_t>(actual_base - pref_base);
+    if (delta != 0 && nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+        const auto& reloc_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        if (reloc_dir.VirtualAddress != 0 && reloc_dir.Size > 0) {
+            size_t offset = 0;
+            while (offset + sizeof(IMAGE_BASE_RELOCATION) <= reloc_dir.Size) {
+                const auto* blk = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(
+                    base_ptr + reloc_dir.VirtualAddress + offset);
+                if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION)) {
+                    break;
+                }
+                const size_t entry_count =
+                    (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                const auto* entries = reinterpret_cast<const uint16_t*>(blk + 1);
+                for (size_t j = 0; j < entry_count; ++j) {
+                    const uint16_t type = entries[j] >> 12;
+                    const uint16_t off = entries[j] & 0x0FFFu;
+                    uint8_t* target = base_ptr + blk->VirtualAddress + off;
+                    if (type == IMAGE_REL_BASED_DIR64) {
+                        uint64_t val = 0;
+                        std::memcpy(&val, target, sizeof(val));
+                        val = static_cast<uint64_t>(static_cast<int64_t>(val) + delta);
+                        std::memcpy(target, &val, sizeof(val));
+                    } else if (type == IMAGE_REL_BASED_HIGHLOW) {
+                        uint32_t val = 0;
+                        std::memcpy(&val, target, sizeof(val));
+                        val = static_cast<uint32_t>(static_cast<int64_t>(val) + delta);
+                        std::memcpy(target, &val, sizeof(val));
+                    } else if (type == IMAGE_REL_BASED_ABSOLUTE) {
+                    }
+                }
+                offset += blk->SizeOfBlock;
+            }
+        }
+    }
+
+    out_image.path = file_path;
+    out_image.base = actual_base;
+    out_image.size = image_size;
+    out_image.entry_point = actual_base + nt->OptionalHeader.AddressOfEntryPoint;
+    out_image.subsystem = nt->OptionalHeader.Subsystem;
+    out_image.exec_ranges.clear();
+
+    for (uint16_t i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const auto& sec = sections[i];
+        int prot = 0;
+        if (sec.Characteristics & IMAGE_SCN_MEM_READ) prot |= PROT_READ;
+        if (sec.Characteristics & IMAGE_SCN_MEM_WRITE) prot |= PROT_WRITE;
+        if (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) prot |= PROT_EXEC;
+        if (prot == 0) prot = PROT_READ;
+
+        const size_t sec_span = std::max<size_t>(sec.VirtualSize, sec.SizeOfRawData);
+        if (sec_span == 0) continue;
+
+        const uint64_t sec_start = actual_base + sec.VirtualAddress;
+        const uint64_t page_start = sec_start & ~(static_cast<uint64_t>(page_size) - 1);
+        const size_t page_len = align_up((sec_start - page_start) + sec_span, page_size);
+        mprotect(reinterpret_cast<void*>(page_start), page_len, prot);
+
+        if (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+            out_image.exec_ranges.emplace_back(sec_start, sec_start + sec_span);
+            __builtin___clear_cache(reinterpret_cast<char*>(sec_start),
+                reinterpret_cast<char*>(sec_start + sec_span));
+        }
+    }
+
+    return true;
+}
+
+uint64_t find_pe_export(const LoadedImage& image, const std::string& name) {
+    if (image.base == 0) return 0;
+    const auto* base = reinterpret_cast<const uint8_t*>(image.base);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) return 0;
+    const auto& exp_dir_ref = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (exp_dir_ref.VirtualAddress == 0 || exp_dir_ref.Size == 0) return 0;
+
+    const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
+        base + exp_dir_ref.VirtualAddress);
+    const auto* names = reinterpret_cast<const uint32_t*>(base + exp->AddressOfNames);
+    const auto* ords = reinterpret_cast<const uint16_t*>(base + exp->AddressOfNameOrdinals);
+    const auto* funcs = reinterpret_cast<const uint32_t*>(base + exp->AddressOfFunctions);
+
+    for (uint32_t i = 0; i < exp->NumberOfNames; ++i) {
+        const char* sym = reinterpret_cast<const char*>(base + names[i]);
+        if (name == sym) {
+            uint16_t ord = ords[i];
+            if (ord < exp->NumberOfFunctions) {
+                return image.base + funcs[ord];
+            }
+        }
+    }
+    return 0;
+}
+
+bool setup_guest_process_env(GuestProcessContext& ctx,
+    const std::string& win_image_path,
+    const std::string& win_cmd_line,
+    std::string& err) {
+    ctx.shared_data = map_kuser_shared_data();
+    if (!ctx.shared_data) {
+        err = "Failed to map KUSER_SHARED_DATA at 0x7FFE0000";
+        return false;
+    }
+
+    ctx.stack_size = 2 * 1024 * 1024;
+    void* stack_mem = mmap(nullptr, ctx.stack_size, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack_mem == MAP_FAILED) {
+        err = "Failed to allocate guest stack";
+        return false;
+    }
+    ctx.stack_limit = stack_mem;
+    ctx.stack_base = reinterpret_cast<uint8_t*>(stack_mem) + ctx.stack_size;
+
+    void* env_mem = mmap(nullptr, 64 * 1024, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (env_mem == MAP_FAILED) {
+        err = "Failed to allocate guest PEB/TEB";
+        return false;
+    }
+    std::memset(env_mem, 0, 64 * 1024);
+
+    auto* cursor = reinterpret_cast<uint8_t*>(env_mem);
+    ctx.peb = reinterpret_cast<PEB*>(cursor);
+    cursor += align_up(sizeof(PEB), 0x1000);
+
+    ctx.teb = reinterpret_cast<TEB*>(cursor);
+    cursor += align_up(sizeof(TEB), 0x1000);
+
+    ctx.params = reinterpret_cast<RTL_USER_PROCESS_PARAMETERS*>(cursor);
+    cursor += align_up(sizeof(RTL_USER_PROCESS_PARAMETERS), 0x100);
+
+    auto alloc_ustr = [&](const std::string& s, UNICODE_STRING& out) {
+        auto* buf = reinterpret_cast<uint16_t*>(cursor);
+        write_utf16_ascii(buf, 512, s);
+        const size_t chars = std::min<size_t>(s.size(), 511);
+        out.Length = static_cast<USHORT>(chars * 2);
+        out.MaximumLength = static_cast<USHORT>((chars + 1) * 2);
+        out.Buffer = reinterpret_cast<PVOID>(buf);
+        cursor += align_up((chars + 1) * 2, 16);
+    };
+
+    ctx.params->MaximumLength = 0x1000;
+    ctx.params->Length = sizeof(RTL_USER_PROCESS_PARAMETERS);
+    ctx.params->Flags = 1;
+    ctx.params->StandardInput = STD_INPUT_HANDLE_VAL;
+    ctx.params->StandardOutput = STD_OUTPUT_HANDLE_VAL;
+    ctx.params->StandardError = STD_ERROR_HANDLE_VAL;
+    alloc_ustr("C:\\Windows\\System32\\", ctx.params->CurrentDirectoryPath);
+    alloc_ustr("C:\\Windows\\System32", ctx.params->DllPath);
+    alloc_ustr(win_image_path, ctx.params->ImagePathName);
+    alloc_ustr(win_cmd_line, ctx.params->CommandLine);
+
+    ctx.peb->ImageBaseAddress = ctx.main_image.base;
+    ctx.peb->ProcessParameters = reinterpret_cast<PVOID>(ctx.params);
+    ctx.peb->OSMajorVersion = 10;
+    ctx.peb->OSMinorVersion = 0;
+    ctx.peb->OSBuildNumber = 26100;
+    ctx.peb->OSPlatformId = 2;
+    ctx.peb->ImageSubsystem = ctx.main_image.subsystem;
+
+    ctx.teb->NtTib.StackBase = reinterpret_cast<PVOID>(ctx.stack_base);
+    ctx.teb->NtTib.StackLimit = reinterpret_cast<PVOID>(ctx.stack_limit);
+    ctx.teb->NtTib.Self = reinterpret_cast<PVOID>(ctx.teb);
+    ctx.teb->ClientId.UniqueProcess = static_cast<HANDLE>(getpid());
+    ctx.teb->ClientId.UniqueThread = static_cast<HANDLE>(gettid());
+    ctx.teb->ProcessEnvironmentBlock = reinterpret_cast<PVOID>(ctx.peb);
+
+    return true;
+}
+}

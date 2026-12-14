@@ -1,0 +1,13 @@
+build*/
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+*.iso
+*.wim
+rootfs/
+windows_sys/
+.vscode/
+.idea/
+.DS_Store
