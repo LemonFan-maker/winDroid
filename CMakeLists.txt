@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(WINDROID_STATIC "Build statically linked ntkernel binary (recommended for Android/RK3588S)" ON)
+option(WINDROID_SDL2 "Enable native Linux session display and input via SDL2" OFF)
 
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
@@ -36,6 +37,7 @@ add_executable(ntkernel
     src/win32k/drm_panthor.cpp
     src/win32k/remote_display.cpp
     src/win32k/session.cpp
+    src/win32k/session_desktop.cpp
     src/win32k/nt_user.cpp
     src/win32k/nt_gdi.cpp
 )
@@ -45,6 +47,16 @@ target_include_directories(ntkernel PRIVATE
 )
 
 target_link_libraries(ntkernel PRIVATE Threads::Threads)
+
+if (WINDROID_SDL2)
+    if (WINDROID_STATIC OR ANDROID)
+        message(FATAL_ERROR "Native SDL2 sessions require Linux and -DWINDROID_STATIC=OFF")
+    endif()
+    find_package(SDL2 CONFIG REQUIRED)
+    target_sources(ntkernel PRIVATE src/win32k/native_display.cpp)
+    target_compile_definitions(ntkernel PRIVATE WINDROID_SDL2)
+    target_link_libraries(ntkernel PRIVATE SDL2::SDL2)
+endif()
 
 target_compile_options(ntkernel PRIVATE
     -Wall

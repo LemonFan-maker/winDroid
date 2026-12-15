@@ -7,12 +7,14 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sstream>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
@@ -27,13 +29,6 @@ void send_all(int fd, const void* data, size_t len) {
         if (n <= 0) break;
         sent += static_cast<size_t>(n);
     }
-}
-
-int query_param_int(const std::string& target, const std::string& key, int def_val = 0) {
-    std::string pat = key + "=";
-    auto pos = target.find(pat);
-    if (pos == std::string::npos) return def_val;
-    return std::atoi(target.c_str() + pos + pat.size());
 }
 
 std::string url_decode(const std::string& raw) {
@@ -56,13 +51,25 @@ std::string url_decode(const std::string& raw) {
 }
 
 std::string query_param_str(const std::string& target, const std::string& key) {
-    std::string pat = key + "=";
-    auto pos = target.find(pat);
-    if (pos == std::string::npos) return {};
-    size_t start = pos + pat.size();
-    size_t end = target.find_first_of("& \r\n", start);
-    std::string slice = target.substr(start, (end == std::string::npos) ? std::string::npos : (end - start));
-    return url_decode(slice);
+    size_t pos = target.find('?');
+    const std::string prefix = key + "=";
+    while (pos != std::string::npos) {
+        ++pos;
+        if (target.compare(pos, prefix.size(), prefix) == 0) {
+            size_t start = pos + prefix.size();
+            return url_decode(target.substr(start, target.find('&', start) - start));
+        }
+        pos = target.find('&', pos);
+    }
+    return {};
+}
+
+int query_param_int(const std::string& target, const std::string& key, int def_val = 0) {
+    auto param = query_param_str(target, key);
+    int value = 0;
+    auto end = param.data() + param.size();
+    auto parsed = std::from_chars(param.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? value : def_val;
 }
 
 std::string strip_amp(const std::string& s) {
@@ -85,6 +92,28 @@ uint64_t monotonic_ms() {
     timespec ts{};
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+std::string json_string(const std::string& value) {
+    std::string result = "\"";
+    for (unsigned char c : value) {
+        if (c == '"' || c == '\\') result.push_back('\\');
+        if (c < 0x20) {
+            char escape[7];
+            std::snprintf(escape, sizeof(escape), "\\u%04x", static_cast<unsigned>(c));
+            result += escape;
+        } else {
+            result.push_back(c);
+        }
+    }
+    return result + '"';
+}
+
+void send_json(int fd, const std::string& body) {
+    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    send_all(fd, header.data(), header.size());
+    send_all(fd, body.data(), body.size());
 }
 
 const char* kViewerHtml = R"HTML(<!doctype html>
@@ -113,11 +142,45 @@ const char* kViewerHtml = R"HTML(<!doctype html>
     box-shadow: 0 20px 50px rgba(0,0,0,0.65); border: 1px solid #334155;
     max-width: 96vw; outline: none;
   }
-  img#screen {
+  #screen {
     display: block; width: 1280px; max-width: 96vw; height: auto;
     user-select: none; -webkit-user-drag: none; cursor: default;
   }
-  footer { color: #94a3b8; font-size: 12px; margin-bottom: 16px; }
+  footer { color: #94a3b8; font-size: 12px; margin-bottom: 16px; width: min(1280px,96vw); }
+  #bar:not([hidden]) {
+    display: flex; align-items: center; gap: 10px; background: #111827;
+    padding: 7px 10px; border-top: 1px solid #334155; font-size: 13px; color: #94a3b8;
+  }
+  #launcher summary {
+    padding: 8px 12px; list-style: none; color: #7dd3fc; background: #172e44;
+    border-radius: 5px; cursor: pointer; white-space: nowrap;
+  }
+  #launcher div {
+    position: absolute; bottom: 51px; left: 8px; display: grid; gap: 4px; padding: 8px;
+    background: #111827; border: 1px solid #334155; border-radius: 8px;
+    min-width: 160px; box-shadow: 0 6px 24px #0005;
+  }
+  #launcher button { text-align: left; }
+  #notice { color: #fbbf24; padding: 0 12px; }
+  #tasks { display: flex; gap: 6px; flex: 1; overflow-x: auto; }
+  #tasks:empty::before { content: '等待应用窗口'; line-height: 34px; }
+  #controls { display: flex; gap: 3px; }
+  #bar button {
+    font: inherit; color: #dbe4f1; border: 1px solid transparent; border-radius: 5px;
+    background: transparent; height: 34px; padding: 0 12px; cursor: pointer;
+  }
+  #tasks button {
+    position: relative; min-width: 88px; max-width: 240px; overflow: hidden;
+    white-space: nowrap; text-overflow: ellipsis; background: #1f2937;
+  }
+  #tasks .minimized { color: #94a3b8; background: transparent; border-color: #334155; }
+  #tasks [aria-pressed=true] { color: #fff; background: #1e3a54; }
+  #tasks [aria-pressed=true]::after {
+    content: ''; position: absolute; bottom: 0; height: 2px; left: 28%; right: 28%; background: #38bdf8;
+  }
+  #bar button:hover { background: #334155; }
+  #controls .close:hover { background: #b91c1c; }
+  #bar button:focus-visible { outline: 2px solid #38bdf8; outline-offset: -2px; }
 </style>
 </head>
 <body>
@@ -126,9 +189,21 @@ const char* kViewerHtml = R"HTML(<!doctype html>
   <div id="gpu" class="badge">Connecting...</div>
 </header>
 <div class="stage" tabindex="0" id="stage">
-  <img id="screen" src="/frame.bmp?rev=0" width="1280" height="720" alt="winDroid Framebuffer">
+  <canvas id="screen" width="1280" height="720" aria-label="winDroid Framebuffer"></canvas>
+  <nav id="bar" aria-label="会话任务栏" hidden>
+    <details id="launcher" hidden>
+      <summary>应用</summary>
+      <div>
+        <button data-app="notepad">记事本</button>
+        <button data-app="regedit">注册表编辑器</button>
+        <button data-app="winver">关于 Windows</button>
+      </div>
+    </details>
+    <div id="tasks"></div>
+    <div id="controls" role="group" aria-label="当前窗口操作"></div>
+  </nav>
 </div>
-<footer>支持直接点击菜单栏展开下拉菜单、点击编辑框键盘实时打字 / 退格 / 回车、滚轮滚动列表及拖拽标题栏移动窗口。</footer>
+<footer><span id="notice" role="status"></span>拖动标题栏移动窗口<span id="tips" hidden> · 双击标题栏最大化或还原 · 拖动窗口右下角调整大小 · 点击任务栏切换窗口</span></footer>
 <script>
 let curRev = 0;
 let popupOpen = false;
@@ -137,6 +212,66 @@ let lastHoverTs = 0;
 const img = document.getElementById('screen');
 const stage = document.getElementById('stage');
 const gpuEl = document.getElementById('gpu');
+
+const bar = document.getElementById('bar');
+const tasks = document.getElementById('tasks');
+const controls = document.getElementById('controls');
+const launcher = document.getElementById('launcher');
+const notice = document.getElementById('notice');
+let lastWindows;
+
+launcher.addEventListener('click', ev => {
+  const app = ev.target.dataset.app;
+  if (!app) return;
+  launcher.open = false;
+  stage.focus({preventScroll: true});
+  sendInput('/input?op=launch&app=' + encodeURIComponent(app));
+});
+document.addEventListener('pointerdown', ev => {
+  if (!launcher.contains(ev.target)) launcher.open = false;
+});
+
+function windowButton(win, action, label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.title = label;
+  button.addEventListener('click', () => {
+    stage.focus({preventScroll: true});
+    const params = new URLSearchParams({op:'window', hwnd:win.hwnd, action});
+    sendInput('/input?' + params);
+  });
+  return button;
+}
+
+function renderTasks(st) {
+  bar.hidden = document.getElementById('tips').hidden = !st.session;
+  launcher.hidden = !st.launcher;
+  if (!st.session) return;
+  const key = JSON.stringify(st.windows);
+  if (key === lastWindows) return;
+  lastWindows = key;
+  const buttons = [];
+  controls.replaceChildren();
+  for (const win of st.windows) {
+    const canMin = !!(win.style & 0x20000);
+    const button = windowButton(win, win.active && canMin ? 'minimize' : 'activate', win.title);
+    button.setAttribute('aria-pressed', String(win.active));
+    if (win.minimized) {
+      button.className = 'minimized';
+      button.title += '（已最小化）';
+    }
+    buttons.push(button);
+    if (!win.active) continue;
+    if (canMin) controls.append(windowButton(win, 'minimize', '最小化'));
+    if (win.style & 0x10000) controls.append(windowButton(win,
+      win.maximized ? 'restore' : 'maximize', win.maximized ? '还原' : '最大化'));
+    const close = windowButton(win, 'close', '关闭');
+    close.className = 'close';
+    controls.append(close);
+  }
+  tasks.replaceChildren(...buttons);
+}
 
 function toFbCoords(ev) {
   const r = img.getBoundingClientRect();
@@ -151,53 +286,48 @@ img.addEventListener('mousedown', (ev) => {
   dragStart = toFbCoords(ev);
 });
 
-window.addEventListener('mousemove', async (ev) => {
+window.addEventListener('mousemove', (ev) => {
   if (!popupOpen) return;
   const now = performance.now();
   if (now - lastHoverTs < 50) return;
   lastHoverTs = now;
   const p = toFbCoords(ev);
-  await fetch(`/input?op=hover&x=${p.x}&y=${p.y}`, {method:'POST'});
-  pollStatus();
+  sendInput(`/input?op=hover&x=${p.x}&y=${p.y}`);
 });
 
-window.addEventListener('mouseup', async (ev) => {
+window.addEventListener('mouseup', (ev) => {
   if (!dragStart) return;
   const end = toFbCoords(ev);
   const s = dragStart;
   dragStart = null;
   const dist = Math.hypot(end.x - s.x, end.y - s.y);
   if (dist > 8) {
-    await fetch(`/input?op=drag&x0=${s.x}&y0=${s.y}&x1=${end.x}&y1=${end.y}`, {method:'POST'});
+    sendInput(`/input?op=drag&x0=${s.x}&y0=${s.y}&x1=${end.x}&y1=${end.y}`);
   } else {
-    await fetch(`/input?op=click&x=${end.x}&y=${end.y}`, {method:'POST'});
+    sendInput(`/input?op=click&x=${end.x}&y=${end.y}`);
   }
-  pollStatus();
 });
 
-img.addEventListener('dblclick', async (ev) => {
+img.addEventListener('dblclick', (ev) => {
   const p = toFbCoords(ev);
-  await fetch(`/input?op=dblclick&x=${p.x}&y=${p.y}`, {method:'POST'});
-  pollStatus();
+  sendInput(`/input?op=dblclick&x=${p.x}&y=${p.y}`);
 });
 
-img.addEventListener('wheel', async (ev) => {
+img.addEventListener('wheel', (ev) => {
   ev.preventDefault();
   const p = toFbCoords(ev);
   const dy = ev.deltaY > 0 ? 1 : -1;
-  await fetch(`/input?op=wheel&x=${p.x}&y=${p.y}&dy=${dy}`, {method:'POST'});
-  pollStatus();
+  sendInput(`/input?op=wheel&x=${p.x}&y=${p.y}&dy=${dy}`);
 }, {passive: false});
 
-window.addEventListener('keydown', async (ev) => {
-  if (ev.metaKey || ev.altKey) return;
+window.addEventListener('keydown', (ev) => {
+  if (ev.metaKey || ev.altKey || bar.contains(ev.target)) return;
   if (ev.isComposing) return;
   if (ev.ctrlKey) {
     const vk = ev.keyCode || 0;
     if (vk >= 65 && vk <= 90) {
       ev.preventDefault();
-      await fetch(`/input?op=key&vk=${vk}&ch=0&ctrl=1&name=${encodeURIComponent(ev.key)}`, {method:'POST'});
-      pollStatus();
+      sendInput(`/input?op=key&vk=${vk}&ch=0&ctrl=1&name=${encodeURIComponent(ev.key)}`);
     }
     return;
   }
@@ -209,23 +339,65 @@ window.addEventListener('keydown', async (ev) => {
   if (cp > 0 || nav.includes(ev.key)) {
     ev.preventDefault();
     const vk = ev.keyCode || 0;
-    await fetch(`/input?op=key&vk=${vk}&ch=${cp}&name=${encodeURIComponent(ev.key)}`, {method:'POST'});
-    pollStatus();
+    sendInput(`/input?op=key&vk=${vk}&ch=${cp}&name=${encodeURIComponent(ev.key)}`);
   }
 });
 
+const ctx = img.getContext('2d', {alpha: false});
+const frame = ctx.createImageData(img.width, img.height);
+const pixels = new Uint32Array(frame.data.buffer);
+
+async function drawFrame(rev) {
+  const response = await fetch('/frame.rle?rev=' + rev, {cache: 'no-store'});
+  if (!response.ok) throw new Error('frame unavailable');
+  const data = await response.arrayBuffer();
+  const runs = new Uint32Array(data);
+  const bytes = new Uint8Array(data);
+  let offset = 0;
+  for (let i = 0; i < runs.length; ++i) {
+    const count = bytes[4*i + 3];
+    if (!count || offset + count > pixels.length) throw new Error('bad run');
+    bytes[4*i + 3] = 255;
+    pixels.fill(runs[i], offset, offset + count);
+    offset += count;
+  }
+  if (offset !== pixels.length) throw new Error('incomplete frame');
+  ctx.putImageData(frame, 0, 0);
+}
+
+const inputQueue = [];
+function sendInput(url) {
+  inputQueue.push(url);
+  pollStatus();
+}
+
+let polling = false;
 async function pollStatus() {
+  if (polling) return;
+  polling = true;
   try {
+    while (inputQueue.length) {
+      const url = inputQueue.shift();
+      const res = await fetch(url, {method:'POST', headers:{'X-WinDroid-Viewer':'1'}});
+      const ok = (await res.json()).ok;
+      notice.textContent = ok ? '' : url.includes('op=launch') ? '无法启动，请检查应用文件' : '窗口操作未执行';
+    }
     const r = await fetch('/status.json', {cache: 'no-store'});
     const st = await r.json();
     gpuEl.textContent = st.gpu;
     popupOpen = !!st.popup;
+    if (inputQueue.length) return;
     if (st.rev !== curRev) {
+      await drawFrame(st.rev);
       curRev = st.rev;
-      img.src = '/frame.bmp?rev=' + curRev;
     }
+    renderTasks(st);
   } catch (e) {
-    gpuEl.textContent = 'Process exited cleanly (0x00000000)';
+    gpuEl.textContent = '连接中断，正在重试';
+    curRev = 0;
+  } finally {
+    polling = false;
+    if (inputQueue.length) pollStatus();
   }
 }
 setInterval(pollStatus, 90);
@@ -310,7 +482,7 @@ static bool get_top_window_outer_rect(Win32Window& win,
     int& out_w, int& out_h,
     int& out_title_h, int& out_menu_h,
     int& out_banner_pad) {
-    if (win.parent != 0 || !win.visible) return false;
+    if (win.parent != 0 || !win.visible || win.minimized) return false;
     out_banner_pad = 0;
     const auto* top_menu = (win.hmenu != 0) ? Win32kState::instance().get_menu(win.hmenu) : nullptr;
     bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
@@ -321,7 +493,7 @@ static bool get_top_window_outer_rect(Win32Window& win,
     out_h = out_title_h + out_menu_h + std::max(60, win.h);
     out_x = win.x;
     out_y = win.y;
-    if (win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
+    if (!win.maximized && win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
         out_x = std::max(24, (fw - out_w) / 2);
         out_y = std::max(24, (fh - out_h) / 2);
     }
@@ -526,7 +698,7 @@ void RemoteDisplayServer::handle_command(uint32_t cmd_id) {
     const auto& order = w32.window_order();
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* w = w32.get_window(*it);
-        if (w && w->parent == 0 && w->visible) {
+        if (w && w->parent == 0 && w->visible && !w->minimized) {
             w32.post_message(w->hwnd, 0x0111u, cmd_id, 0);
             bump_revision();
             return;
@@ -638,11 +810,14 @@ void RemoteDisplayServer::handle_move_window(int x0, int y0, int x1, int y1) {
 }
 
 void RemoteDisplayServer::handle_client(int client_fd) {
-    char req[4096] = {0};
-    ssize_t n = ::recv(client_fd, req, sizeof(req) - 1, 0);
-    if (n <= 0) return;
-
-    std::string line(req, static_cast<size_t>(n));
+    std::string line;
+    char chunk[2048];
+    while (line.find("\r\n\r\n") == std::string::npos) {
+        if (line.size() >= 8192) return;
+        ssize_t n = ::recv(client_fd, chunk, sizeof(chunk), 0);
+        if (n <= 0) return;
+        line.append(chunk, static_cast<size_t>(n));
+    }
     auto sp1 = line.find(' ');
     if (sp1 == std::string::npos) return;
     auto sp2 = line.find(' ', sp1 + 1);
@@ -671,36 +846,62 @@ void RemoteDisplayServer::handle_client(int client_fd) {
             : "Win32k Software Compositor · 1280x720";
         bool has_pop = Win32kState::instance().menu_popup().sub_hmenu != 0;
 
-        char body[512];
-        int blen = std::snprintf(body, sizeof(body),
-            "{\"rev\":%llu,\"popup\":%s,\"gpu\":\"%s\"}",
-            static_cast<unsigned long long>(frame_rev_),
-            has_pop ? "true" : "false",
-            gpu_desc.c_str());
-        char hdr[256];
-        int hlen = std::snprintf(
-            hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-            "Content-Length: %d\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            blen);
-        send_all(client_fd, hdr, static_cast<size_t>(hlen));
-        send_all(client_fd, body, static_cast<size_t>(blen));
+        auto& session = SessionServer::instance();
+        std::ostringstream body;
+        body << std::boolalpha << "{\"rev\":" << frame_rev_ << ",\"popup\":" << has_pop
+             << ",\"gpu\":" << json_string(gpu_desc) << ",\"session\":" << session.is_active()
+             << ",\"launcher\":" << session.can_launch() << ",\"windows\":[";
+        bool first = true;
+        for (const auto& win : session.list_windows()) {
+            if (!first) body << ',';
+            first = false;
+            body << "{\"hwnd\":" << win.hwnd << ",\"title\":" << json_string(win.title)
+                 << ",\"active\":" << win.active << ",\"minimized\":" << win.minimized
+                 << ",\"maximized\":" << win.maximized << ",\"style\":" << win.style
+                 << ",\"x\":" << win.x << ",\"y\":" << win.y << ",\"w\":" << win.w
+                 << ",\"h\":" << win.h << '}';
+        }
+        body << "]}";
+        send_json(client_fd, body.str());
         return;
     }
 
-    if (target.rfind("/frame.bmp", 0) == 0) {
+    bool compressed = target.rfind("/frame.rle", 0) == 0;
+    if (compressed || target.rfind("/frame.bmp", 0) == 0) {
         uint32_t w = 0, h = 0;
-        std::vector<uint32_t> sess_fb;
+        int dx = 0, dy = 0, dw = 0, dh = 0;
         const uint32_t* fb = nullptr;
         if (SessionServer::instance().is_active()) {
-            SessionServer::instance().composite_to(sess_fb, w, h);
-            fb = sess_fb.data();
+            auto& session = SessionServer::instance();
+            fb = session.composite_frame(w, h).data();
+            session.get_last_damage(dx, dy, dw, dh);
         } else {
             auto& w32 = Win32kState::instance();
             w32.composite_desktop();
             w = w32.width();
             h = w32.height();
             fb = w32.framebuffer();
+            dw = w; dh = h;
+        }
+
+        if (compressed) {
+            std::vector<uint8_t> runs;
+            const size_t count = static_cast<size_t>(w) * h;
+            for (size_t pos = 0; pos < count;) {
+                const uint32_t pixel = fb[pos];
+                size_t end = pos + 1;
+                while (end < count && end - pos < 255 && fb[end] == pixel) ++end;
+                runs.push_back(static_cast<uint8_t>(pixel >> 16));
+                runs.push_back(static_cast<uint8_t>(pixel >> 8));
+                runs.push_back(static_cast<uint8_t>(pixel));
+                runs.push_back(static_cast<uint8_t>(end - pos));
+                pos = end;
+            }
+            std::string header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+                std::to_string(runs.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+            send_all(client_fd, header.data(), header.size());
+            send_all(client_fd, runs.data(), runs.size());
+            return;
         }
 
         size_t row_bytes = static_cast<size_t>(w) * 3ULL;
@@ -740,8 +941,9 @@ void RemoteDisplayServer::handle_client(int client_fd) {
         int hlen = std::snprintf(
             http_hdr, sizeof(http_hdr),
             "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\n"
+            "X-WinDroid-Damage: %d,%d,%d,%d\r\n"
             "Content-Length: %u\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            file_size);
+            dx, dy, dw, dh, file_size);
         send_all(client_fd, http_hdr, static_cast<size_t>(hlen));
         send_all(client_fd, bmp_hdr, sizeof(bmp_hdr));
         send_all(client_fd, rgb.data(), rgb.size());
@@ -750,32 +952,61 @@ void RemoteDisplayServer::handle_client(int client_fd) {
 
     if (target.rfind("/input", 0) == 0) {
         std::string op = query_param_str(target, "op");
+        if (op == "launch") {
+            auto headers = line.substr(sp2, line.find("\r\n\r\n") - sp2 + 2);
+            for (char& c : headers) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            bool ok = line.substr(0, sp1) == "POST" &&
+                headers.find("\r\nx-windroid-viewer: 1\r\n") != std::string::npos &&
+                SessionServer::instance().launch_app(query_param_str(target, "app"));
+            send_json(client_fd, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+            return;
+        }
+        if (op == "window") {
+            auto& server = SessionServer::instance();
+            bool ok = false;
+            if (server.is_active() && line.substr(0, sp1) == "POST") {
+                std::string name = query_param_str(target, "action");
+                static constexpr std::pair<const char*, WindowAction> actions[] = {
+                    {"activate", WindowAction::Activate}, {"minimize", WindowAction::Minimize},
+                    {"maximize", WindowAction::Maximize}, {"restore", WindowAction::Restore},
+                    {"resize", WindowAction::Resize}, {"close", WindowAction::Close},
+                };
+                for (const auto& [label, action] : actions) {
+                    if (name != label) continue;
+                    ok = server.handle_window_action(query_param_int(target, "hwnd"), action,
+                        query_param_int(target, "w"), query_param_int(target, "h"));
+                    break;
+                }
+            }
+            send_json(client_fd, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+            return;
+        }
         if (SessionServer::instance().is_active()) {
             auto& srv = SessionServer::instance();
             if (op == "click") {
-                srv.handle_http_input(SessionInputKind::Click,
+                srv.handle_input(SessionInputKind::Click,
                     query_param_int(target, "x"), query_param_int(target, "y"), 0, 0, {});
             } else if (op == "dblclick") {
-                srv.handle_http_input(SessionInputKind::DblClick,
+                srv.handle_input(SessionInputKind::DblClick,
                     query_param_int(target, "x"), query_param_int(target, "y"), 0, 0, {});
             } else if (op == "drag") {
-                srv.handle_http_input(SessionInputKind::Drag,
+                srv.handle_input(SessionInputKind::Drag,
                     query_param_int(target, "x0"), query_param_int(target, "y0"),
                     query_param_int(target, "x1"), query_param_int(target, "y1"), {});
             } else if (op == "wheel") {
-                srv.handle_http_input(SessionInputKind::Wheel,
+                srv.handle_input(SessionInputKind::Wheel,
                     query_param_int(target, "x"), query_param_int(target, "y"),
                     query_param_int(target, "dy"), 0, {});
             } else if (op == "key") {
-                srv.handle_http_input(SessionInputKind::Key,
+                srv.handle_input(SessionInputKind::Key,
                     query_param_int(target, "vk"), query_param_int(target, "ch"),
                     query_param_int(target, "ctrl"), 0,
                     query_param_str(target, "name"));
             } else if (op == "text") {
-                srv.handle_http_input(SessionInputKind::Text, 0, 0, 0, 0,
+                srv.handle_input(SessionInputKind::Text, 0, 0, 0, 0,
                     query_param_str(target, "s"));
             } else if (op == "cmd") {
-                srv.handle_http_input(SessionInputKind::Command,
+                srv.handle_input(SessionInputKind::Command,
                     query_param_int(target, "id"), 0, 0, 0, {});
             }
         } else if (op == "click") {
@@ -800,10 +1031,7 @@ void RemoteDisplayServer::handle_client(int client_fd) {
         } else if (op == "cmd") {
             handle_command(static_cast<uint32_t>(query_param_int(target, "id")));
         }
-        const char* resp =
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-            "Content-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
-        send_all(client_fd, resp, std::strlen(resp));
+        send_json(client_fd, "{\"ok\":true}");
         return;
     }
 

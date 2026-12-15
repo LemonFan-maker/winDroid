@@ -1,4 +1,7 @@
 #include "ntkernel/session.hpp"
+#ifdef WINDROID_SDL2
+#include "ntkernel/native_display.hpp"
+#endif
 #include "ntkernel/regf.hpp"
 #include "ntkernel/remote_display.hpp"
 #include "ntkernel/win32k.hpp"
@@ -13,12 +16,15 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace ntkernel {
 namespace {
+constexpr uint32_t kSessionVersion = 3;
 constexpr uint32_t kSessionMagic = 0x57445331u;
 constexpr uint32_t kMaxPayload = 16 * 1024 * 1024;
 
@@ -146,16 +152,6 @@ bool recv_msg(int fd, SessionMsgHdr& hdr, std::vector<uint8_t>& payload, int& ou
     return true;
 }
 
-uint64_t hash_pixels(const uint32_t* px, size_t count) {
-    uint64_t h = 1469598103934665603ULL;
-    size_t step = std::max<size_t>(1, count / 4096);
-    for (size_t i = 0; i < count; i += step) {
-        h ^= px[i];
-        h *= 1099511628211ULL;
-    }
-    h ^= count;
-    return h;
-}
 }
 
 SessionClient& SessionClient::instance() {
@@ -193,19 +189,22 @@ bool SessionClient::connect(const std::string& sock_path) {
 
     SessionMsgHdr reply{};
     std::vector<uint8_t> rpay;
-    if (!rpc(SessionOp::Hello, static_cast<uint64_t>(::getpid()), 0, nullptr, 0, -1, reply, rpay) ||
-        reply.p0 == 0) {
+    if (!rpc(SessionOp::Hello, static_cast<uint64_t>(::getpid()), kSessionVersion, nullptr, 0, -1, reply, rpay) ||
+        reply.p0 == 0 || reply.p1 != kSessionVersion) {
+        std::fprintf(stderr, "[ntkernel][SESSION] Handshake failed, expected protocol %u\n", kSessionVersion);
         disconnect();
         return false;
     }
     client_id_ = static_cast<uint32_t>(reply.p0);
     std::fprintf(stderr, "[ntkernel][SESSION] Connected to '%s' as client_id=%u\n",
-        sock_path_.c_str(), client_id_);
+        sock_path_.c_str(), client_id());
     reg_pull_initial();
     return true;
 }
 
 void SessionClient::disconnect() {
+    std::lock_guard lock(io_mutex_);
+    async_q_.clear();
     for (auto& [h, surf] : surfaces_) {
         if (surf.mapped && surf.map_bytes > 0) ::munmap(surf.mapped, surf.map_bytes);
         if (surf.memfd >= 0) ::close(surf.memfd);
@@ -221,7 +220,8 @@ void SessionClient::disconnect() {
 bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
     const void* payload, uint32_t payload_len, int send_fd,
     SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload,
-    int* out_recv_fd) {
+    int* out_recv_fd, TrapFrame* waiting) {
+    std::unique_lock lock(io_mutex_);
     if (out_recv_fd) *out_recv_fd = -1;
     if (fd_ < 0) return false;
     uint32_t seq = next_seq_++;
@@ -238,6 +238,34 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
     if (!send_msg(fd_, req, payload, payload_len, send_fd)) {
         quit_requested_ = true;
         disconnect();
+        return false;
+    }
+
+    // service reentrant SendMessage while waiting
+    if (waiting) {
+        while (fd_ >= 0 && !quit_requested_) {
+            auto item = std::find_if(async_q_.begin(), async_q_.end(), [seq](const auto& entry) {
+                auto kind = static_cast<SessionOp>(entry.first.op);
+                return (kind == SessionOp::Reply && entry.first.seq == seq) ||
+                    kind == SessionOp::EvSendMsg || kind == SessionOp::EvQuit;
+            });
+            if (item == async_q_.end()) {
+                lock.unlock();
+                receive_once(25);
+                lock.lock();
+                continue;
+            }
+            auto [header, bytes] = std::move(*item);
+            async_q_.erase(item);
+            if (header.op == static_cast<uint32_t>(SessionOp::Reply)) {
+                reply_hdr = header;
+                reply_payload = std::move(bytes);
+                return true;
+            }
+            lock.unlock();
+            handle_async_event(*waiting, header, bytes);
+            lock.lock();
+        }
         return false;
     }
 
@@ -268,10 +296,17 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
 void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
     bool visible, uint32_t style,
     const std::string& cls_name, const std::string& title,
-    const uint32_t* pixels) {
-    if (fd_ < 0 || hwnd == 0 || w <= 0 || h <= 0 || !pixels) return;
+    const uint32_t* pixels, bool minimized, bool maximized) {
+    std::lock_guard lock(io_mutex_);
+    if (fd_ < 0 || hwnd == 0 || w <= 0 || h <= 0) return;
+    if (!visible && !surfaces_.contains(hwnd)) return;
+    if (!pixels && visible && !minimized) return;
 
     auto& surf = surfaces_[hwnd];
+    if (!pixels && surf.memfd >= 0) {
+        w = surf.w;
+        h = surf.h;
+    }
     size_t need_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4ULL;
     bool need_attach = (surf.memfd < 0 || surf.w != w || surf.h != h);
 
@@ -298,29 +333,57 @@ void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
         surf.map_bytes = need_bytes;
         surf.w = w;
         surf.h = h;
-        surf.last_hash = 0;
     }
 
-    uint64_t px_hash = hash_pixels(pixels, static_cast<size_t>(w) * static_cast<size_t>(h));
-    if (!need_attach && px_hash == surf.last_hash &&
-        surf.last_x == x && surf.last_y == y &&
-        surf.last_visible == visible && surf.last_title == title) {
+    SurfaceMeta meta{};
+    int left = w, top = h, right = 0, bottom = 0;
+    if (need_attach) {
+        if (pixels) std::memcpy(surf.mapped, pixels, need_bytes);
+        left = top = 0;
+        right = w;
+        bottom = h;
+    } else if (pixels) {
+        for (int row = 0; row < h; ++row) {
+            size_t offset = static_cast<size_t>(row) * w;
+            const auto* src = pixels + offset;
+            auto* dst = surf.mapped + offset;
+            if (std::memcmp(src, dst, w * sizeof(*src)) == 0) continue;
+            int start = 0, end = w;
+            while (start < end && src[start] == dst[start]) ++start;
+            while (end > start && src[end - 1] == dst[end - 1]) --end;
+            std::memcpy(dst + start, src + start, (end - start) * sizeof(*src));
+            left = std::min(left, start);
+            right = std::max(right, end);
+            top = std::min(top, row);
+            bottom = row + 1;
+        }
+    }
+    if (bottom > top) {
+        meta.dirty_x = left;
+        meta.dirty_y = top;
+        meta.dirty_w = right - left;
+        meta.dirty_h = bottom - top;
+    } else if (surf.last_x == x && surf.last_y == y && surf.last_visible == visible &&
+               surf.last_minimized == minimized && surf.last_maximized == maximized &&
+               surf.last_style == style && surf.last_title == title) {
         return;
     }
 
-    std::memcpy(surf.mapped, pixels, need_bytes);
-    surf.last_hash = px_hash;
     surf.last_x = x;
     surf.last_y = y;
     surf.last_visible = visible;
+    surf.last_minimized = minimized;
+    surf.last_maximized = maximized;
+    surf.last_style = style;
     surf.last_title = title;
 
-    SurfaceMeta meta{};
     meta.x = x;
     meta.y = y;
     meta.w = w;
     meta.h = h;
-    meta.visible = visible ? 1u : 0u;
+    if (visible) meta.state |= SurfaceMeta::Visible;
+    if (minimized) meta.state |= SurfaceMeta::Minimized;
+    if (maximized) meta.state |= SurfaceMeta::Maximized;
     meta.style = style;
     meta.cls_len = static_cast<uint16_t>(std::min<size_t>(cls_name.size(), 256));
     meta.title_len = static_cast<uint16_t>(std::min<size_t>(title.size(), 512));
@@ -333,12 +396,17 @@ void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
     SessionMsgHdr reply{};
     std::vector<uint8_t> rpay;
     uint64_t wh_pack = (static_cast<uint64_t>(static_cast<uint32_t>(w)) << 32) | static_cast<uint32_t>(h);
-    rpc(need_attach ? SessionOp::SurfaceAttach : SessionOp::SurfaceCommit,
+    if (!rpc(need_attach ? SessionOp::SurfaceAttach : SessionOp::SurfaceCommit,
         hwnd, wh_pack, pay.data(), static_cast<uint32_t>(pay.size()),
-        need_attach ? surf.memfd : -1, reply, rpay);
+        need_attach ? surf.memfd : -1, reply, rpay) || !reply.p0) {
+        std::fprintf(stderr, "[ntkernel][SESSION] Surface update failed for hwnd=%llx\n",
+            static_cast<unsigned long long>(hwnd));
+        destroy_surface(hwnd);
+    }
 }
 
 void SessionClient::destroy_surface(uint64_t hwnd) {
+    std::lock_guard lock(io_mutex_);
     if (fd_ < 0 || hwnd == 0) return;
     auto it = surfaces_.find(hwnd);
     if (it != surfaces_.end()) {
@@ -386,6 +454,58 @@ bool SessionClient::post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, u
         return false;
     }
     return reply.p0 != 0;
+}
+
+bool SessionClient::send_message(TrapFrame& tf, SessionMessage& message, uint64_t& result) {
+    const uint64_t params[] = {message.wparam, message.lparam};
+    size_t bytes = message.text_w.size() * sizeof(uint16_t);
+    std::vector<uint8_t> data(sizeof(params) + bytes);
+    std::memcpy(data.data(), params, sizeof(params));
+    if (bytes) std::memcpy(data.data() + sizeof(params), message.text_w.data(), bytes);
+
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> text;
+    if (!rpc(SessionOp::SendMsg, message.hwnd, message.msg, data.data(), data.size(),
+             -1, reply, text, nullptr, &tf) || !reply.p0) return false;
+    if (message.msg == 0x000d && message.wparam) {
+        if (text.empty() || text.size() % 2 || text.size() > message.wparam * 2) return false;
+        message.text_w.resize(text.size() / 2);
+        std::memcpy(message.text_w.data(), text.data(), text.size());
+        message.text_w.back() = 0;
+    }
+    result = reply.p1;
+    return true;
+}
+
+void SessionClient::deliver_send(TrapFrame& tf, const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload) {
+    if (payload.size() < 16 || payload.size() % 2 || payload.size() > 16 + kMaxMessageChars * 2) return;
+    SessionMessage message{};
+    message.hwnd = hdr.p0;
+    message.msg = static_cast<uint32_t>(hdr.p1);
+    std::memcpy(&message.wparam, payload.data(), 8);
+    std::memcpy(&message.lparam, payload.data() + 8, 8);
+    if (message.msg == 0x000c) {
+        message.text_w.resize((payload.size() - 16) / 2);
+        std::memcpy(message.text_w.data(), payload.data() + 16, payload.size() - 16);
+    } else if (message.msg == 0x000d) {
+        if (message.wparam > kMaxMessageChars) return;
+        message.text_w.resize(message.wparam);
+    }
+
+    SessionMsgHdr reply{};
+    reply.op = static_cast<uint32_t>(SessionOp::SendMsgReply);
+    reply.p0 = hdr.seq;
+    reply.p1 = dispatch_session_message(tf, message);
+    if (message.msg == 0x000d && !message.text_w.empty()) {
+        reply.p1 = std::min<uint64_t>(reply.p1, message.text_w.size() - 1);
+        message.text_w[reply.p1] = 0;
+        reply.payload_len = (reply.p1 + 1) * 2;
+    }
+    std::lock_guard lock(io_mutex_);
+    if (!send_msg(fd_, reply, message.text_w.data(), reply.payload_len)) {
+        quit_requested_ = true;
+        disconnect();
+    }
 }
 
 bool SessionClient::set_clipboard(uint32_t fmt, const uint8_t* data, size_t len) {
@@ -563,8 +683,12 @@ void SessionClient::reg_pull_initial() {
     }
 }
 
-void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload) {
+void SessionClient::handle_async_event(TrapFrame& tf, const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload) {
     auto op = static_cast<SessionOp>(hdr.op);
+    if (op == SessionOp::EvSendMsg) {
+        deliver_send(tf, hdr, payload);
+        return;
+    }
     if (op == SessionOp::EvQuit) {
         quit_requested_ = true;
         Win32kState::instance().post_quit(0);
@@ -597,7 +721,9 @@ void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vect
         auto kind = static_cast<SessionInputKind>(hdr.p1);
         auto& w32 = Win32kState::instance();
         uint64_t target_hwnd = hdr.p0;
-        if (kind == SessionInputKind::Click || kind == SessionInputKind::DblClick) {
+        if (kind == SessionInputKind::WinAction) {
+            w32.apply_window_action(tf, target_hwnd, static_cast<WindowAction>(vals[0]), vals[1], vals[2]);
+        } else if (kind == SessionInputKind::Click || kind == SessionInputKind::DblClick) {
             if (auto* win = w32.get_window(target_hwnd)) {
                 int lx = vals[0];
                 int ly = vals[1];
@@ -605,13 +731,10 @@ void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vect
                 int title_h = has_caption ? 34 : 0;
                 const auto* menu = (win->hmenu != 0) ? w32.get_menu(win->hmenu) : nullptr;
                 int menu_h = (menu && !menu->items.empty()) ? 28 : 0;
-                if (has_caption && ly >= 0 && ly < title_h && lx >= win->w - 40) {
-                    w32.post_message(target_hwnd, 0x0010u, 0, 0);
-                    return;
-                }
                 int cy = ly - title_h - menu_h;
                 if (cy >= 0) {
-                    w32.post_click_to_window(target_hwnd, lx, cy, kind == SessionInputKind::DblClick);
+                    bool dbl = kind == SessionInputKind::DblClick;
+                    w32.post_click_to_window(target_hwnd, lx, cy, dbl, dbl && vals[2] != 0);
                 }
             }
         } else if (kind == SessionInputKind::Key) {
@@ -649,16 +772,28 @@ void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vect
     }
 }
 
-void SessionClient::dispatch_pending_events() {
-    while (!async_q_.empty()) {
-        auto item = std::move(async_q_.front());
-        async_q_.pop_front();
-        handle_async_event(item.first, item.second);
+void SessionClient::dispatch_pending_events(TrapFrame& tf) {
+    std::unique_lock lock(io_mutex_);
+    while (true) {
+        auto event = std::find_if(async_q_.begin(), async_q_.end(), [](const auto& item) {
+            return item.first.op != static_cast<uint32_t>(SessionOp::Reply);
+        });
+        if (event == async_q_.end()) break;
+        auto item = std::move(*event);
+        async_q_.erase(event);
+        lock.unlock();
+        handle_async_event(tf, item.first, item.second);
+        lock.lock();
     }
 }
 
-void SessionClient::pump_once(int timeout_ms) {
-    dispatch_pending_events();
+void SessionClient::pump_once(TrapFrame& tf, int timeout_ms) {
+    dispatch_pending_events(tf);
+    receive_once(timeout_ms);
+    dispatch_pending_events(tf);
+}
+
+void SessionClient::receive_once(int timeout_ms) {
     if (fd_ < 0) return;
 
     pollfd pfd{};
@@ -666,7 +801,9 @@ void SessionClient::pump_once(int timeout_ms) {
     pfd.events = POLLIN;
     int r = ::poll(&pfd, 1, timeout_ms);
     if (r <= 0) return;
-    if (pfd.revents & (POLLHUP | POLLERR)) {
+    std::unique_lock lock(io_mutex_);
+    if (fd_ != pfd.fd || ::poll(&pfd, 1, 0) <= 0) return;
+    if (!(pfd.revents & POLLIN) && (pfd.revents & (POLLHUP | POLLERR))) {
         quit_requested_ = true;
         disconnect();
         return;
@@ -681,7 +818,7 @@ void SessionClient::pump_once(int timeout_ms) {
             return;
         }
         if (in_fd >= 0) ::close(in_fd);
-        handle_async_event(hdr, pay);
+        async_q_.emplace_back(hdr, std::move(pay));
     }
 }
 
@@ -690,9 +827,23 @@ SessionServer& SessionServer::instance() {
     return srv;
 }
 
+void SessionServer::refocus() {
+    focused_hwnd_ = 0;
+    for (auto it = z_order_.rbegin(); it != z_order_.rend(); ++it) {
+        if (surfaces_.at(*it).drawable()) {
+            focused_hwnd_ = *it;
+            break;
+        }
+    }
+}
+
 void SessionServer::raise_window(uint64_t hwnd) {
+    auto sit = surfaces_.find(hwnd);
+    if (sit == surfaces_.end() || !sit->second.drawable()) return;
     auto it = std::find(z_order_.begin(), z_order_.end(), hwnd);
-    if (it != z_order_.end()) {
+    if (it != z_order_.end() && it + 1 != z_order_.end()) {
+        auto& s = sit->second;
+        mark_damage(s.x, s.y, s.w, s.h);
         z_order_.erase(it);
         z_order_.push_back(hwnd);
     }
@@ -700,6 +851,22 @@ void SessionServer::raise_window(uint64_t hwnd) {
 }
 
 void SessionServer::remove_client(uint32_t client_id) {
+    for (auto it = pending_sends_.begin(); it != pending_sends_.end();) {
+        const auto& pending = it->second;
+        if (pending.target_cid == client_id) {
+            auto caller = clients_.find(pending.caller_cid);
+            if (caller != clients_.end()) {
+                SessionMsgHdr failed{};
+                failed.op = static_cast<uint32_t>(SessionOp::Reply);
+                failed.seq = pending.caller_seq;
+                send_msg(caller->second.fd, failed, nullptr, 0);
+            }
+        } else if (pending.caller_cid != client_id) {
+            ++it;
+            continue;
+        }
+        it = pending_sends_.erase(it);
+    }
     auto cit = clients_.find(client_id);
     if (cit != clients_.end()) {
         if (cit->second.fd >= 0) ::close(cit->second.fd);
@@ -707,13 +874,15 @@ void SessionServer::remove_client(uint32_t client_id) {
     }
     for (auto it = surfaces_.begin(); it != surfaces_.end(); ) {
         if (it->second.client_id == client_id) {
+            const auto& s = it->second;
+            if (s.drawable()) mark_damage(s.x, s.y, s.w, s.h);
             uint64_t h = it->first;
             if (it->second.mapped && it->second.map_bytes > 0) {
                 ::munmap(const_cast<uint32_t*>(it->second.mapped), it->second.map_bytes);
             }
             if (it->second.fd >= 0) ::close(it->second.fd);
             z_order_.erase(std::remove(z_order_.begin(), z_order_.end(), h), z_order_.end());
-            if (focused_hwnd_ == h) focused_hwnd_ = z_order_.empty() ? 0 : z_order_.back();
+            if (focused_hwnd_ == h) refocus();
             it = surfaces_.erase(it);
         } else {
             ++it;
@@ -741,6 +910,12 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
 
     auto op = static_cast<SessionOp>(hdr.op);
     if (op == SessionOp::Hello) {
+        rep.p1 = kSessionVersion;
+        if (hdr.p1 != kSessionVersion) {
+            std::fprintf(stderr, "[ntserver] Incompatible session protocol, rebuild client and server together\n");
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
         cli.pid = static_cast<uint32_t>(hdr.p0);
         rep.p0 = cli.client_id;
         send_msg(cli.fd, rep, nullptr, 0);
@@ -767,15 +942,36 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
             title.assign(reinterpret_cast<const char*>(payload.data() + off), meta.title_len);
         }
 
-        bool is_new = (surfaces_.find(hwnd) == surfaces_.end());
+        auto existing = surfaces_.find(hwnd);
+        bool is_new = existing == surfaces_.end();
+        bool attach = op == SessionOp::SurfaceAttach;
+        struct stat statbuf{};
+        if (cli.pid == 0 || (hwnd >> 16) != cli.client_id ||
+            meta.w <= 0 || meta.h <= 0 || meta.w > 4096 || meta.h > 4096 + 62 ||
+            meta.dirty_x < 0 || meta.dirty_y < 0 || meta.dirty_w < 0 || meta.dirty_h < 0 ||
+            meta.dirty_x > meta.w - meta.dirty_w || meta.dirty_y > meta.h - meta.dirty_h ||
+            sizeof(meta) + meta.cls_len + meta.title_len != payload.size() ||
+            (attach && (recv_fd < 0 || ::fstat(recv_fd, &statbuf) != 0 ||
+             statbuf.st_size < static_cast<int64_t>(meta.w) * meta.h * 4)) ||
+            (!attach && (is_new || existing->second.w != meta.w || existing->second.h != meta.h)) ||
+            (!is_new && existing->second.client_id != cli.client_id)) {
+            if (recv_fd >= 0) ::close(recv_fd);
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        meta.x = std::clamp(meta.x, -meta.w, static_cast<int>(fb_w_));
+        meta.y = std::clamp(meta.y, -meta.h, static_cast<int>(fb_h_));
         auto& s = surfaces_[hwnd];
+        bool was_drawable = s.drawable();
+        int old_x = s.x, old_y = s.y, old_w = s.w, old_h = s.h;
+        bool maximized = meta.state & SurfaceMeta::Maximized;
         if (is_new) {
             s.hwnd = hwnd;
             s.client_id = cli.client_id;
             int tx = meta.x;
             int ty = meta.y;
             // cascade if another client already occupies the exact same top-left
-            for (int guard = 0; guard < 8; ++guard) {
+            for (int guard = 0; !maximized && guard < 8; ++guard) {
                 bool clash = false;
                 for (const auto& [oh, os] : surfaces_) {
                     if (oh != hwnd && os.visible && std::abs(os.x - tx) < 20 && std::abs(os.y - ty) < 20) {
@@ -791,13 +987,24 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
             s.x = tx;
             s.y = ty;
             z_order_.push_back(hwnd);
-            focused_hwnd_ = hwnd;
+        } else if (s.maximized && !maximized && s.user_positioned) {
+            s.x = s.restore_x;
+            s.y = s.restore_y;
         } else if (!s.user_positioned) {
             s.x = meta.x;
             s.y = meta.y;
         }
 
-        if (op == SessionOp::SurfaceAttach && recv_fd >= 0) {
+        if (maximized) {
+            if (!s.maximized) {
+                s.restore_x = old_x;
+                s.restore_y = old_y;
+            }
+            s.x = meta.x;
+            s.y = meta.y;
+        }
+
+        if (attach) {
             if (s.mapped && s.map_bytes > 0) ::munmap(const_cast<uint32_t*>(s.mapped), s.map_bytes);
             if (s.fd >= 0) ::close(s.fd);
             size_t need = static_cast<size_t>(std::max(1, meta.w)) *
@@ -819,16 +1026,30 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
 
         s.w = meta.w;
         s.h = meta.h;
-        s.visible = (meta.visible != 0);
+        s.visible = meta.state & SurfaceMeta::Visible;
+        s.minimized = meta.state & SurfaceMeta::Minimized;
+        s.maximized = meta.state & SurfaceMeta::Maximized;
         s.style = meta.style;
         s.cls_name = cls;
         s.title = title;
-        if (s.visible && s.mapped) {
+        bool changed_bounds = old_x != s.x || old_y != s.y || old_w != s.w || old_h != s.h;
+        if (was_drawable && (changed_bounds || !s.drawable())) {
+            mark_damage(old_x, old_y, old_w, old_h);
+        }
+        if (s.drawable()) {
+            if (changed_bounds || !was_drawable || attach) {
+                mark_damage(s.x, s.y, s.w, s.h);
+            } else if (meta.dirty_w > 0 && meta.dirty_h > 0) {
+                mark_damage(s.x + meta.dirty_x, s.y + meta.dirty_y, meta.dirty_w, meta.dirty_h);
+            }
             cli.has_committed = true;
+            if (!was_drawable) raise_window(hwnd);
+        } else if (focused_hwnd_ == hwnd) {
+            refocus();
         }
 
         RemoteDisplayServer::instance().bump_revision();
-        rep.p0 = 1;
+        rep.p0 = s.mapped != nullptr;
         send_msg(cli.fd, rep, nullptr, 0);
         return;
     }
@@ -868,14 +1089,16 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
     if (op == SessionOp::SurfaceDestroy) {
         uint64_t hwnd = hdr.p0;
         auto it = surfaces_.find(hwnd);
-        if (it != surfaces_.end()) {
+        if (it != surfaces_.end() && it->second.client_id == cli.client_id) {
+            const auto& s = it->second;
+            if (s.drawable()) mark_damage(s.x, s.y, s.w, s.h);
             if (it->second.mapped && it->second.map_bytes > 0) {
                 ::munmap(const_cast<uint32_t*>(it->second.mapped), it->second.map_bytes);
             }
             if (it->second.fd >= 0) ::close(it->second.fd);
             surfaces_.erase(it);
             z_order_.erase(std::remove(z_order_.begin(), z_order_.end(), hwnd), z_order_.end());
-            if (focused_hwnd_ == hwnd) focused_hwnd_ = z_order_.empty() ? 0 : z_order_.back();
+            if (focused_hwnd_ == hwnd) refocus();
             RemoteDisplayServer::instance().bump_revision();
         }
         rep.p0 = 1;
@@ -921,6 +1144,54 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         }
         rep.p0 = found;
         send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::SendMsg) {
+        auto surface = surfaces_.find(hdr.p0);
+        if (surface == surfaces_.end() || surface->second.client_id == cli.client_id ||
+            hdr.p1 > UINT32_MAX || !SessionMessage::supported(static_cast<uint32_t>(hdr.p1)) ||
+            payload.size() < 16 || payload.size() > 16 + 2 * kMaxMessageChars || payload.size() % 2) {
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        uint64_t wp = 0, lp = 0;
+        std::memcpy(&wp, payload.data(), 8);
+        std::memcpy(&lp, payload.data() + 8, 8);
+        const bool set_text = hdr.p1 == 0x000c, get_text = hdr.p1 == 0x000d;
+        if ((get_text && wp > kMaxMessageChars) || ((set_text || get_text) && lp) ||
+            (set_text && (payload.size() < 18 || payload.back() || payload[payload.size() - 2])) ||
+            (!set_text && payload.size() != 16)) {
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        uint32_t owner = surface->second.client_id;
+        while (!next_send_req_id_ || pending_sends_.contains(next_send_req_id_)) ++next_send_req_id_;
+        SessionMsgHdr ev = hdr;
+        ev.op = static_cast<uint32_t>(SessionOp::EvSendMsg);
+        ev.seq = next_send_req_id_++;
+        if (!send_msg(clients_.at(owner).fd, ev, payload.data(), ev.payload_len)) {
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        pending_sends_[ev.seq] = {cli.client_id, hdr.seq, owner, get_text ? static_cast<uint32_t>(wp * 2) : 0};
+        return;
+    }
+
+    if (op == SessionOp::SendMsgReply) {
+        auto it = pending_sends_.find(static_cast<uint32_t>(hdr.p0));
+        if (it == pending_sends_.end() || it->second.target_cid != cli.client_id) return;
+        const auto pending = it->second;
+        pending_sends_.erase(it);
+        auto caller = clients_.find(pending.caller_cid);
+        if (caller == clients_.end()) return;
+        rep.seq = pending.caller_seq;
+        if (payload.size() <= pending.max_reply_bytes && payload.size() % 2 == 0) {
+            rep.p0 = 1;
+            rep.p1 = hdr.p1;
+            rep.payload_len = payload.size();
+        }
+        send_msg(caller->second.fd, rep, payload.data(), rep.payload_len);
         return;
     }
 
@@ -1122,39 +1393,51 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
     send_msg(cli.fd, rep, nullptr, 0);
 }
 
-void SessionServer::composite_to(std::vector<uint32_t>& fb, uint32_t& out_w, uint32_t& out_h) {
-    out_w = fb_w_;
-    out_h = fb_h_;
-    const int fw = static_cast<int>(fb_w_);
-    const int fh = static_cast<int>(fb_h_);
-    fb.assign(static_cast<size_t>(fw) * fh, 0xFF1E1E1Eu);
-
-    for (uint64_t hwnd : z_order_) {
-        auto it = surfaces_.find(hwnd);
-        if (it == surfaces_.end()) continue;
-        const auto& s = it->second;
-        if (!s.visible || !s.mapped || s.w <= 0 || s.h <= 0) continue;
-
-        int x0 = std::max(0, s.x);
-        int y0 = std::max(0, s.y);
-        int x1 = std::min(fw, s.x + s.w);
-        int y1 = std::min(fh, s.y + s.h);
-        for (int py = y0; py < y1; ++py) {
-            const uint32_t* srow = s.mapped + static_cast<size_t>(py - s.y) * s.w;
-            uint32_t* drow = fb.data() + static_cast<size_t>(py) * fw;
-            for (int px = x0; px < x1; ++px) {
-                uint32_t c = srow[px - s.x];
-                if ((c >> 24) != 0) drow[px] = c;
-            }
-        }
+bool SessionServer::handle_window_action(uint64_t hwnd, WindowAction action, int w, int h) {
+    auto it = surfaces_.find(hwnd);
+    if (it == surfaces_.end()) return false;
+    const auto& s = it->second;
+    if (!s.visible || !s.mapped) return false;
+    auto client = clients_.find(s.client_id);
+    if (client == clients_.end()) return false;
+    switch (action) {
+    case WindowAction::Resize:
+        if (!(s.style & 0x00040000u) || s.maximized || s.minimized || w <= 0 || h <= 0) return false;
+        break;
+    case WindowAction::Minimize:
+        if (!(s.style & 0x00020000u) || s.minimized) return false;
+        break;
+    case WindowAction::Maximize:
+        if (!(s.style & 0x00010000u) || (s.maximized && !s.minimized)) return false;
+        break;
+    case WindowAction::Restore:
+        if (!s.minimized && !s.maximized) return false;
+        break;
+    case WindowAction::Close:
+    case WindowAction::Activate:
+        break;
+    default:
+        return false;
     }
+    const int32_t values[] = {static_cast<int32_t>(action), w, h, 0};
+    SessionMsgHdr ev{};
+    ev.op = static_cast<uint32_t>(SessionOp::EvInput);
+    ev.p0 = hwnd;
+    ev.p1 = static_cast<uint32_t>(SessionInputKind::WinAction);
+    ev.payload_len = sizeof(values);
+    if (!send_msg(client->second.fd, ev, values, sizeof(values))) return false;
+    if (s.drawable() && action != WindowAction::Minimize && action != WindowAction::Close) {
+        raise_window(hwnd);
+        RemoteDisplayServer::instance().bump_revision();
+    }
+    return true;
 }
 
-void SessionServer::handle_http_input(SessionInputKind kind, int a, int b, int c, int d, const std::string& text) {
+void SessionServer::handle_input(SessionInputKind kind, int a, int b, int c, int d, const std::string& text) {
     auto hit_test = [&](int x, int y) -> RemoteSurface* {
         for (auto it = z_order_.rbegin(); it != z_order_.rend(); ++it) {
             auto sit = surfaces_.find(*it);
-            if (sit == surfaces_.end() || !sit->second.visible) continue;
+            if (sit == surfaces_.end() || !sit->second.drawable()) continue;
             auto& s = sit->second;
             if (x >= s.x && x < s.x + s.w && y >= s.y && y < s.y + s.h) {
                 return &s;
@@ -1165,11 +1448,18 @@ void SessionServer::handle_http_input(SessionInputKind kind, int a, int b, int c
 
     if (kind == SessionInputKind::Drag) {
         if (auto* s = hit_test(a, b)) {
-            raise_window(s->hwnd);
-            if (b - s->y < 36) {
-                s->x = std::clamp(s->x + (c - a), -s->w + 80, static_cast<int>(fb_w_) - 80);
-                s->y = std::clamp(s->y + (d - b), 0, static_cast<int>(fb_h_) - 40);
+            if (s->maximized) return;
+            int dx = std::clamp(c, -4096, 8192) - a;
+            int dy = std::clamp(d, -4096, 8192) - b;
+            if ((s->style & 0x00040000u) && a >= s->x + s->w - 14 && b >= s->y + s->h - 14) {
+                handle_window_action(s->hwnd, WindowAction::Resize, std::max(1, s->w + dx), std::max(1, s->h + dy));
+            } else if ((s->style & 0x00c00000u) == 0x00c00000u && b - s->y < 34) {
+                raise_window(s->hwnd);
+                mark_damage(s->x, s->y, s->w, s->h);
+                s->x = std::clamp(s->x + dx, -s->w + 80, static_cast<int>(fb_w_) - 80);
+                s->y = std::clamp(s->y + dy, 0, static_cast<int>(fb_h_) - 40);
                 s->user_positioned = true;
+                mark_damage(s->x, s->y, s->w, s->h);
                 RemoteDisplayServer::instance().bump_revision();
             }
         }
@@ -1186,10 +1476,22 @@ void SessionServer::handle_http_input(SessionInputKind kind, int a, int b, int c
         p0 = a - s->x;
         p1 = b - s->y;
         RemoteDisplayServer::instance().bump_revision();
+        if (kind != SessionInputKind::Wheel && (s->style & 0x00c00000u) == 0x00c00000u && p1 < 34) {
+            int right = s->w - p0;
+            if (right <= 46) {
+                if (kind == SessionInputKind::Click) handle_window_action(target_hwnd, WindowAction::Close);
+            } else if ((right <= 92 && kind == SessionInputKind::Click) ||
+                       (right > 138 && kind == SessionInputKind::DblClick)) {
+                handle_window_action(target_hwnd, s->maximized ? WindowAction::Restore : WindowAction::Maximize);
+            } else if (right > 92 && right <= 138 && kind == SessionInputKind::Click) {
+                handle_window_action(target_hwnd, WindowAction::Minimize);
+            }
+            return;
+        }
     }
 
     auto sit = surfaces_.find(target_hwnd);
-    if (sit == surfaces_.end()) return;
+    if (sit == surfaces_.end() || !sit->second.drawable()) return;
     auto cit = clients_.find(sit->second.client_id);
     if (cit == clients_.end() || cit->second.fd < 0) return;
 
@@ -1210,7 +1512,7 @@ void SessionServer::handle_http_input(SessionInputKind kind, int a, int b, int c
 
 bool SessionServer::write_bmp(const std::string& path) {
     uint32_t w = 0, h = 0;
-    composite_to(fb_, w, h);
+    composite_frame(w, h);
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
 
@@ -1239,7 +1541,7 @@ bool SessionServer::write_bmp(const std::string& path) {
 
 bool SessionServer::write_ppm(const std::string& path) {
     uint32_t w = 0, h = 0;
-    composite_to(fb_, w, h);
+    composite_frame(w, h);
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f << "P6\n" << w << " " << h << "\n255\n";
@@ -1256,6 +1558,11 @@ bool SessionServer::write_ppm(const std::string& path) {
 
 int SessionServer::run(const Config& cfg) {
     if (cfg.sock_path.empty()) return 1;
+#ifdef WINDROID_SDL2
+    NativeDisplay display;
+    if (cfg.native_display && !display.open(fb_w_, fb_h_)) return 1;
+#endif
+    cfg_ = cfg;
     ::unlink(cfg.sock_path.c_str());
 
     int lfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1324,7 +1631,7 @@ int SessionServer::run(const Config& cfg) {
                 uint32_t cid = cid_order[i];
                 auto it = clients_.find(cid);
                 if (it == clients_.end()) continue;
-                if (rev & (POLLHUP | POLLERR)) {
+                if (!(rev & POLLIN) && (rev & (POLLHUP | POLLERR))) {
                     dead.push_back(cid);
                     continue;
                 }
@@ -1344,6 +1651,21 @@ int SessionServer::run(const Config& cfg) {
             }
         }
 
+        for (auto it = launched_.begin(); it != launched_.end(); ) {
+            int status = 0;
+            if (::waitpid(it->second, &status, WNOHANG) > 0) {
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    std::fprintf(stderr, "[ntserver] Launcher child '%s' exited with status %d\n",
+                        it->first.c_str(), status);
+                }
+                it = launched_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+#ifdef WINDROID_SDL2
+        if (cfg.native_display && !display.pump(*this)) break;
+#endif
         if (RemoteDisplayServer::instance().is_active()) {
             RemoteDisplayServer::instance().pump_once(0);
             if (RemoteDisplayServer::instance().consume_quit_request()) break;
@@ -1393,6 +1715,9 @@ int SessionServer::run(const Config& cfg) {
     ::close(lfd);
     ::unlink(cfg.sock_path.c_str());
     active_ = false;
+#ifdef WINDROID_SDL2
+    if (display.failed()) return 1;
+#endif
     return 0;
 }
 }

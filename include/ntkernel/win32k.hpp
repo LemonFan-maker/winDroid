@@ -12,6 +12,8 @@
 #include <vector>
 
 namespace ntkernel {
+struct TrapFrame;
+enum class WindowAction : int32_t;
 struct Win32WindowClass {
     uint16_t atom = 0;
     uint32_t style = 0;
@@ -88,6 +90,7 @@ struct Win32Timer {
     uint32_t elapse_ms = 50;
     uint64_t proc = 0;
     uint64_t next_fire_ms = 0;
+    uint32_t owner_tid = 0;
 };
 
 struct Win32Msg {
@@ -95,10 +98,12 @@ struct Win32Msg {
     uint32_t message = 0;
     uint64_t wparam = 0;
     uint64_t lparam = 0;
+    uint32_t target_tid = 0;
 };
 
 struct Win32Window {
     uint64_t hwnd = 0;
+    uint32_t owner_tid = 0;
     uint64_t parent = 0;
     uint64_t menu_or_id = 0;
     uint64_t hmenu = 0;
@@ -115,7 +120,13 @@ struct Win32Window {
     int32_t y = 0;
     int32_t w = 0;
     int32_t h = 0;
+    int32_t restore_x = 0;
+    int32_t restore_y = 0;
+    int32_t restore_w = 0;
+    int32_t restore_h = 0;
     bool visible = false;
+    bool minimized = false;
+    bool maximized = false;
     bool is_ansi = false;
     bool initial_paint_queued = false;
     uint64_t font_handle = 0;
@@ -136,6 +147,7 @@ struct Win32Window {
     std::vector<uint32_t> client_canvas;
 
     void ensure_canvas();
+    void resize_client(int32_t width, int32_t height);
 };
 
 struct GdiObject {
@@ -201,7 +213,10 @@ public:
     bool destroy_window(uint64_t hwnd);
     Win32Window* get_window(uint64_t hwnd);
     void sync_window_rects(uint64_t hwnd);
-    const std::vector<uint64_t>& window_order() const { return window_order_; }
+    std::vector<uint64_t> window_order() const {
+        std::lock_guard<std::recursive_mutex> lk(state_mu_);
+        return window_order_;
+    }
     bool has_visible_windows() const;
 
     uint64_t create_menu(bool is_popup, uint64_t pti);
@@ -215,6 +230,11 @@ public:
 
     Win32CaretState& caret() { return caret_; }
     const Win32CaretState& caret() const { return caret_; }
+
+    void set_progman_hwnd(uint64_t hwnd) { progman_hwnd_ = hwnd; }
+    void set_shell_hwnd(uint64_t hwnd) { shell_hwnd_ = hwnd; }
+    uint64_t progman_hwnd() const { return progman_hwnd_; }
+    uint64_t shell_hwnd() const { return shell_hwnd_; }
 
     uint64_t focused_hwnd() const { return focused_hwnd_; }
     void set_focus(uint64_t hwnd) { focused_hwnd_ = hwnd; }
@@ -233,10 +253,14 @@ public:
     }
 
     uint64_t hit_test_child(uint64_t top_hwnd, int client_x, int client_y, int& out_rx, int& out_ry);
-    void post_click_to_window(uint64_t top_hwnd, int client_x, int client_y, bool dblclick);
+    void post_click_to_window(uint64_t top_hwnd, int client_x, int client_y, bool dblclick,
+        bool first_click_sent = false);
     void post_wheel_to_window(uint64_t top_hwnd, int client_x, int client_y, int screen_x, int screen_y, int dy);
     void post_utf8_chars(uint64_t target_hwnd, const std::string& utf8);
     uint64_t find_key_target(uint64_t fallback_top);
+    void raise_window(uint64_t hwnd);
+    uint64_t reparent_window(uint64_t hwnd, uint64_t new_parent);
+    void apply_window_action(TrapFrame& tf, uint64_t hwnd, WindowAction action, int w = 0, int h = 0);
 
     Win32MenuPopupState& menu_popup() { return menu_popup_; }
     const Win32MenuPopupState& menu_popup() const { return menu_popup_; }
@@ -251,15 +275,18 @@ public:
     uint64_t convert_clipboard_mem(const uint8_t* data, size_t len);
     const std::vector<uint8_t>* find_clipboard_mem(uint64_t handle) const;
 
-    uint64_t set_timer(uint64_t hwnd, uint64_t id, uint32_t elapse_ms, uint64_t proc);
+    uint64_t set_timer(uint64_t hwnd, uint64_t id, uint32_t elapse_ms, uint64_t proc, uint32_t caller_tid = 0);
     bool kill_timer(uint64_t hwnd, uint64_t id);
-    bool pop_due_timer(Win32Msg& out_msg);
+    bool pop_due_timer(Win32Msg& out_msg, bool remove = true, uint32_t filter_tid = 0,
+        uint64_t hwnd_filter = 0, uint32_t msg_min = 0, uint32_t msg_max = 0);
 
-    void post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam);
-    void post_quit(uint64_t exit_code);
-    bool pop_message(Win32Msg& out_msg, bool remove);
+    void post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam,
+        uint32_t target_tid = 0);
+    void post_quit(uint64_t exit_code, uint32_t target_tid = 0);
+    bool pop_message(Win32Msg& out_msg, bool remove, uint32_t filter_tid = 0,
+        uint64_t hwnd_filter = 0, uint32_t msg_min = 0, uint32_t msg_max = 0);
     bool peek_next_is_char(uint64_t hwnd) const;
-    bool has_queued_messages() const;
+    bool has_queued_messages(uint32_t filter_tid = 0, uint32_t wake_mask = 0xFFFFu) const;
     bool quit_posted() const { return quit_posted_; }
     uint64_t quit_code() const { return quit_code_; }
 
@@ -332,6 +359,8 @@ private:
 
     uint64_t focused_hwnd_ = 0;
     uint64_t capture_hwnd_ = 0;
+    uint64_t progman_hwnd_ = 0;
+    uint64_t shell_hwnd_ = 0;
     int32_t cursor_x_ = 640;
     int32_t cursor_y_ = 360;
     uint8_t key_state_[256] = {0};
@@ -342,6 +371,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> clipboard_data_;
     std::unordered_map<uint64_t, std::vector<uint8_t>> clipboard_blobs_;
 
+    mutable std::recursive_mutex state_mu_;
     mutable std::mutex msg_mu_;
     std::deque<Win32Msg> msg_queue_;
     std::vector<Win32Timer> timers_;

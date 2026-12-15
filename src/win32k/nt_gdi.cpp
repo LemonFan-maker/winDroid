@@ -199,7 +199,7 @@ NTSTATUS sys_NtGdiCreateDIBSection(TrapFrame& tf) {
     bmp.dib_bits_va = bits_va;
     bmp.dib_bpp = bpp;
     bmp.dib_top_down = top_down;
-    bmp.pixels.assign(static_cast<size_t>(abs_w) * abs_h, 0xFF000000u);
+    bmp.pixels.assign(static_cast<size_t>(abs_w) * abs_h, 0x00000000u);
 
     tf.x[0] = Win32kState::instance().create_gdi_object(bmp);
     tf.preserve_x0 = true;
@@ -312,6 +312,7 @@ NTSTATUS sys_NtGdiPatBlt(TrapFrame& tf) {
         uint32_t* row = dst.pixels + static_cast<size_t>(y) * dst.width;
         for (int x = x0; x < x1; ++x) row[x] = col;
     }
+    if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
 
@@ -400,6 +401,7 @@ NTSTATUS sys_NtGdiStretchBlt(TrapFrame& tf) {
     sx += dc_src->vp_org_x - dc_src->win_org_x;
     sy += dc_src->vp_org_y - dc_src->win_org_y;
     execute_blit(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, false, 0, false);
+    if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
 
@@ -424,6 +426,7 @@ NTSTATUS sys_NtGdiTransparentBlt(TrapFrame& tf) {
     sy += dc_src->vp_org_y - dc_src->win_org_y;
     uint32_t key_rgb = colorref_to_argb(cr_key) & 0x00FFFFFFu;
     execute_blit(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, true, key_rgb, true);
+    if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
 
@@ -438,14 +441,62 @@ NTSTATUS sys_NtGdiAlphaBlend(TrapFrame& tf) {
     int sy = static_cast<int>(arg_at(tf, 7));
     int sw = static_cast<int>(arg_at(tf, 8));
     int sh = static_cast<int>(arg_at(tf, 9));
+    uint32_t bf = static_cast<uint32_t>(arg_at(tf, 10));
 
     SurfaceTarget dst{}, src{};
     if (!resolve_dc_surface(dc_dst, dst) || !resolve_dc_surface(dc_src, src)) return 1;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return 1;
     dx += dc_dst->vp_org_x - dc_dst->win_org_x;
     dy += dc_dst->vp_org_y - dc_dst->win_org_y;
     sx += dc_src->vp_org_x - dc_src->win_org_x;
     sy += dc_src->vp_org_y - dc_src->win_org_y;
-    execute_blit(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, false, 0, true);
+
+    uint32_t sca = (bf >> 16) & 0xFFu;
+    bool src_alpha = ((bf >> 24) & 0x01u) != 0;
+    if (sca == 0) return 1;
+
+    for (int py = 0; py < dh; ++py) {
+        int ty = dy + py;
+        if (ty < 0 || ty >= dst.height) continue;
+        int src_y = sy + (py * sh) / dh;
+        if (src_y < 0 || src_y >= src.height) continue;
+        const uint32_t* srow = src.pixels + static_cast<size_t>(src_y) * src.width;
+        uint32_t* drow = dst.pixels + static_cast<size_t>(ty) * dst.width;
+        for (int px = 0; px < dw; ++px) {
+            int tx = dx + px;
+            if (tx < 0 || tx >= dst.width) continue;
+            int src_x = sx + (px * sw) / dw;
+            if (src_x < 0 || src_x >= src.width) continue;
+            uint32_t spx = srow[src_x];
+            if (src_alpha) {
+                uint32_t sa = (spx >> 24) & 0xFFu;
+                uint32_t a = (sa * sca + 127u) / 255u;
+                if (a == 0) continue;
+                uint32_t sr = (((spx >> 16) & 0xFFu) * sca + 127u) / 255u;
+                uint32_t sg = (((spx >> 8) & 0xFFu) * sca + 127u) / 255u;
+                uint32_t sb = ((spx & 0xFFu) * sca + 127u) / 255u;
+                if (a == 255u || (drow[tx] >> 24) == 0) {
+                    drow[tx] = (a << 24) | (std::min(sr, 255u) << 16) |
+                        (std::min(sg, 255u) << 8) | std::min(sb, 255u);
+                } else {
+                    uint32_t inv = 255u - a;
+                    uint32_t r = std::min(255u, sr + (((drow[tx] >> 16) & 0xFFu) * inv) / 255u);
+                    uint32_t g = std::min(255u, sg + (((drow[tx] >> 8) & 0xFFu) * inv) / 255u);
+                    uint32_t b = std::min(255u, sb + ((drow[tx] & 0xFFu) * inv) / 255u);
+                    drow[tx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+            } else if (sca == 255u || (drow[tx] >> 24) == 0) {
+                drow[tx] = 0xFF000000u | (spx & 0x00FFFFFFu);
+            } else {
+                uint32_t inv = 255u - sca;
+                uint32_t r = (((spx >> 16) & 0xFFu) * sca + ((drow[tx] >> 16) & 0xFFu) * inv) / 255u;
+                uint32_t g = (((spx >> 8) & 0xFFu) * sca + ((drow[tx] >> 8) & 0xFFu) * inv) / 255u;
+                uint32_t b = ((spx & 0xFFu) * sca + (drow[tx] & 0xFFu) * inv) / 255u;
+                drow[tx] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
 
@@ -508,6 +559,7 @@ NTSTATUS sys_NtGdiExtTextOutW(TrapFrame& tf) {
         FontEngine::instance().draw_text_line(
             dst.pixels, dst.width, dst.height, x, y, txt, fh, dc->text_color, bold, false);
     }
+    if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
 
@@ -700,6 +752,7 @@ NTSTATUS sys_NtGdiPolyPatBlt(TrapFrame& tf) {
             for (int x = x0; x < x1; ++x) row[x] = col;
         }
     }
+    if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
 
@@ -1165,6 +1218,184 @@ NTSTATUS sys_NtGdiGetBoundsRect(TrapFrame& tf) {
     return static_cast<NTSTATUS>(ret);
 }
 
+NTSTATUS sys_NtGdiGetDIBitsInternal(TrapFrame& tf) {
+    auto* bmp = Win32kState::instance().get_gdi_object(arg_at(tf, 1));
+    uint32_t start_scan = static_cast<uint32_t>(arg_at(tf, 2));
+    uint32_t num_lines = static_cast<uint32_t>(arg_at(tf, 3));
+    uint64_t bits_va = arg_at(tf, 4);
+    uint64_t bmi_va = arg_at(tf, 5);
+    if (!bmp || bmp->type != 5 || bmi_va <= 0x10000ULL) return 0;
+
+    auto* bmi = reinterpret_cast<uint8_t*>(bmi_va);
+    uint32_t hdr_sz = 0;
+    std::memcpy(&hdr_sz, bmi, 4);
+    if (hdr_sz < 40) return 0;
+
+    int32_t bw = bmp->width;
+    int32_t bh = bmp->height;
+    if (bw <= 0 || bh <= 0) return 0;
+
+    uint16_t req_bpp = 0;
+    std::memcpy(&req_bpp, bmi + 14, 2);
+    if (bits_va <= 0x10000ULL && req_bpp == 0) {
+        uint16_t planes = 1;
+        uint16_t bpp = bmp->dib_bpp ? bmp->dib_bpp : 32;
+        uint32_t comp = 0;
+        size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+        uint32_t img_sz = static_cast<uint32_t>(stride * static_cast<size_t>(bh));
+        std::memcpy(bmi + 4, &bw, 4);
+        std::memcpy(bmi + 8, &bh, 4);
+        std::memcpy(bmi + 12, &planes, 2);
+        std::memcpy(bmi + 14, &bpp, 2);
+        std::memcpy(bmi + 16, &comp, 4);
+        std::memcpy(bmi + 20, &img_sz, 4);
+        return 1;
+    }
+
+    int32_t req_h = 0;
+    std::memcpy(&req_h, bmi + 8, 4);
+    bool top_down = (req_h < 0);
+    uint16_t bpp = req_bpp ? req_bpp : (bmp->dib_bpp ? bmp->dib_bpp : 32);
+    size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+    uint32_t img_sz = static_cast<uint32_t>(stride * static_cast<size_t>(bh));
+    std::memcpy(bmi + 20, &img_sz, 4);
+    if (bits_va <= 0x10000ULL) return 1;
+
+    bmp->sync_from_dib();
+    if (start_scan >= static_cast<uint32_t>(bh)) return 0;
+    uint32_t avail = static_cast<uint32_t>(bh) - start_scan;
+    uint32_t count = std::min(num_lines, avail);
+    auto* out = reinterpret_cast<uint8_t*>(bits_va);
+    for (uint32_t i = 0; i < count; ++i) {
+        int sy = top_down ? static_cast<int>(start_scan + i) : (bh - 1 - static_cast<int>(start_scan + i));
+        uint8_t* drow = out + static_cast<size_t>(i) * stride;
+        std::memset(drow, 0, stride);
+        const uint32_t* srow = bmp->pixels.data() + static_cast<size_t>(sy) * bw;
+        for (int x = 0; x < bw; ++x) {
+            uint32_t px = srow[x];
+            if (bpp == 32) {
+                std::memcpy(drow + x * 4, &px, 4);
+            } else if (bpp == 24) {
+                drow[x * 3 + 0] = static_cast<uint8_t>(px & 0xFFu);
+                drow[x * 3 + 1] = static_cast<uint8_t>((px >> 8) & 0xFFu);
+                drow[x * 3 + 2] = static_cast<uint8_t>((px >> 16) & 0xFFu);
+            } else if (bpp == 1) {
+                if ((px & 0x00FFFFFFu) != 0) drow[x >> 3] |= static_cast<uint8_t>(1u << (7 - (x & 7)));
+            }
+        }
+    }
+    return static_cast<NTSTATUS>(count);
+}
+
+NTSTATUS sys_NtGdiStretchDIBitsInternal(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    int x_dst = static_cast<int>(arg_at(tf, 1));
+    int y_dst = static_cast<int>(arg_at(tf, 2));
+    int w_dst = static_cast<int>(arg_at(tf, 3));
+    int h_dst = static_cast<int>(arg_at(tf, 4));
+    int x_src = static_cast<int>(arg_at(tf, 5));
+    int y_src = static_cast<int>(arg_at(tf, 6));
+    int w_src = static_cast<int>(arg_at(tf, 7));
+    int h_src = static_cast<int>(arg_at(tf, 8));
+    uint64_t bits_va = arg_at(tf, 9);
+    uint64_t bmi_va = arg_at(tf, 10);
+
+    SurfaceTarget dst{};
+    if (!resolve_dc_surface(dc, dst) || bits_va <= 0x10000ULL || bmi_va <= 0x10000ULL) return 0;
+    if (w_dst == 0 || h_dst == 0 || w_src == 0 || h_src == 0) return 0;
+
+    const auto* bmi = reinterpret_cast<const uint8_t*>(bmi_va);
+    const auto* bits = reinterpret_cast<const uint8_t*>(bits_va);
+    int32_t bw = 0, bh_raw = 0;
+    uint16_t bpp = 0;
+    std::memcpy(&bw, bmi + 4, 4);
+    std::memcpy(&bh_raw, bmi + 8, 4);
+    std::memcpy(&bpp, bmi + 14, 2);
+    bool top_down = (bh_raw < 0);
+    int bh = top_down ? -bh_raw : bh_raw;
+    if (bw <= 0 || bh <= 0 || bw > 4096 || bh > 4096) return 0;
+
+    int aw_dst = std::abs(w_dst), ah_dst = std::abs(h_dst);
+    int aw_src = std::abs(w_src), ah_src = std::abs(h_src);
+    size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+    for (int py = 0; py < ah_dst; ++py) {
+        int ty = y_dst + py;
+        int sy = y_src + (py * ah_src) / ah_dst;
+        if (ty < 0 || ty >= dst.height || sy < 0 || sy >= bh) continue;
+        int src_row_idx = top_down ? sy : (bh - 1 - sy);
+        const uint8_t* srow = bits + static_cast<size_t>(src_row_idx) * stride;
+        uint32_t* drow = dst.pixels + static_cast<size_t>(ty) * dst.width;
+        for (int px = 0; px < aw_dst; ++px) {
+            int tx = x_dst + px;
+            int sx = x_src + (px * aw_src) / aw_dst;
+            if (tx < 0 || tx >= dst.width || sx < 0 || sx >= bw) continue;
+            if (bpp == 32) {
+                uint32_t bgra = 0;
+                std::memcpy(&bgra, srow + sx * 4, 4);
+                drow[tx] = bgra;
+            } else if (bpp == 24) {
+                drow[tx] = 0xFF000000u | (static_cast<uint32_t>(srow[sx * 3 + 2]) << 16) |
+                    (static_cast<uint32_t>(srow[sx * 3 + 1]) << 8) | srow[sx * 3 + 0];
+            } else if (bpp == 1) {
+                bool bit = ((srow[sx >> 3] >> (7 - (sx & 7))) & 1u) != 0;
+                drow[tx] = bit ? 0xFFFFFFFFu : 0xFF000000u;
+            }
+        }
+    }
+    if (dst.bmp) dst.bmp->sync_to_dib();
+    return static_cast<NTSTATUS>(ah_src);
+}
+
+NTSTATUS sys_NtGdiGetGlyphOutline(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    uint32_t ch = static_cast<uint32_t>(arg_at(tf, 1)) & 0xFFFFu;
+    uint32_t fmt = static_cast<uint32_t>(arg_at(tf, 2));
+    auto* gm = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    uint32_t cb = static_cast<uint32_t>(arg_at(tf, 4));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 5));
+
+    int fh = 16;
+    if (dc && dc->sel_font) {
+        if (auto* fobj = Win32kState::instance().get_gdi_object(dc->sel_font)) {
+            fh = std::clamp(fobj->font_height, 8, 96);
+        }
+    }
+    const auto& g = FontEngine::instance().get_glyph(ch, fh);
+    uint32_t bbx = static_cast<uint32_t>(std::max(1, g.width));
+    uint32_t bby = static_cast<uint32_t>(std::max(1, g.height));
+    int32_t ox = g.x_offset;
+    int32_t oy = -g.y_offset;
+    int16_t inc_x = static_cast<int16_t>(g.advance > 0 ? g.advance : bbx);
+    int16_t inc_y = 0;
+    if (gm) {
+        std::memcpy(gm + 0, &bbx, 4);
+        std::memcpy(gm + 4, &bby, 4);
+        std::memcpy(gm + 8, &ox, 4);
+        std::memcpy(gm + 12, &oy, 4);
+        std::memcpy(gm + 16, &inc_x, 2);
+        std::memcpy(gm + 18, &inc_y, 2);
+    }
+    uint32_t base_fmt = fmt & 0x0Fu;
+    if (base_fmt == 0) return 0; // GGO_METRICS
+    uint32_t stride = (base_fmt == 1) ? (((bbx + 31u) / 32u) * 4u) : ((bbx + 3u) & ~3u);
+    uint32_t need = stride * bby;
+    if (!buf || cb == 0) return static_cast<NTSTATUS>(need);
+    if (cb < need) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    std::memset(buf, 0, need);
+    for (uint32_t y = 0; y < bby && static_cast<int>(y) < g.height; ++y) {
+        for (uint32_t x = 0; x < bbx && static_cast<int>(x) < g.width; ++x) {
+            uint8_t a = g.alpha[static_cast<size_t>(y) * g.width + x];
+            if (base_fmt == 1) {
+                if (a >= 128) buf[y * stride + (x >> 3)] |= static_cast<uint8_t>(1u << (7 - (x & 7)));
+            } else {
+                uint32_t max_lvl = (base_fmt == 4) ? 4u : ((base_fmt == 5) ? 16u : 64u);
+                buf[y * stride + x] = static_cast<uint8_t>((static_cast<uint32_t>(a) * max_lvl + 127u) / 255u);
+            }
+        }
+    }
+    return static_cast<NTSTATUS>(need);
+}
+
 REGISTER_NT_SYSCALL(NtGdiGetCharSet, 0x1007, sys_NtGdiGetCharSet);
 REGISTER_NT_SYSCALL(NtGdiFlush, 0x1010, sys_NtGdiFlush);
 REGISTER_NT_SYSCALL(NtGdiCombineRgn, 0x1013, sys_NtGdiCombineRgn);
@@ -1181,7 +1412,9 @@ REGISTER_NT_SYSCALL(NtGdiGetDCDword, 0x103A, sys_NtGdiGetDCDword);
 REGISTER_NT_SYSCALL(NtGdiGetTextCharsetInfo, 0x1048, sys_NtGdiGetTextCharsetInfo);
 REGISTER_NT_SYSCALL(NtGdiExtGetObjectW, 0x104D, sys_NtGdiExtGetObjectW);
 REGISTER_NT_SYSCALL(NtGdiGetTextFaceW, 0x1078, sys_NtGdiGetTextFaceW);
+REGISTER_NT_SYSCALL(NtGdiStretchDIBitsInternal, 0x1079, sys_NtGdiStretchDIBitsInternal);
 REGISTER_NT_SYSCALL(NtGdiCreateRectRgn, 0x107C, sys_NtGdiCreateRectRgn);
+REGISTER_NT_SYSCALL(NtGdiGetDIBitsInternal, 0x107D, sys_NtGdiGetDIBitsInternal);
 REGISTER_NT_SYSCALL(NtGdiComputeXformCoefficients, 0x1083, sys_NtGdiComputeXformCoefficients);
 REGISTER_NT_SYSCALL(NtGdiGetDCforBitmap, 0x1093, sys_NtGdiGetDCforBitmap);
 REGISTER_NT_SYSCALL(NtGdiSetBrushOrg, 0x109F, sys_NtGdiSetBrushOrg);
@@ -1197,6 +1430,7 @@ REGISTER_NT_SYSCALL(NtGdiFontIsLinked, 0x12A7, sys_NtGdiFontIsLinked);
 REGISTER_NT_SYSCALL(NtGdiGetBoundsRect, 0x12AC, sys_NtGdiGetBoundsRect);
 REGISTER_NT_SYSCALL(NtGdiGetCharABCWidthsW, 0x12B2, sys_NtGdiGetCharABCWidthsW);
 REGISTER_NT_SYSCALL(NtGdiGetDCDpiScaleValue, 0x12B7, sys_NtGdiGetDCDpiScaleValue);
+REGISTER_NT_SYSCALL(NtGdiGetGlyphOutline, 0x12C7, sys_NtGdiGetGlyphOutline);
 REGISTER_NT_SYSCALL(NtGdiInit, 0x1200, sys_NtGdiInit);
 REGISTER_NT_SYSCALL(NtGdiInit2, 0x1201, sys_NtGdiInit2);
 REGISTER_NT_SYSCALL(NtGdiGetDeviceCaps, 0x1202, sys_NtGdiGetDeviceCaps);

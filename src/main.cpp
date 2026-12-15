@@ -35,6 +35,8 @@ void print_usage(const char* argv0) {
         "  --listen <[ip:]port>     Interactive HTTP remote display & mouse/keyboard server\n"
         "                           for headless boards (e.g. --listen 8080 over SSH -L)\n"
         "  --server <unix_sock>     Run multi-process Win32k session daemon (ntserver)\n"
+        "  --native                 Display the session in an SDL2 window with local input\n"
+        "  --launcher               Enable local app menu with --server, --listen and --root\n"
         "  --session <unix_sock>    Connect this process to a running --server session\n"
         "  --wait-clients <N>       With --server, exit after N clients commit a frame\n"
         "  --timeout <sec>          With --server, max run duration in seconds\n"
@@ -79,6 +81,9 @@ int main(int argc, char** argv) {
     bool trace = false;
     bool boot_ntdll = false;
     bool drm_info = false;
+    bool launcher = false;
+    bool native_display = false;
+    bool root_given = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -91,8 +96,13 @@ int main(int argc, char** argv) {
             trace = true;
         } else if (arg == "--boot-ntdll") {
             boot_ntdll = true;
+        } else if (arg == "--launcher") {
+            launcher = true;
+        } else if (arg == "--native") {
+            native_display = true;
         } else if (arg == "--root" && i + 1 < argc) {
             root_dir = argv[++i];
+            root_given = true;
         } else if (arg == "--ntdll" && i + 1 < argc) {
             ntdll_path = argv[++i];
         } else if (arg == "--cmdline" && i + 1 < argc) {
@@ -163,15 +173,37 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (native_display && (server_sock.empty() || !listen_spec.empty() || launcher)) {
+        std::fprintf(stderr, "[ntserver] --native requires --server without --listen or --launcher\n");
+        return 1;
+    }
+#ifndef WINDROID_SDL2
+    if (native_display) {
+        std::fprintf(stderr, "[ntserver] Rebuild with -DWINDROID_STATIC=OFF -DWINDROID_SDL2=ON for --native\n");
+        return 1;
+    }
+#endif
+    if (launcher && (server_sock.empty() || !root_given || root_dir.empty() ||
+        listen_spec.empty() || (listen_spec.find(':') != std::string::npos &&
+        listen_spec.rfind("127.0.0.1:", 0) != 0))) {
+        std::fprintf(stderr, "[ntserver] --launcher requires --server, --root and --listen [127.0.0.1:]port\n");
+        return 1;
+    }
     if (!server_sock.empty()) {
         SessionServer::Config scfg{};
         scfg.sock_path = server_sock;
+        scfg.native_display = native_display;
         scfg.listen_spec = listen_spec;
         scfg.dump_bmp_path = dump_bmp_path;
         scfg.dump_ppm_path = dump_ppm_path;
         scfg.fbdev_path = fbdev_path;
         scfg.wait_clients = wait_clients;
         scfg.timeout_sec = server_timeout;
+        if (launcher) {
+            scfg.root_dir = root_dir;
+            scfg.trap_arg = trap_arg;
+            scfg.self_exe = "/proc/self/exe";
+        }
         return SessionServer::instance().run(scfg);
     }
 
@@ -292,6 +324,13 @@ int main(int argc, char** argv) {
     if (!setup_guest_process_env(ctx, win_path, win_cmd, root_dir, err)) {
         std::fprintf(stderr, "[ntkernel][ERROR] %s\n", err.c_str());
         return 1;
+    }
+    kernel_launch_config().peb_addr = reinterpret_cast<uint64_t>(ctx.peb);
+    kernel_launch_config().main_teb_addr = reinterpret_cast<uint64_t>(ctx.teb);
+    if (ctx.has_ntdll) {
+        kernel_launch_config().ntdll_base = ctx.ntdll_image.base;
+        kernel_launch_config().ldr_initialize_thunk = find_pe_export(ctx.ntdll_image, "LdrInitializeThunk");
+        kernel_launch_config().rtl_user_thread_start = find_pe_export(ctx.ntdll_image, "RtlUserThreadStart");
     }
     std::fprintf(stderr,
         "[ntkernel] Ready: KUSER_SHARED_DATA=0x%llx PEB=%p TEB(x18)=%p SP=%p\n",

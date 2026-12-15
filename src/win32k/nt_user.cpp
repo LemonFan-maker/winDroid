@@ -11,6 +11,9 @@
 #include <cstring>
 #include <string>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -301,7 +304,81 @@ NTSTATUS sys_NtUserSystemParametersInfo(TrapFrame& tf) {
         std::memcpy(pv, rc, sizeof(rc));
         return 1;
     }
+    if (action == 0x73 && pv && param > 0) {
+        const char16_t wp[] = u"C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg";
+        size_t chars = std::min<size_t>(param - 1, sizeof(wp) / 2 - 1);
+        std::memcpy(pv, wp, chars * 2);
+        uint16_t nul = 0;
+        std::memcpy(pv + chars * 2, &nul, 2);
+        return 1;
+    }
     if (pv && param > 0 && param <= 64) std::memset(pv, 0, param);
+    return 1;
+}
+
+HANDLE interactive_object(NtObjectType type) {
+    static std::mutex mutex;
+    static HANDLE station = 0, desktop = 0;
+    std::lock_guard lock(mutex);
+    auto& objects = ObjectManager::instance();
+    HANDLE& handle = type == NtObjectType::WindowStation ? station : desktop;
+    if (!objects.get(handle)) {
+        auto obj = std::make_shared<NtObject>();
+        obj->type = type;
+        obj->name = type == NtObjectType::WindowStation ? "WinSta0" : "Default";
+        handle = objects.insert(std::move(obj));
+    }
+    return handle;
+}
+
+NTSTATUS user_failure(TrapFrame& tf, ULONG error, NTSTATUS status) {
+    reinterpret_cast<TEB*>(tf.x[18])->LastErrorValue = error;
+    tf.x[0] = 0;
+    tf.preserve_x0 = true;
+    return status;
+}
+
+NTSTATUS sys_NtUserGetProcessWindowStation(TrapFrame& tf) {
+    tf.x[0] = interactive_object(NtObjectType::WindowStation);
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserGetThreadDesktop(TrapFrame& tf) {
+    const auto tid = static_cast<uint32_t>(arg_at(tf, 0));
+    if (!is_local_guest_thread(tid)) return user_failure(tf, 1444, STATUS_INVALID_CID);
+    tf.x[0] = interactive_object(NtObjectType::Desktop);
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserGetObjectInformation(TrapFrame& tf) {
+    auto obj = ObjectManager::instance().get(arg_at(tf, 0));
+    const auto index = static_cast<ULONG>(arg_at(tf, 1));
+    const auto dst = arg_at(tf, 2);
+    const auto capacity = static_cast<ULONG>(arg_at(tf, 3));
+    const auto needed = arg_at(tf, 4);
+    if (!obj || (obj->type != NtObjectType::WindowStation && obj->type != NtObjectType::Desktop))
+        return user_failure(tf, 6, STATUS_INVALID_HANDLE);
+    std::u16string value;
+    if (index == 2) {
+        value.assign(obj->name.begin(), obj->name.end());
+    } else if (index == 3) {
+        value = obj->type == NtObjectType::Desktop ? u"Desktop" : u"WindowStation";
+    } else {
+        std::fprintf(stderr, "[ntkernel] NtUserGetObjectInformation unsupported index %u\n", index);
+        return user_failure(tf, 87, STATUS_INVALID_INFO_CLASS);
+    }
+    const ULONG bytes = (value.size() + 1) * sizeof(char16_t);
+    if (needed) {
+        if (!is_mapped_user_va(needed) || !is_mapped_user_va(needed + sizeof(bytes) - 1))
+            return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+        std::memcpy(reinterpret_cast<void*>(needed), &bytes, sizeof(bytes));
+    }
+    if (capacity < bytes) return user_failure(tf, 122, STATUS_BUFFER_TOO_SMALL);
+    if (!is_mapped_user_va(dst) || !is_mapped_user_va(dst + bytes - 1))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    std::memcpy(reinterpret_cast<void*>(dst), value.c_str(), bytes);
     return 1;
 }
 
@@ -314,9 +391,12 @@ NTSTATUS sys_NtUserGetForegroundWindow(TrapFrame& tf) {
     if (SessionClient::instance().is_connected()) {
         fg = SessionClient::instance().get_foreground();
     }
-    if (fg == 0) {
-        const auto& order = Win32kState::instance().window_order();
-        fg = order.empty() ? 0 : order.back();
+    if (fg == 0 && !SessionClient::instance().is_connected()) {
+        auto& w32 = Win32kState::instance();
+        for (auto h : w32.window_order()) {
+            auto* window = w32.get_window(h);
+            if (window && !window->parent && window->visible && !window->minimized) fg = h;
+        }
     }
     tf.x[0] = fg;
     tf.preserve_x0 = true;
@@ -635,9 +715,15 @@ NTSTATUS sys_NtUserCreateWindowEx(TrapFrame& tf) {
 
     if (spec.x == static_cast<int32_t>(0x80000000u)) spec.x = 150;
     if (spec.y == static_cast<int32_t>(0x80000000u)) spec.y = 48;
-    if (spec.w == static_cast<int32_t>(0x80000000u) || spec.w <= 0) spec.w = 960;
-    if (spec.h == static_cast<int32_t>(0x80000000u) || spec.h <= 0) spec.h = 530;
+    if (spec.w == static_cast<int32_t>(0x80000000u)) spec.w = 960;
+    if (spec.h == static_cast<int32_t>(0x80000000u)) spec.h = 530;
+    if (spec.w < 0) spec.w = 0;
+    if (spec.h < 0) spec.h = 0;
     if ((spec.style & 0x10000000u) != 0) spec.visible = true;
+    if (tf.x[18] > 0x10000ULL) {
+        spec.owner_tid = static_cast<uint32_t>(
+            reinterpret_cast<const TEB*>(tf.x[18])->ClientId.UniqueThread);
+    }
 
     uint64_t hwnd = Win32kState::instance().create_window(spec, pti);
     auto* created = Win32kState::instance().get_window(hwnd);
@@ -790,6 +876,88 @@ void queue_paint_descendants(uint64_t root_hwnd) {
     }
 }
 
+}
+
+void Win32kState::apply_window_action(TrapFrame& tf, uint64_t hwnd, WindowAction action, int w, int h) {
+    auto* win = get_window(hwnd);
+    if (!win || win->parent || !win->visible) return;
+    if (action == WindowAction::Close) {
+        post_message(hwnd, 0x0010u, 0, 0);
+        return;
+    }
+    if (action == WindowAction::Activate && !win->minimized) {
+        raise_window(hwnd);
+        return;
+    }
+    const auto* menu = get_menu(win->hmenu);
+    const int chrome = ((win->style & 0x00c00000u) == 0x00c00000u ? 34 : 0) +
+        (menu && !menu->items.empty() ? 28 : 0);
+    const int fw = width(), fh = height();
+    if (action == WindowAction::Minimize) {
+        if (win->minimized) return;
+        win->minimized = true;
+    } else {
+        if (action == WindowAction::Maximize || action == WindowAction::Resize) {
+            if (action == WindowAction::Resize && (win->minimized || win->maximized)) return;
+            struct Point { int32_t x, y; };
+            struct MinMaxInfo { Point reserved, max_size, max_pos, min_track, max_track; };
+            static_assert(sizeof(MinMaxInfo) == 40);
+            MinMaxInfo bounds{{}, {fw, fh}, {}, {120, 60 + chrome}, {fw, fh}};
+            if (win->wnd_proc > 0x10000ULL) {
+                invoke_guest_wndproc(tf, win->wnd_proc, hwnd, 0x0024u, 0,
+                    reinterpret_cast<uint64_t>(&bounds));
+                win = get_window(hwnd);
+                if (!win || !win->visible) return;
+            }
+            if (action == WindowAction::Maximize) {
+                if (!win->maximized) {
+                    win->restore_x = win->x;
+                    win->restore_y = win->y;
+                    win->restore_w = win->w;
+                    win->restore_h = win->h;
+                }
+                win->maximized = true;
+                win->x = bounds.max_pos.x;
+                win->y = bounds.max_pos.y;
+                w = bounds.max_size.x;
+                h = bounds.max_size.y;
+            }
+            int min_w = std::clamp(bounds.min_track.x, 120, fw);
+            int min_h = std::clamp(bounds.min_track.y, 60 + chrome, fh);
+            w = std::clamp(w, min_w, std::clamp(bounds.max_track.x, min_w, fw));
+            h = std::clamp(h, min_h, std::clamp(bounds.max_track.y, min_h, fh));
+            win->resize_client(w, h - chrome);
+        } else if (win->maximized && (!win->minimized || action == WindowAction::Normal)) {
+            win->maximized = false;
+            win->x = win->restore_x;
+            win->y = win->restore_y;
+            win->resize_client(win->restore_w, win->restore_h);
+        } else if (!win->minimized) {
+            return;
+        }
+        win->minimized = false;
+        raise_window(hwnd);
+    }
+
+    win->style &= ~(0x20000000u | 0x01000000u);
+    if (win->minimized) win->style |= 0x20000000u;
+    else if (win->maximized) win->style |= 0x01000000u;
+    if (win->wnd_struct) std::memcpy(reinterpret_cast<uint8_t*>(win->wnd_struct) + 0x1c, &win->style, 4);
+    sync_window_rects(hwnd);
+    if (win->wnd_proc > 0x10000ULL) {
+        uint32_t type = win->minimized ? 1 : (win->maximized ? 2 : 0);
+        uint32_t size = win->minimized ? 0 : (static_cast<uint32_t>(win->h) << 16) | (win->w & 0xffff);
+        invoke_guest_wndproc(tf, win->wnd_proc, hwnd, 0x0005u, type, size);
+        if (auto* current = get_window(hwnd); current && current->visible && !current->minimized) {
+            mark_window_dirty(current, true);
+            post_message(hwnd, 0x000fu, 0, 0);
+            queue_paint_descendants(hwnd);
+        }
+    }
+    RemoteDisplayServer::instance().bump_revision();
+}
+
+namespace {
 NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     int32_t cmd = static_cast<int32_t>(arg_at(tf, 1));
@@ -802,7 +970,26 @@ NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
     if (win->wnd_struct) {
         std::memcpy(reinterpret_cast<uint8_t*>(win->wnd_struct) + 0x1C, &win->style, 4);
     }
-    if (win->visible) {
+    if (win->visible && !win->parent) {
+        auto& w32 = Win32kState::instance();
+        switch (cmd) {
+        case 2: case 6: case 7: case 11:
+            w32.apply_window_action(tf, hwnd, WindowAction::Minimize);
+            break;
+        case 3:
+            w32.apply_window_action(tf, hwnd, WindowAction::Maximize);
+            break;
+        case 1: case 4:
+            w32.apply_window_action(tf, hwnd, WindowAction::Normal);
+            break;
+        case 9:
+            w32.apply_window_action(tf, hwnd, WindowAction::Restore);
+            break;
+        }
+        win = w32.get_window(hwnd);
+        if (!win) return prev ? 1 : 0;
+    }
+    if (win->visible && !win->minimized) {
         if (win->wnd_proc > 0x10000ULL && !win->initial_paint_queued) {
             win->initial_paint_queued = true;
             mark_window_dirty(win, true);
@@ -816,37 +1003,86 @@ NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
     return prev ? 1 : 0;
 }
 
+struct GuestWindowPos {
+    uint64_t hwnd;
+    uint64_t after;
+    int32_t x;
+    int32_t y;
+    int32_t cx;
+    int32_t cy;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+void apply_window_pos_change(TrapFrame& tf, uint64_t hwnd, uint64_t after,
+    int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags, bool force_repaint) {
+    auto* win = Win32kState::instance().get_window(hwnd);
+    if (!win) return;
+    GuestWindowPos wp{hwnd, after, x, y, cx, cy, flags, 0};
+    if (win->wnd_proc > 0x10000ULL && !(flags & 0x0400u)) {
+        uint64_t proc = win->wnd_proc;
+        invoke_guest_wndproc(tf, proc, hwnd, 0x0046u, 0, reinterpret_cast<uint64_t>(&wp));
+        win = Win32kState::instance().get_window(hwnd);
+        if (!win) return;
+    }
+    bool move_changed = false;
+    bool size_changed = false;
+    if (!(wp.flags & 0x0002u)) {
+        move_changed = (win->x != wp.x || win->y != wp.y);
+        win->x = wp.x;
+        win->y = wp.y;
+    }
+    if (!(wp.flags & 0x0001u)) {
+        size_changed = (win->w != wp.cx || win->h != wp.cy);
+        win->resize_client(wp.cx, wp.cy);
+    }
+    bool vis_changed = false;
+    if (wp.flags & 0x0040u) {
+        if (!win->visible) vis_changed = true;
+        win->visible = true;
+        win->style |= 0x10000000u;
+    }
+    if (wp.flags & 0x0080u) {
+        if (win->visible) vis_changed = true;
+        win->visible = false;
+        win->style &= ~0x10000000u;
+    }
+    if (!(wp.flags & 0x0004u)) {
+        if (wp.after == static_cast<uint64_t>(-1LL)) win->ex_style |= 0x00000008u;
+        else if (wp.after == static_cast<uint64_t>(-2LL)) win->ex_style &= ~0x00000008u;
+    }
+    if (win->wnd_struct) {
+        auto* ws = reinterpret_cast<uint8_t*>(win->wnd_struct);
+        std::memcpy(ws + 0x18, &win->ex_style, 4);
+        std::memcpy(ws + 0x1C, &win->style, 4);
+    }
+    Win32kState::instance().sync_window_rects(hwnd);
+    if (win->wnd_proc > 0x10000ULL && (move_changed || size_changed || vis_changed || (wp.flags & 0x0020u))) {
+        uint64_t proc = win->wnd_proc;
+        if (!size_changed) wp.flags |= 0x0001u;
+        if (!move_changed) wp.flags |= 0x0002u;
+        invoke_guest_wndproc(tf, proc, hwnd, 0x0047u, 0, reinterpret_cast<uint64_t>(&wp));
+    }
+    win = Win32kState::instance().get_window(hwnd);
+    if (win && win->visible && win->w > 0 && win->h > 0 &&
+        (size_changed || vis_changed || force_repaint) && !(wp.flags & 0x0008u)) {
+        mark_window_dirty(win, true);
+        if (win->wnd_proc > 0x10000ULL) {
+            Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
+        }
+    }
+    RemoteDisplayServer::instance().bump_revision();
+}
+
 NTSTATUS sys_NtUserSetWindowPos(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
+    uint64_t after = arg_at(tf, 1);
     int32_t x = static_cast<int32_t>(arg_at(tf, 2));
     int32_t y = static_cast<int32_t>(arg_at(tf, 3));
     int32_t cx = static_cast<int32_t>(arg_at(tf, 4));
     int32_t cy = static_cast<int32_t>(arg_at(tf, 5));
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 6));
-    auto* win = Win32kState::instance().get_window(hwnd);
-    if (win) {
-        bool size_changed = false;
-        if (!(flags & 0x0002u)) { win->x = x; win->y = y; }
-        if (!(flags & 0x0001u)) {
-            size_changed = (win->w != cx || win->h != cy);
-            win->w = cx;
-            win->h = cy;
-        }
-        if (flags & 0x0040u) { win->visible = true; win->style |= 0x10000000u; }
-        if (flags & 0x0080u) { win->visible = false; win->style &= ~0x10000000u; }
-        if (win->wnd_struct) {
-            auto* ws = reinterpret_cast<uint8_t*>(win->wnd_struct);
-            std::memcpy(ws + 0x1C, &win->style, 4);
-        }
-        Win32kState::instance().sync_window_rects(hwnd);
-        if (size_changed && win->wnd_proc > 0x10000ULL) {
-            uint64_t wp = win->wnd_proc;
-            uint64_t size_lp = ((static_cast<uint64_t>(win->h) & 0xFFFFULL) << 16) |
-                (static_cast<uint64_t>(win->w) & 0xFFFFULL);
-            invoke_guest_wndproc(tf, wp, hwnd, 0x0005u, 0, size_lp);
-        }
-        RemoteDisplayServer::instance().bump_revision();
-    }
+    apply_window_pos_change(tf, hwnd, after, x, y, cx, cy, flags, false);
     return 1;
 }
 
@@ -856,18 +1092,8 @@ NTSTATUS sys_NtUserMoveWindow(TrapFrame& tf) {
     int32_t y = static_cast<int32_t>(arg_at(tf, 2));
     int32_t w = static_cast<int32_t>(arg_at(tf, 3));
     int32_t h = static_cast<int32_t>(arg_at(tf, 4));
-    if (auto* win = Win32kState::instance().get_window(hwnd)) {
-        bool size_changed = (win->w != w || win->h != h);
-        win->x = x; win->y = y; win->w = w; win->h = h;
-        Win32kState::instance().sync_window_rects(hwnd);
-        if (size_changed && win->wnd_proc > 0x10000ULL) {
-            uint64_t wp = win->wnd_proc;
-            uint64_t size_lp = ((static_cast<uint64_t>(h) & 0xFFFFULL) << 16) |
-                (static_cast<uint64_t>(w) & 0xFFFFULL);
-            invoke_guest_wndproc(tf, wp, hwnd, 0x0005u, 0, size_lp);
-        }
-        RemoteDisplayServer::instance().bump_revision();
-    }
+    bool repaint = (arg_at(tf, 5) != 0);
+    apply_window_pos_change(tf, hwnd, 0, x, y, w, h, 0x0014u, repaint);
     return 1;
 }
 
@@ -908,17 +1134,21 @@ NTSTATUS sys_NtUserFillRect(TrapFrame& tf) {
     }
     if ((col >> 24) == 0) return 1;
 
+    dc->sync_from_dc_attr();
     uint32_t* dst = nullptr;
     int dw = 0, dh = 0;
+    GdiObject* dst_bmp = nullptr;
     if (dc->sel_bmp) {
         if (auto* bmp = Win32kState::instance().get_gdi_object(dc->sel_bmp)) {
             if (bmp->width > 0 && bmp->height > 0) {
+                bmp->sync_from_dib();
                 if (bmp->pixels.size() != static_cast<size_t>(bmp->width) * bmp->height) {
-                    bmp->pixels.assign(static_cast<size_t>(bmp->width) * bmp->height, 0xFF000000u);
+                    bmp->pixels.assign(static_cast<size_t>(bmp->width) * bmp->height, 0x00000000u);
                 }
                 dst = bmp->pixels.data();
                 dw = bmp->width;
                 dh = bmp->height;
+                dst_bmp = bmp;
             }
         }
     } else if (dc->hwnd) {
@@ -930,14 +1160,17 @@ NTSTATUS sys_NtUserFillRect(TrapFrame& tf) {
         }
     }
     if (dst) {
-        int x0 = std::max(0, rc[0]);
-        int y0 = std::max(0, rc[1]);
-        int x1 = std::min(dw, rc[2]);
-        int y1 = std::min(dh, rc[3]);
+        int ox = dc->vp_org_x - dc->win_org_x;
+        int oy = dc->vp_org_y - dc->win_org_y;
+        int x0 = std::max(0, rc[0] + ox);
+        int y0 = std::max(0, rc[1] + oy);
+        int x1 = std::min(dw, rc[2] + ox);
+        int y1 = std::min(dh, rc[3] + oy);
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = dst + static_cast<size_t>(y) * dw;
             for (int x = x0; x < x1; ++x) row[x] = col;
         }
+        if (dst_bmp) dst_bmp->sync_to_dib();
     }
     RemoteDisplayServer::instance().bump_revision();
     return 1;
@@ -988,6 +1221,8 @@ NTSTATUS sys_NtUserEndPaint(TrapFrame& tf) {
     if (auto* win = Win32kState::instance().get_window(arg_at(tf, 0))) {
         mark_window_dirty(win, false);
     }
+    RemoteDisplayServer::instance().bump_revision();
+    Win32kState::instance().present_frame();
     return 1;
 }
 
@@ -1043,6 +1278,15 @@ void write_guest_msg(uint8_t* msg_buf, const Win32Msg& m) {
     std::memcpy(msg_buf + 0x28, &py, 4);
 }
 
+uint32_t current_guest_tid(const TrapFrame& tf) {
+    if (tf.x[18] > 0x10000ULL) {
+        uint32_t tid = static_cast<uint32_t>(
+            reinterpret_cast<const TEB*>(tf.x[18])->ClientId.UniqueThread);
+        if (tid != 0) return tid;
+    }
+    return static_cast<uint32_t>(::syscall(SYS_gettid));
+}
+
 NTSTATUS sys_NtUserPostMessage(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     uint32_t msg = static_cast<uint32_t>(arg_at(tf, 1));
@@ -1052,12 +1296,14 @@ NTSTATUS sys_NtUserPostMessage(TrapFrame& tf) {
         SessionClient::instance().is_connected()) {
         return SessionClient::instance().post_message(hwnd, msg, wparam, lparam) ? 1 : 0;
     }
-    Win32kState::instance().post_message(hwnd, msg, wparam, lparam);
+    uint32_t target_tid = (hwnd == 0) ? current_guest_tid(tf) : 0;
+    Win32kState::instance().post_message(hwnd, msg, wparam, lparam, target_tid);
     return 1;
 }
 
 NTSTATUS sys_NtUserPostQuitMessage(TrapFrame& tf) {
-    Win32kState::instance().post_quit(arg_at(tf, 0));
+    uint32_t cur_tid = current_guest_tid(tf);
+    Win32kState::instance().post_quit(arg_at(tf, 0), cur_tid);
     return 1;
 }
 
@@ -1113,11 +1359,16 @@ NTSTATUS sys_NtUserDispatchMessage(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserPeekMessage(TrapFrame& tf) {
     auto* msg_buf = reinterpret_cast<uint8_t*>(arg_at(tf, 0));
+    uint64_t hwnd_filter = arg_at(tf, 1);
+    uint32_t msg_min = static_cast<uint32_t>(arg_at(tf, 2));
+    uint32_t msg_max = static_cast<uint32_t>(arg_at(tf, 3));
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 4));
     bool remove = (flags & 0x0001u) != 0;
+    uint32_t cur_tid = current_guest_tid(tf);
 
     Win32Msg qmsg{};
-    if (Win32kState::instance().pop_message(qmsg, remove)) {
+    if (Win32kState::instance().pop_message(qmsg, remove, cur_tid, hwnd_filter, msg_min, msg_max) ||
+        Win32kState::instance().pop_due_timer(qmsg, remove, cur_tid, hwnd_filter, msg_min, msg_max)) {
         write_guest_msg(msg_buf, qmsg);
         return 1;
     }
@@ -1125,7 +1376,7 @@ NTSTATUS sys_NtUserPeekMessage(TrapFrame& tf) {
     auto& remote = RemoteDisplayServer::instance();
     if (remote.is_active()) {
         remote.pump_once(0);
-        if (Win32kState::instance().pop_message(qmsg, remove)) {
+        if (Win32kState::instance().pop_message(qmsg, remove, cur_tid, hwnd_filter, msg_min, msg_max)) {
             write_guest_msg(msg_buf, qmsg);
             return 1;
         }
@@ -1140,8 +1391,8 @@ NTSTATUS sys_NtUserPeekMessage(TrapFrame& tf) {
     auto& sess = SessionClient::instance();
     if (sess.is_connected()) {
         Win32kState::instance().sync_session_surfaces();
-        sess.pump_once(15);
-        if (Win32kState::instance().pop_message(qmsg, remove)) {
+        sess.pump_once(tf, 15);
+        if (Win32kState::instance().pop_message(qmsg, remove, cur_tid, hwnd_filter, msg_min, msg_max)) {
             write_guest_msg(msg_buf, qmsg);
             return 1;
         }
@@ -1165,9 +1416,14 @@ NTSTATUS sys_NtUserPeekMessage(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
     auto* msg_buf = reinterpret_cast<uint8_t*>(arg_at(tf, 0));
+    uint64_t hwnd_filter = arg_at(tf, 1);
+    uint32_t msg_min = static_cast<uint32_t>(arg_at(tf, 2));
+    uint32_t msg_max = static_cast<uint32_t>(arg_at(tf, 3));
+    uint32_t cur_tid = current_guest_tid(tf);
 
     Win32Msg qmsg{};
-    if (Win32kState::instance().pop_message(qmsg, true)) {
+    if (Win32kState::instance().pop_message(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max) ||
+        Win32kState::instance().pop_due_timer(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max)) {
         write_guest_msg(msg_buf, qmsg);
         if (qmsg.message == 0x0012u) {
             Win32kState::instance().present_frame();
@@ -1181,8 +1437,8 @@ NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
         while (!remote.consume_quit_request()) {
             Win32kState::instance().present_frame();
             remote.pump_once(30);
-            if (Win32kState::instance().pop_message(qmsg, true) ||
-                Win32kState::instance().pop_due_timer(qmsg)) {
+            if (Win32kState::instance().pop_message(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max) ||
+                Win32kState::instance().pop_due_timer(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max)) {
                 write_guest_msg(msg_buf, qmsg);
                 if (qmsg.message == 0x0012u) {
                     Win32kState::instance().present_frame();
@@ -1197,9 +1453,9 @@ NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
     if (sess.is_connected()) {
         while (!sess.quit_requested()) {
             Win32kState::instance().sync_session_surfaces();
-            sess.pump_once(25);
-            if (Win32kState::instance().pop_message(qmsg, true) ||
-                Win32kState::instance().pop_due_timer(qmsg)) {
+            sess.pump_once(tf, 25);
+            if (Win32kState::instance().pop_message(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max) ||
+                Win32kState::instance().pop_due_timer(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max)) {
                 write_guest_msg(msg_buf, qmsg);
                 if (qmsg.message == 0x0012u) {
                     Win32kState::instance().present_frame();
@@ -1212,11 +1468,13 @@ NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
         return 0;
     }
 
-    if (active_guest_thread_count() > 0) {
+    bool unlimited_headless = (Win32kState::instance().headless_frames() == 0);
+    if (unlimited_headless || active_guest_thread_count() > 0) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (Win32kState::instance().pop_message(qmsg, true) ||
-                Win32kState::instance().pop_due_timer(qmsg)) {
+        auto last_present = std::chrono::steady_clock::now();
+        while (unlimited_headless || std::chrono::steady_clock::now() < deadline) {
+            if (Win32kState::instance().pop_message(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max) ||
+                Win32kState::instance().pop_due_timer(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max)) {
                 write_guest_msg(msg_buf, qmsg);
                 if (qmsg.message == 0x0012u) {
                     Win32kState::instance().present_frame();
@@ -1224,11 +1482,16 @@ NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
                 }
                 return 1;
             }
-            if (active_guest_thread_count() == 0) break;
+            if (!unlimited_headless && active_guest_thread_count() == 0) break;
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_present >= std::chrono::milliseconds(500)) {
+                Win32kState::instance().present_frame();
+                last_present = now;
+            }
             std::unique_lock<std::mutex> lk(global_sync_mutex());
             global_sync_cv().wait_for(lk, std::chrono::milliseconds(15));
         }
-        if (Win32kState::instance().pop_message(qmsg, true)) {
+        if (Win32kState::instance().pop_message(qmsg, true, cur_tid, hwnd_filter, msg_min, msg_max)) {
             write_guest_msg(msg_buf, qmsg);
             if (qmsg.message == 0x0012u) {
                 Win32kState::instance().present_frame();
@@ -1243,15 +1506,143 @@ NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
     return 0;
 }
 
-NTSTATUS sys_NtUserWaitMessage(TrapFrame& /*tf*/) {
+NTSTATUS sys_NtUserWaitMessage(TrapFrame& tf) {
+    uint32_t cur_tid = current_guest_tid(tf);
     Win32kState::instance().present_frame();
-    if (RemoteDisplayServer::instance().is_active() &&
-        !Win32kState::instance().has_queued_messages()) {
+    if (Win32kState::instance().has_queued_messages(cur_tid)) return 1;
+    if (RemoteDisplayServer::instance().is_active()) {
         RemoteDisplayServer::instance().pump_once(30);
+    } else if (SessionClient::instance().is_connected()) {
+        SessionClient::instance().pump_once(tf, 25);
     }
     return 1;
 }
 
+NTSTATUS sys_NtUserMsgWaitForMultipleObjectsEx(TrapFrame& tf) {
+    ULONG count = static_cast<ULONG>(arg_at(tf, 0));
+    const auto* handles = reinterpret_cast<const HANDLE*>(arg_at(tf, 1));
+    uint32_t timeout_ms = static_cast<uint32_t>(arg_at(tf, 2));
+    uint32_t wake_mask = static_cast<uint32_t>(arg_at(tf, 3));
+    uint32_t flags = static_cast<uint32_t>(arg_at(tf, 4));
+    bool wait_all = (flags & 1u) != 0;
+    uint32_t cur_tid = current_guest_tid(tf);
+    if (count > 64 || (count > 0 && !handles)) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+
+    auto check_msg = [&]() -> bool {
+        if (wake_mask == 0) return false;
+        if (Win32kState::instance().has_queued_messages(cur_tid, wake_mask)) return true;
+        if (RemoteDisplayServer::instance().is_active()) {
+            RemoteDisplayServer::instance().pump_once(0);
+            if (Win32kState::instance().has_queued_messages(cur_tid, wake_mask)) return true;
+        } else if (SessionClient::instance().is_connected()) {
+            SessionClient::instance().pump_once(tf, 0);
+            if (Win32kState::instance().has_queued_messages(cur_tid, wake_mask)) return true;
+        }
+        return false;
+    };
+
+    if (wake_mask != 0) {
+        Win32kState::instance().present_frame();
+    }
+    if (count > 0) {
+        NTSTATUS st = wait_for_objects_timeout_ms(count, handles, wait_all, 0);
+        if (st != STATUS_TIMEOUT) return st;
+    }
+    if (!wait_all && check_msg()) return static_cast<NTSTATUS>(count);
+    if (timeout_ms == 0) return STATUS_TIMEOUT;
+
+    auto start = std::chrono::steady_clock::now();
+    bool infinite = (timeout_ms == 0xFFFFFFFFu);
+    for (;;) {
+        uint32_t slice = 20;
+        if (!infinite) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (elapsed >= static_cast<int64_t>(timeout_ms)) return STATUS_TIMEOUT;
+            uint32_t rem = timeout_ms - static_cast<uint32_t>(elapsed);
+            if (rem < slice) slice = rem;
+        }
+        if (count > 0) {
+            NTSTATUS st = wait_for_objects_timeout_ms(count, handles, wait_all, slice);
+            if (st != STATUS_TIMEOUT) return st;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+        }
+        if (!wait_all && check_msg()) return static_cast<NTSTATUS>(count);
+    }
+}
+
+NTSTATUS send_remote_message(TrapFrame& tf, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    tf.preserve_x0 = true;
+    tf.x[0] = 0;
+    auto fail = [&](NTSTATUS status, uint32_t error) {
+        reinterpret_cast<TEB*>(tf.x[18])->LastErrorValue = error;
+        std::fprintf(stderr, "[ntkernel][SESSION] SendMessage hwnd=%llx msg=%x status=%08x\n",
+            static_cast<unsigned long long>(hwnd), msg, static_cast<unsigned>(status));
+        return status;
+    };
+    SessionMessage call{hwnd, msg, wp, lp, {}};
+    if (!SessionMessage::supported(msg)) return fail(STATUS_NOT_IMPLEMENTED, 120);
+    if (msg == 0x000c || msg == 0x000d) {
+        if (arg_at(tf, 6)) return fail(STATUS_NOT_IMPLEMENTED, 120);
+        call.lparam = 0;
+        if (msg == 0x000c) {
+            for (size_t i = 0; i < kMaxMessageChars; ++i) {
+                uint64_t addr = lp + 2 * i;
+                if ((!i || !(addr & 4095)) && ((addr & 1) || !is_mapped_user_va(addr)))
+                    return fail(STATUS_ACCESS_VIOLATION, 998);
+                auto ch = *reinterpret_cast<const uint16_t*>(addr);
+                call.text_w.push_back(ch);
+                if (!ch) break;
+            }
+            if (call.text_w.back()) return fail(STATUS_INVALID_PARAMETER, 87);
+        } else {
+            if (wp > kMaxMessageChars) return fail(STATUS_INVALID_PARAMETER, 87);
+            if (wp && (lp & 1)) return fail(STATUS_ACCESS_VIOLATION, 998);
+            for (size_t offset = 0; offset < wp * 2;) {
+                uint64_t addr = lp + offset;
+                if (!is_mapped_user_va(addr)) return fail(STATUS_ACCESS_VIOLATION, 998);
+                offset += 4096 - (addr & 4095);
+            }
+        }
+    }
+    uint64_t result = 0;
+    if (!SessionClient::instance().send_message(tf, call, result))
+        return fail(STATUS_INVALID_HANDLE, 1400);
+    if (msg == 0x000d && !call.text_w.empty())
+        std::memcpy(reinterpret_cast<void*>(lp), call.text_w.data(), call.text_w.size() * 2);
+    tf.x[0] = result;
+    return STATUS_SUCCESS;
+}
+}
+
+uint64_t dispatch_session_message(TrapFrame& tf, SessionMessage& call) {
+    auto* win = Win32kState::instance().get_window(call.hwnd);
+    if (!win) return 0;
+    uint64_t lp = call.text_w.empty() ? call.lparam : reinterpret_cast<uint64_t>(call.text_w.data());
+    uint64_t result = 0;
+    if (win->wnd_proc > 0x10000ULL) {
+        result = invoke_guest_wndproc(tf, win->wnd_proc, call.hwnd, call.msg, call.wparam, lp);
+    } else if (call.msg == 0x000c) {
+        result = 1;
+    } else if (call.msg == 0x000d) {
+        return utf8_to_utf16_buf(win->title, call.text_w.data(), call.text_w.size());
+    } else if (call.msg == 0x000e) {
+        std::vector<uint16_t> tmp(win->title.size() + 1);
+        return utf8_to_utf16_buf(win->title, tmp.data(), tmp.size());
+    }
+    if (call.msg == 0x000c && result) {
+        if (auto* current = Win32kState::instance().get_window(call.hwnd)) {
+            const auto end = std::find(call.text_w.begin(), call.text_w.end(), 0);
+            const auto len = static_cast<USHORT>((end - call.text_w.begin()) * 2);
+            current->title = NtVfs::utf16_to_utf8({len, len, 0, lp});
+            RemoteDisplayServer::instance().bump_revision();
+        }
+    }
+    return result;
+}
+
+namespace {
 NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     uint32_t msg = static_cast<uint32_t>(arg_at(tf, 1));
@@ -1261,14 +1652,37 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
 
     auto* win = Win32kState::instance().get_window(hwnd);
 
-    if (win && win->wnd_proc > 0x10000ULL && (fnid == 0x02B1u || fnid == 0x02B2u)) {
+    if (!win && fnid == 0x02B1u && hwnd > 0xffff && SessionClient::instance().is_connected()) {
+        return send_remote_message(tf, hwnd, msg, wparam, lparam);
+    }
+    if (win && win->wnd_proc > 0x10000ULL &&
+        (fnid == 0x02B1u || fnid == 0x02B2u || fnid == 0x02B3u ||
+        fnid == 0x02B7u || fnid == 0x02B8u)) {
+        if ((fnid == 0x02B7u || fnid == 0x02B8u) &&
+            (msg == 0x0060u || (win->owner_tid != 0 &&
+                win->owner_tid != current_guest_tid(tf)))) {
+            Win32kState::instance().post_message(hwnd, msg, wparam, lparam, win->owner_tid);
+            tf.x[0] = 1;
+            tf.preserve_x0 = true;
+            return STATUS_SUCCESS;
+        }
         uint64_t wp = win->wnd_proc;
         if (msg == 0x000Cu && lparam > 0x10000ULL) {
             win->title = read_settext_lparam(lparam);
             RemoteDisplayServer::instance().bump_revision();
         }
         uint64_t res = invoke_guest_wndproc(tf, wp, hwnd, msg, wparam, lparam);
-        tf.x[0] = res;
+        if (fnid == 0x02B3u) {
+            auto* info = reinterpret_cast<uint8_t*>(arg_at(tf, 4));
+            if (info && is_mapped_user_va(reinterpret_cast<uint64_t>(info))) {
+                std::memcpy(info + 8, &res, 8);
+            }
+            tf.x[0] = 1;
+        } else if (fnid == 0x02B7u || fnid == 0x02B8u) {
+            tf.x[0] = 1;
+        } else {
+            tf.x[0] = res;
+        }
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
     }
@@ -1300,6 +1714,23 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
             }
             queue_paint_descendants(hwnd);
             RemoteDisplayServer::instance().bump_revision();
+        }
+        return 0;
+    }
+    if (msg == 0x0047u && win && win->wnd_proc > 0x10000ULL && lparam > 0x10000ULL) {
+        GuestWindowPos wp{};
+        std::memcpy(&wp, reinterpret_cast<const void*>(lparam), sizeof(wp));
+        uint64_t proc = win->wnd_proc;
+        if (!(wp.flags & 0x0002u)) {
+            uint64_t move_lp = ((static_cast<uint64_t>(static_cast<uint16_t>(win->y))) << 16) |
+                static_cast<uint16_t>(win->x);
+            invoke_guest_wndproc(tf, proc, hwnd, 0x0003u, 0, move_lp);
+        }
+        win = Win32kState::instance().get_window(hwnd);
+        if (win && !(wp.flags & 0x0001u)) {
+            uint64_t size_lp = ((static_cast<uint64_t>(win->h) & 0xFFFFULL) << 16) |
+                (static_cast<uint64_t>(win->w) & 0xFFFFULL);
+            invoke_guest_wndproc(tf, proc, hwnd, 0x0005u, 0, size_lp);
         }
         return 0;
     }
@@ -1611,6 +2042,18 @@ NTSTATUS sys_NtUserSetProp(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserSetProp2(TrapFrame& tf) {
     return sys_NtUserSetProp(tf);
+}
+
+NTSTATUS sys_NtUserInitThreadCoreMessagingIocp2(TrapFrame& tf) {
+    auto* out_mode = reinterpret_cast<uint32_t*>(arg_at(tf, 1));
+    if (out_mode) *out_mode = 0;
+    auto obj = std::make_shared<NtObject>();
+    obj->type = NtObjectType::IoCompletion;
+    obj->name = "\\CoreMessagingIocp";
+    HANDLE h = ObjectManager::instance().insert(std::move(obj));
+    tf.x[0] = h;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtUserGetProp(TrapFrame& tf) {
@@ -2255,6 +2698,9 @@ REGISTER_NT_SYSCALL(NtUserTranslateMessage, 0x100B, sys_NtUserTranslateMessage);
 REGISTER_NT_SYSCALL(NtUserGetProp, 0x100C, sys_NtUserGetProp);
 REGISTER_NT_SYSCALL(NtUserPostMessage, 0x100D, sys_NtUserPostMessage);
 REGISTER_NT_SYSCALL(NtUserSetCursor, 0x1018, sys_NtUserSetCursor);
+REGISTER_NT_SYSCALL(NtUserGetProcessWindowStation, 0x101F, sys_NtUserGetProcessWindowStation);
+REGISTER_NT_SYSCALL(NtUserGetObjectInformation, 0x1065, sys_NtUserGetObjectInformation);
+REGISTER_NT_SYSCALL(NtUserGetThreadDesktop, 0x107B, sys_NtUserGetThreadDesktop);
 REGISTER_NT_SYSCALL(NtUserHideCaret, 0x101D, sys_NtUserHideCaret);
 REGISTER_NT_SYSCALL(NtUserShowCaret, 0x1022, sys_NtUserShowCaret);
 REGISTER_NT_SYSCALL(NtUserIsClipboardFormatAvailable, 0x102A, sys_NtUserIsClipboardFormatAvailable);
@@ -2318,6 +2764,7 @@ REGISTER_NT_SYSCALL(NtUserEndPaint, 0x1113, sys_NtUserEndPaint);
 REGISTER_NT_SYSCALL(NtUserPeekMessage, 0x1114, sys_NtUserPeekMessage);
 REGISTER_NT_SYSCALL(NtUserGetMessage, 0x1115, sys_NtUserGetMessage);
 REGISTER_NT_SYSCALL(NtUserWaitMessage, 0x1116, sys_NtUserWaitMessage);
+REGISTER_NT_SYSCALL(NtUserMsgWaitForMultipleObjectsEx, 0x14CC, sys_NtUserMsgWaitForMultipleObjectsEx);
 REGISTER_NT_SYSCALL(NtUserSetWindowLongPtr, 0x1117, sys_NtUserSetWindowLongPtr);
 REGISTER_NT_SYSCALL(NtUserSetWindowLong, 0x1118, sys_NtUserSetWindowLong);
 REGISTER_NT_SYSCALL(NtUserDefSetText, 0x1119, sys_NtUserDefSetText);
@@ -2518,33 +2965,13 @@ NTSTATUS sys_NtUserBeginDeferWindowPos(TrapFrame& tf) {
 NTSTATUS sys_NtUserDeferWindowPosAndBand(TrapFrame& tf) {
     uint64_t hdwp = arg_at(tf, 0);
     uint64_t hwnd = arg_at(tf, 1);
+    uint64_t after = arg_at(tf, 2);
     int32_t x = static_cast<int32_t>(arg_at(tf, 3));
     int32_t y = static_cast<int32_t>(arg_at(tf, 4));
     int32_t cx = static_cast<int32_t>(arg_at(tf, 5));
     int32_t cy = static_cast<int32_t>(arg_at(tf, 6));
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 7));
-    if (auto* win = Win32kState::instance().get_window(hwnd)) {
-        bool size_changed = false;
-        if (!(flags & 0x0002u)) { win->x = x; win->y = y; }
-        if (!(flags & 0x0001u)) {
-            size_changed = (win->w != cx || win->h != cy);
-            win->w = cx;
-            win->h = cy;
-        }
-        if (flags & 0x0040u) { win->visible = true; win->style |= 0x10000000u; }
-        if (flags & 0x0080u) { win->visible = false; win->style &= ~0x10000000u; }
-        if (win->wnd_struct) {
-            auto* ws = reinterpret_cast<uint8_t*>(win->wnd_struct);
-            std::memcpy(ws + 0x1C, &win->style, 4);
-        }
-        Win32kState::instance().sync_window_rects(hwnd);
-        if (size_changed && win->wnd_proc > 0x10000ULL) {
-            uint64_t wp = win->wnd_proc;
-            uint64_t size_lp = ((static_cast<uint64_t>(win->h) & 0xFFFFULL) << 16) |
-                (static_cast<uint64_t>(win->w) & 0xFFFFULL);
-            invoke_guest_wndproc(tf, wp, hwnd, 0x0005u, 0, size_lp);
-        }
-    }
+    apply_window_pos_change(tf, hwnd, after, x, y, cx, cy, flags, false);
     tf.x[0] = hdwp;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
@@ -2572,7 +2999,7 @@ NTSTATUS sys_NtUserSetTimer(TrapFrame& tf) {
     uint64_t id = arg_at(tf, 1);
     uint32_t elapse = static_cast<uint32_t>(arg_at(tf, 2));
     uint64_t proc = arg_at(tf, 3);
-    tf.x[0] = Win32kState::instance().set_timer(hwnd, id, elapse, proc);
+    tf.x[0] = Win32kState::instance().set_timer(hwnd, id, elapse, proc, current_guest_tid(tf));
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
@@ -2629,6 +3056,185 @@ NTSTATUS sys_NtUserSetWinEventHook(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserUnhookWinEvent(TrapFrame& /*tf*/) { return 1; }
 NTSTATUS sys_NtUserModifyUserStartupInfoFlags(TrapFrame& /*tf*/) { return 1; }
+
+NTSTATUS sys_NtUserGetAncestor(TrapFrame& tf) {
+    uint64_t hwnd = arg_at(tf, 0);
+    uint32_t flags = static_cast<uint32_t>(arg_at(tf, 1));
+    auto& w32 = Win32kState::instance();
+    auto* win = w32.get_window(hwnd);
+    uint64_t res = 0;
+    if (win) {
+        if (flags == 1) {
+            res = win->parent;
+        } else if (flags == 2 || flags == 3) {
+            uint64_t cur = hwnd;
+            for (int depth = 0; depth < 64; ++depth) {
+                auto* cw = w32.get_window(cur);
+                if (!cw || cw->parent == 0) break;
+                cur = cw->parent;
+            }
+            res = cur;
+        }
+    }
+    tf.x[0] = res;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserEnableWindow(TrapFrame& tf) {
+    uint64_t hwnd = arg_at(tf, 0);
+    bool enable = (arg_at(tf, 1) != 0);
+    auto* win = Win32kState::instance().get_window(hwnd);
+    uint32_t was_disabled = 0;
+    if (win) {
+        was_disabled = (win->style & 0x08000000u) ? 1u : 0u;
+        if (enable) win->style &= ~0x08000000u;
+        else win->style |= 0x08000000u;
+        if (win->wnd_struct) {
+            std::memcpy(reinterpret_cast<uint8_t*>(win->wnd_struct) + 0x1C, &win->style, 4);
+        }
+    }
+    tf.x[0] = was_disabled;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserSetWindowPlacement(TrapFrame& tf) {
+    uint64_t hwnd = arg_at(tf, 0);
+    const auto* wp = reinterpret_cast<const uint8_t*>(arg_at(tf, 1));
+    auto& w32 = Win32kState::instance();
+    auto* win = w32.get_window(hwnd);
+    if (!win || !wp) {
+        tf.x[0] = 0;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    int32_t rc[4] = {0, 0, 0, 0};
+    std::memcpy(rc, wp + 28, 16);
+    if (rc[2] > rc[0] && rc[3] > rc[1]) {
+        win->x = rc[0];
+        win->y = rc[1];
+        win->resize_client(rc[2] - rc[0], rc[3] - rc[1]);
+        w32.sync_window_rects(hwnd);
+    }
+    tf.x[0] = 1;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserSetWindowCompositionAttribute(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserSetProgmanWindow(TrapFrame& tf) {
+    Win32kState::instance().set_progman_hwnd(arg_at(tf, 0));
+    return 1;
+}
+NTSTATUS sys_NtUserSetShellWindowEx(TrapFrame& tf) {
+    Win32kState::instance().set_shell_hwnd(arg_at(tf, 0));
+    return 1;
+}
+NTSTATUS sys_NtUserSetTaskmanWindow(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserRegisterShellHookWindow(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserRegisterHotKey(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserSetLayeredWindowAttributes(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserSetChildWindowNoActivate(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserGhostWindowFromHungWindow(TrapFrame& /*tf*/) { return 0; }
+NTSTATUS sys_NtUserGetCaretBlinkTime(TrapFrame& /*tf*/) { return 530; }
+NTSTATUS sys_NtUserChangeWindowMessageFilterEx(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserDrainThreadCoreMessagingCompletions2(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserScheduleDispatchNotification(TrapFrame& /*tf*/) { return 1; }
+
+NTSTATUS sys_NtUserSetParent(TrapFrame& tf) {
+    uint64_t hwnd = arg_at(tf, 0);
+    uint64_t new_parent = arg_at(tf, 1);
+    tf.x[0] = Win32kState::instance().reparent_window(hwnd, new_parent);
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserGetQueueStatusReadonly(TrapFrame& tf) {
+    uint32_t cur_tid = current_guest_tid(tf);
+    tf.x[0] = Win32kState::instance().has_queued_messages(cur_tid) ? 0x00080008ULL : 0ULL;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserPostThreadMessage(TrapFrame& tf) {
+    uint32_t target_tid = static_cast<uint32_t>(arg_at(tf, 0));
+    uint32_t msg = static_cast<uint32_t>(arg_at(tf, 1));
+    uint64_t wp = arg_at(tf, 2);
+    uint64_t lp = arg_at(tf, 3);
+    Win32kState::instance().post_message(0, msg, wp, lp, target_tid);
+    tf.x[0] = 1;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserEnumDisplayMonitors(TrapFrame& tf) {
+    uint64_t hdc = arg_at(tf, 0);
+    const auto* clip = reinterpret_cast<const int32_t*>(arg_at(tf, 1));
+    uint64_t cb_va = arg_at(tf, 2);
+    uint64_t dw_data = arg_at(tf, 3);
+    if (cb_va <= 0x10000ULL) {
+        tf.x[0] = 0;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    auto& w32 = Win32kState::instance();
+    w32.ensure_initialized();
+    int32_t rc[4] = {0, 0, static_cast<int32_t>(w32.width()), static_cast<int32_t>(w32.height())};
+    if (clip) {
+        rc[0] = std::max(rc[0], clip[0]);
+        rc[1] = std::max(rc[1], clip[1]);
+        rc[2] = std::min(rc[2], clip[2]);
+        rc[3] = std::min(rc[3], clip[3]);
+    }
+    if (rc[2] > rc[0] && rc[3] > rc[1]) {
+        volatile uint64_t stack_anchor = 0;
+        uint64_t cb_sp = (reinterpret_cast<uint64_t>(&stack_anchor) - 0x2000ULL) & ~0xFULL;
+        uint64_t rc_va = cb_sp + 0x40ULL;
+        std::memcpy(reinterpret_cast<void*>(rc_va), rc, sizeof(rc));
+        windroid_call_guest4(cb_va, cb_sp, tf.x[18], 0x10001ULL, hdc, rc_va, dw_data);
+    }
+    tf.x[0] = 1;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserBuildHwndList(TrapFrame& tf) {
+    uint64_t parent = arg_at(tf, 1);
+    bool b_children = (arg_at(tf, 2) != 0);
+    uint32_t max_cnt = static_cast<uint32_t>(arg_at(tf, 5));
+    auto* out_list = reinterpret_cast<uint64_t*>(arg_at(tf, 6));
+    auto* out_needed = reinterpret_cast<uint32_t*>(arg_at(tf, 7));
+
+    auto& w32 = Win32kState::instance();
+    std::vector<uint64_t> matched;
+    const auto order = w32.window_order();
+    for (uint64_t h : order) {
+        auto* w = w32.get_window(h);
+        if (!w) continue;
+        if (!b_children) {
+            if (w->parent == 0) matched.push_back(h);
+        } else if (parent != 0) {
+            uint64_t cur = w->parent;
+            for (int depth = 0; depth < 64 && cur != 0; ++depth) {
+                if (cur == parent) {
+                    matched.push_back(h);
+                    break;
+                }
+                auto* pw = w32.get_window(cur);
+                cur = pw ? pw->parent : 0;
+            }
+        }
+    }
+    matched.push_back(1); // user32 expects trailing sentinel and subtracts 1
+    uint32_t needed = static_cast<uint32_t>(matched.size());
+    if (out_needed) *out_needed = needed;
+    if (!out_list || max_cnt < needed) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    std::memcpy(out_list, matched.data(), matched.size() * sizeof(uint64_t));
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS sys_NtUserSetCapture(TrapFrame& tf) {
     uint64_t prev = Win32kState::instance().set_capture(arg_at(tf, 0));
@@ -2771,6 +3377,28 @@ REGISTER_NT_SYSCALL(NtUserSetCursorIconDataEx, 0x1536, sys_NtUserSetCursorIconDa
 REGISTER_NT_SYSCALL(NtUserSetDialogPointer, 0x153B, sys_NtUserSetDialogPointer);
 REGISTER_NT_SYSCALL(NtUserSetMenu, 0x1553, sys_NtUserSetMenu);
 REGISTER_NT_SYSCALL(NtUserSetProp2, 0x1565, sys_NtUserSetProp2);
+REGISTER_NT_SYSCALL(NtUserInitThreadCoreMessagingIocp2, 0x1496, sys_NtUserInitThreadCoreMessagingIocp2);
+REGISTER_NT_SYSCALL(NtUserBuildHwndList, 0x101A, sys_NtUserBuildHwndList);
+REGISTER_NT_SYSCALL(NtUserEnumDisplayMonitors, 0x1045, sys_NtUserEnumDisplayMonitors);
+REGISTER_NT_SYSCALL(NtUserPostThreadMessage, 0x1059, sys_NtUserPostThreadMessage);
+REGISTER_NT_SYSCALL(NtUserGetAncestor, 0x10A4, sys_NtUserGetAncestor);
+REGISTER_NT_SYSCALL(NtUserSetWindowPlacement, 0x10CF, sys_NtUserSetWindowPlacement);
+REGISTER_NT_SYSCALL(NtUserEnableWindow, 0x140A, sys_NtUserEnableWindow);
+REGISTER_NT_SYSCALL(NtUserSetProgmanWindow, 0x1564, sys_NtUserSetProgmanWindow);
+REGISTER_NT_SYSCALL(NtUserSetShellWindowEx, 0x1568, sys_NtUserSetShellWindowEx);
+REGISTER_NT_SYSCALL(NtUserSetWindowCompositionAttribute, 0x1579, sys_NtUserSetWindowCompositionAttribute);
+REGISTER_NT_SYSCALL(NtUserChangeWindowMessageFilterEx, 0x13B7, sys_NtUserChangeWindowMessageFilterEx);
+REGISTER_NT_SYSCALL(NtUserDrainThreadCoreMessagingCompletions2, 0x13F0, sys_NtUserDrainThreadCoreMessagingCompletions2);
+REGISTER_NT_SYSCALL(NtUserGetQueueStatusReadonly, 0x1466, sys_NtUserGetQueueStatusReadonly);
+REGISTER_NT_SYSCALL(NtUserScheduleDispatchNotification, 0x1523, sys_NtUserScheduleDispatchNotification);
+REGISTER_NT_SYSCALL(NtUserSetParent, 0x1070, sys_NtUserSetParent);
+REGISTER_NT_SYSCALL(NtUserGetCaretBlinkTime, 0x10E1, sys_NtUserGetCaretBlinkTime);
+REGISTER_NT_SYSCALL(NtUserGhostWindowFromHungWindow, 0x1488, sys_NtUserGhostWindowFromHungWindow);
+REGISTER_NT_SYSCALL(NtUserRegisterHotKey, 0x14F4, sys_NtUserRegisterHotKey);
+REGISTER_NT_SYSCALL(NtUserRegisterShellHookWindow, 0x14FE, sys_NtUserRegisterShellHookWindow);
+REGISTER_NT_SYSCALL(NtUserSetChildWindowNoActivate, 0x1531, sys_NtUserSetChildWindowNoActivate);
+REGISTER_NT_SYSCALL(NtUserSetLayeredWindowAttributes, 0x1550, sys_NtUserSetLayeredWindowAttributes);
+REGISTER_NT_SYSCALL(NtUserSetTaskmanWindow, 0x1570, sys_NtUserSetTaskmanWindow);
 }
 
 void link_syscalls_win32k_user() {}

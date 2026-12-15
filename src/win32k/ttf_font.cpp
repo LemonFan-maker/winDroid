@@ -669,6 +669,8 @@ void FontEngine::init(const std::string& sandbox_root, const std::string& custom
         candidates.push_back(sandbox_root + "/Windows/Fonts/segoeui.ttf");
         candidates.push_back(sandbox_root + "/Windows/Fonts/msyh.ttc");
         candidates.push_back(sandbox_root + "/Windows/Fonts/simhei.ttf");
+        candidates.push_back(sandbox_root + "/Windows/Fonts/SegoeIcons.ttf");
+        candidates.push_back(sandbox_root + "/Windows/Fonts/segmdl2.ttf");
     }
     candidates.push_back("/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf");
     candidates.push_back("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf");

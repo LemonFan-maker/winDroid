@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -9,6 +10,9 @@
 #include <vector>
 
 namespace ntkernel {
+struct TrapFrame;
+enum class WindowAction : int32_t { Activate, Minimize, Maximize, Restore, Resize, Close, Normal };
+
 enum class SessionOp : uint32_t {
     Hello = 1,
     SurfaceAttach = 2,
@@ -28,11 +32,14 @@ enum class SessionOp : uint32_t {
     SectionOpen = 16,
     RegMutate = 17,
     RegPull = 18,
+    SendMsg = 19,
+    SendMsgReply = 20,
     Reply = 50,
     EvPostMsg = 100,
     EvInput = 101,
     EvQuit = 102,
     EvRegSync = 103,
+    EvSendMsg = 104,
 };
 
 enum class SessionInputKind : uint32_t {
@@ -44,6 +51,7 @@ enum class SessionInputKind : uint32_t {
     Hover = 6,
     DblClick = 7,
     Command = 8,
+    WinAction = 9,
 };
 
 struct SessionMsgHdr {
@@ -60,10 +68,45 @@ struct SurfaceMeta {
     int32_t y = 0;
     int32_t w = 0;
     int32_t h = 0;
-    uint32_t visible = 0;
+    enum : uint32_t { Visible = 1, Minimized = 2, Maximized = 4 };
+    uint32_t state = 0;
     uint32_t style = 0;
+    int32_t dirty_x = 0;
+    int32_t dirty_y = 0;
+    int32_t dirty_w = 0;
+    int32_t dirty_h = 0;
     uint16_t cls_len = 0;
     uint16_t title_len = 0;
+};
+
+static_assert(sizeof(SurfaceMeta) == 44);
+
+// utf16 payload only, never guest ptrs
+constexpr size_t kMaxMessageChars = 4096;
+struct SessionMessage {
+    uint64_t hwnd = 0;
+    uint32_t msg = 0;
+    uint64_t wparam = 0;
+    uint64_t lparam = 0;
+    std::vector<uint16_t> text_w;
+
+    static bool supported(uint32_t msg) {
+        return msg >= 0x0400 || msg == 0 || msg == 0x000c || msg == 0x000d ||
+            msg == 0x000e || msg == 0x0010 || msg == 0x0111 || msg == 0x0112;
+    }
+};
+
+uint64_t dispatch_session_message(TrapFrame& tf, SessionMessage& message);
+
+struct SessionWindowInfo {
+    uint64_t hwnd = 0;
+    std::string title;
+    bool visible = false;
+    bool minimized = false;
+    bool maximized = false;
+    bool active = false;
+    int x = 0, y = 0, w = 0, h = 0;
+    uint32_t style = 0;
 };
 
 struct SessionInputEvent {
@@ -91,11 +134,12 @@ public:
     void sync_surface(uint64_t hwnd, int x, int y, int w, int h,
         bool visible, uint32_t style,
         const std::string& cls_name, const std::string& title,
-        const uint32_t* pixels);
+        const uint32_t* pixels, bool minimized = false, bool maximized = false);
     void destroy_surface(uint64_t hwnd);
     void raise_focus(uint64_t hwnd);
     uint64_t find_window(const std::string& cls_name, const std::string& title);
     bool post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam);
+    bool send_message(TrapFrame& tf, SessionMessage& message, uint64_t& result);
     bool set_clipboard(uint32_t fmt, const uint8_t* data, size_t len);
     bool get_clipboard(uint32_t fmt, std::vector<uint8_t>& out);
     uint64_t get_foreground();
@@ -114,7 +158,7 @@ public:
     void reg_mutate(uint32_t op, const std::string& path, const std::string& val_name,
         uint32_t val_type, const uint8_t* data, size_t data_len);
 
-    void pump_once(int timeout_ms);
+    void pump_once(TrapFrame& tf, int timeout_ms);
 
 private:
     struct LocalSurface {
@@ -126,8 +170,10 @@ private:
         int last_x = 0;
         int last_y = 0;
         bool last_visible = false;
+        bool last_minimized = false;
+        bool last_maximized = false;
+        uint32_t last_style = 0;
         std::string last_title;
-        uint64_t last_hash = 0;
     };
 
     SessionClient() = default;
@@ -136,15 +182,18 @@ private:
     bool rpc(SessionOp op, uint64_t p0, uint64_t p1,
         const void* payload, uint32_t payload_len, int send_fd,
         SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload,
-        int* out_recv_fd = nullptr);
+        int* out_recv_fd = nullptr, TrapFrame* waiting = nullptr);
+    void receive_once(int timeout_ms);
+    void deliver_send(TrapFrame& tf, const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload);
     void reg_pull_initial();
-    void handle_async_event(const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload);
-    void dispatch_pending_events();
+    void handle_async_event(TrapFrame& tf, const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload);
+    void dispatch_pending_events(TrapFrame& tf);
 
-    int fd_ = -1;
-    uint32_t client_id_ = 0;
+    std::recursive_mutex io_mutex_;
+    std::atomic<int> fd_{-1};
+    std::atomic<uint32_t> client_id_{0};
     uint32_t next_seq_ = 1;
-    bool quit_requested_ = false;
+    std::atomic<bool> quit_requested_{false};
     std::string sock_path_;
     std::unordered_map<uint64_t, LocalSurface> surfaces_;
     std::deque<std::pair<SessionMsgHdr, std::vector<uint8_t>>> async_q_;
@@ -160,6 +209,10 @@ public:
         std::string dump_bmp_path;
         std::string dump_ppm_path;
         std::string fbdev_path;
+        std::string root_dir;
+        std::string trap_arg;
+        std::string self_exe;
+        bool native_display = false;
         int wait_clients = 0;
         int timeout_sec = 0;
     };
@@ -167,8 +220,13 @@ public:
     int run(const Config& cfg);
     bool is_active() const { return active_; }
 
-    void composite_to(std::vector<uint32_t>& fb, uint32_t& out_w, uint32_t& out_h);
-    void handle_http_input(SessionInputKind kind, int a, int b, int c, int d, const std::string& text);
+    const std::vector<uint32_t>& composite_frame(uint32_t& out_w, uint32_t& out_h);
+    void get_last_damage(int& x, int& y, int& w, int& h) const;
+    void handle_input(SessionInputKind kind, int a, int b, int c, int d, const std::string& text);
+    bool handle_window_action(uint64_t hwnd, WindowAction action, int w = 0, int h = 0);
+    std::vector<SessionWindowInfo> list_windows() const;
+    bool can_launch() const;
+    bool launch_app(const std::string& app_name);
 
 private:
     struct ClientConn {
@@ -189,10 +247,22 @@ private:
         int w = 0;
         int h = 0;
         bool visible = false;
+        bool minimized = false;
+        bool maximized = false;
         uint32_t style = 0;
+        bool drawable() const { return visible && !minimized && mapped; }
         bool user_positioned = false;
+        int restore_x = 0;
+        int restore_y = 0;
         std::string cls_name;
         std::string title;
+    };
+
+    struct PendingSend {
+        uint32_t caller_cid = 0;
+        uint32_t caller_seq = 0;
+        uint32_t target_cid = 0;
+        uint32_t max_reply_bytes = 0;
     };
 
     struct SharedSyncObj {
@@ -224,20 +294,36 @@ private:
         const std::vector<uint8_t>& payload, int recv_fd);
     void remove_client(uint32_t client_id);
     void raise_window(uint64_t hwnd);
+    void refocus();
+    void mark_damage(int x, int y, int w, int h);
+    void mark_full_damage();
     void broadcast_quit();
     bool write_bmp(const std::string& path);
     bool write_ppm(const std::string& path);
 
     bool active_ = false;
+    Config cfg_{};
+    std::unordered_map<std::string, int> launched_;
     uint32_t next_client_id_ = 1;
+    uint32_t next_send_req_id_ = 1;
     uint64_t focused_hwnd_ = 0;
     uint32_t fb_w_ = 1280;
     uint32_t fb_h_ = 720;
     std::vector<uint32_t> fb_;
+    bool full_damage_ = true;
+    int damage_x0_ = 0;
+    int damage_y0_ = 0;
+    int damage_x1_ = 0;
+    int damage_y1_ = 0;
+    int last_dmg_x_ = 0;
+    int last_dmg_y_ = 0;
+    int last_dmg_w_ = 1280;
+    int last_dmg_h_ = 720;
     std::unordered_map<uint32_t, ClientConn> clients_;
     std::unordered_map<uint64_t, RemoteSurface> surfaces_;
     std::vector<uint64_t> z_order_;
     std::unordered_map<uint32_t, std::vector<uint8_t>> clipboard_;
+    std::unordered_map<uint32_t, PendingSend> pending_sends_;
     uint64_t next_sync_id_ = 1;
     std::unordered_map<uint64_t, SharedSyncObj> sync_objs_;
     std::unordered_map<std::string, uint64_t> sync_by_name_;
