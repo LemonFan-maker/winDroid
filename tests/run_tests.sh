@@ -57,7 +57,7 @@ if [[ "$(uname -m)" != "aarch64" ]]; then
   fi
 fi
 
-echo "[1/4] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
+echo "[1/5] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" "${GUEST_EXE}"
 
 if [[ "$(uname -m)" == "aarch64" ]]; then
@@ -71,7 +71,7 @@ echo "[test] Verifying sandbox file created by Windows guest:"
 cat "${SANDBOX_DIR}/windroid_test.txt"
 echo ""
 
-echo "[2/4] Running winDroid Milestone-2, 3A, and 3B raw Win32k/GDI/Thread/Registry test"
+echo "[2/5] Running winDroid Milestone-2, 3A, and 3B raw Win32k/GDI/Thread/Registry test"
 OUT_PPM="${SANDBOX_DIR}/gui_out.ppm"
 OUT_BMP="${SANDBOX_DIR}/gui_out.bmp"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" \
@@ -111,7 +111,7 @@ if [[ -z "${WIN11_ROOT}" && -f "${ROOT_DIR}/rootfs/Windows/System32/user32.dll" 
 fi
 
 echo ""
-echo "[3/4] Checking winDroid Milestone-3A Win32 Workbench PE32+ suite"
+echo "[3/5] Checking winDroid Milestone-3A Win32 Workbench PE32+ suite"
 if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/user32.dll" ]]; then
   rm -f "${WIN11_ROOT}/stage2_verified.txt"
   WB_BMP="${SANDBOX_DIR}/workbench.bmp"
@@ -126,7 +126,7 @@ else
 fi
 
 echo ""
-echo "[4/4] Checking winDroid Milestone-3B Multi-Threaded COW Registry Editor suite"
+echo "[4/5] Checking winDroid Milestone-3B Multi-Threaded COW Registry Editor suite"
 if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/advapi32.dll" ]]; then
   rm -f "${WIN11_ROOT}/m3b1_verified.txt"
   MT_BMP="${SANDBOX_DIR}/mt_regedit.bmp"
@@ -141,4 +141,6 @@ else
 fi
 
 echo ""
-echo "[test] All Milestone 1, 2, 3A, and 3B tests passed."
+echo "[5/5] Checking multi-process desktop sessions with ARM64 Win32k guests"
+python3 "${ROOT_DIR}/tests/guest_session/run.py" "${NTKERNEL}" "${WIN11_ROOT}"
+echo "[test] All Milestone 1, 2, 3A, 3B and session tests passed."

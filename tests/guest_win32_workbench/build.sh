@@ -6,6 +6,8 @@ CC_BIN="aarch64-linux-gnu-gcc"
 OBJCOPY_BIN="aarch64-linux-gnu-objcopy"
 if [[ "$(uname -m)" == "aarch64" ]] && ! command -v "${CC_BIN}" >/dev/null 2>&1; then
   CC_BIN="gcc"
+fi
+if [[ "$(uname -m)" == "aarch64" ]] && ! command -v "${OBJCOPY_BIN}" >/dev/null 2>&1; then
   OBJCOPY_BIN="objcopy"
 fi
 

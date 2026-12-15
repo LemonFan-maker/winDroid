@@ -80,8 +80,10 @@ DEFINE_NT_SYSCALL(NtQueryInformationWorkerFactory_raw, 0x015B)
 DEFINE_NT_SYSCALL(NtSetIoCompletion_raw, 0x01B3)
 DEFINE_NT_SYSCALL(NtShutdownWorkerFactory_raw, 0x01C7)
 
+DEFINE_NT_SYSCALL(NtUserBuildHwndList_raw, 0x101A)
 DEFINE_NT_SYSCALL(NtUserShowCaret_raw, 0x1022)
 DEFINE_NT_SYSCALL(NtUserCreateCaret_raw, 0x102D)
+DEFINE_NT_SYSCALL(NtUserGetAncestor_raw, 0x10A4)
 DEFINE_NT_SYSCALL(NtUserCloseClipboard_raw, 0x10BC)
 DEFINE_NT_SYSCALL(NtUserOpenClipboard_raw, 0x10BD)
 DEFINE_NT_SYSCALL(NtUserSetClipboardData_raw, 0x10BE)
@@ -89,20 +91,33 @@ DEFINE_NT_SYSCALL(NtUserEmptyClipboard_raw, 0x10E5)
 DEFINE_NT_SYSCALL(NtUserGetClipboardData_raw, 0x10E6)
 DEFINE_NT_SYSCALL(NtUserConvertMemHandle_raw, 0x10EA)
 DEFINE_NT_SYSCALL(NtUserProcessConnect_raw, 0x1100)
+DEFINE_NT_SYSCALL(NtUserGetProcessWindowStation_raw, 0x101F)
+DEFINE_NT_SYSCALL(NtUserGetThreadDesktop_raw, 0x107B)
+DEFINE_NT_SYSCALL(NtUserGetObjectInformation_raw, 0x1065)
+DEFINE_NT_SYSCALL(NtUserSetParent_raw, 0x1070)
 DEFINE_NT_SYSCALL(NtUserCreateWindowEx_raw, 0x110A)
 DEFINE_NT_SYSCALL(NtUserMessageCall_raw, 0x110D)
 DEFINE_NT_SYSCALL(NtUserShowWindow_raw, 0x110E)
 DEFINE_NT_SYSCALL(NtUserBeginPaint_raw, 0x1112)
 DEFINE_NT_SYSCALL(NtUserEndPaint_raw, 0x1113)
+DEFINE_NT_SYSCALL(NtUserPostMessage_raw, 0x100D)
 DEFINE_NT_SYSCALL(NtUserDefSetText_raw, 0x1119)
 DEFINE_NT_SYSCALL(NtUserGetClientRect_raw, 0x111E)
 DEFINE_NT_SYSCALL(NtUserFillRect_raw, 0x1120)
 DEFINE_NT_SYSCALL(NtUserCreateMenu_raw, 0x13CD)
+DEFINE_NT_SYSCALL(NtUserEnableWindow_raw, 0x140A)
+DEFINE_NT_SYSCALL(NtUserInitThreadCoreMessagingIocp2_raw, 0x1496)
+DEFINE_NT_SYSCALL(NtUserMsgWaitForMultipleObjectsEx_raw, 0x14CC)
+DEFINE_NT_SYSCALL(NtUserSetProgmanWindow_raw, 0x1564)
+DEFINE_NT_SYSCALL(NtUserSetShellWindowEx_raw, 0x1568)
 
+DEFINE_NT_SYSCALL(NtGdiStretchDIBitsInternal_raw, 0x1079)
+DEFINE_NT_SYSCALL(NtGdiGetDIBitsInternal_raw, 0x107D)
 DEFINE_NT_SYSCALL(NtGdiInit_raw, 0x1200)
 DEFINE_NT_SYSCALL(NtGdiCreateCompatibleDC_raw, 0x1203)
 DEFINE_NT_SYSCALL(NtGdiCreateSolidBrush_raw, 0x120B)
 DEFINE_NT_SYSCALL(NtGdiCreateCompatibleBmp_raw, 0x120D)
+DEFINE_NT_SYSCALL(NtGdiCreateDIBSection_raw, 0x120F)
 DEFINE_NT_SYSCALL(NtGdiSelectBitmap_raw, 0x1210)
 DEFINE_NT_SYSCALL(NtGdiSelectBrush_raw, 0x1211)
 DEFINE_NT_SYSCALL(NtGdiSetTextColor_raw, 0x1214)
@@ -111,6 +126,7 @@ DEFINE_NT_SYSCALL(NtGdiPatBlt_raw, 0x1217)
 DEFINE_NT_SYSCALL(NtGdiBitBlt_raw, 0x1218)
 DEFINE_NT_SYSCALL(NtGdiExtTextOutW_raw, 0x121C)
 DEFINE_NT_SYSCALL(NtGdiPolyPatBlt_raw, 0x121D)
+DEFINE_NT_SYSCALL(NtGdiGetGlyphOutline_raw, 0x12C7)
 
 static void write_msg(HANDLE h_out, const char* s) {
     uint64_t len = 0;
@@ -240,6 +256,30 @@ void GuiTestEntry(void* peb_arg) {
     }
     NtGdiInit_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
+    HANDLE station = NtUserGetProcessWindowStation_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    HANDLE desktop = NtUserGetThreadDesktop_raw(*(uint64_t*)(teb + 0x48),
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!station || !desktop || station == desktop ||
+        NtUserGetThreadDesktop_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
+        fail_test(h_out, "Invalid interactive desktop handles", 40);
+    }
+    uint16_t name[9] = {0xfeed};
+    ULONG needed = 0;
+    if (NtUserGetObjectInformation_raw(station, 2, (uint64_t)name, 14, (uint64_t)&needed,
+            0, 0, 0, 0, 0, 0, 0) || needed != 16 || name[0] != 0xfeed) {
+        fail_test(h_out, "UOI_NAME short buffer modified", 41);
+    }
+    const char* names[] = {"WinSta0", "Default"};
+    for (int j = 0; j < 2; ++j) {
+        name[8] = 0xfeed;
+        if (NtUserGetObjectInformation_raw(j ? desktop : station, 2, (uint64_t)name,
+                sizeof(name), (uint64_t)&needed, 0, 0, 0, 0, 0, 0, 0) != 1 ||
+            needed != 16 || name[8] != 0xfeed)
+            fail_test(h_out, "UOI_NAME result size mismatch", 42);
+        for (int k = 0; k < 8; ++k)
+            if (name[k] != names[j][k]) fail_test(h_out, "Wrong user object name", 43);
+    }
+
     uint64_t hmenu = NtUserCreateMenu_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     if (hmenu == 0) {
         fail_test(h_out, "NtUserCreateMenu failed", 26);
@@ -302,6 +342,48 @@ void GuiTestEntry(void* peb_arg) {
         fail_test(h_out, "NtUserCreateWindowEx child Button failed", 6);
     }
 
+    if (NtUserGetAncestor_raw(hwnd_btn, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != hwnd ||
+        NtUserGetAncestor_raw(hwnd_btn, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != hwnd) {
+        fail_test(h_out, "NtUserGetAncestor mismatch", 42);
+    }
+    if (NtUserEnableWindow_raw(hwnd_btn, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        NtUserEnableWindow_raw(hwnd_btn, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 1) {
+        fail_test(h_out, "NtUserEnableWindow toggle mismatch", 43);
+    }
+    uint64_t child_list[8] = {0};
+    uint32_t child_needed = 0;
+    if ((NTSTATUS)NtUserBuildHwndList_raw(0, hwnd, 1, 0, 0, 8, (uint64_t)child_list,
+        (uint64_t)&child_needed, 0, 0, 0, 0) != 0 ||
+        child_needed != 2 || child_list[0] != hwnd_btn || child_list[1] != 1) {
+        fail_test(h_out, "NtUserBuildHwndList child enumeration mismatch", 44);
+    }
+    uint32_t cm_mode = 99;
+    HANDLE cm_iocp = NtUserInitThreadCoreMessagingIocp2_raw(0, (uint64_t)&cm_mode,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!cm_iocp || cm_mode != 0) {
+        fail_test(h_out, "NtUserInitThreadCoreMessagingIocp2 failed", 45);
+    }
+    NtClose_raw(cm_iocp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if ((uint32_t)NtUserMsgWaitForMultipleObjectsEx_raw(0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0) != 0x00000102u) {
+        fail_test(h_out, "NtUserMsgWaitForMultipleObjectsEx zero-timeout mismatch", 46);
+    }
+    NtUserPostMessage_raw(hwnd, 0x000Fu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if ((uint32_t)NtUserMsgWaitForMultipleObjectsEx_raw(0, 0, 0, 0x0008u, 0,
+        0, 0, 0, 0, 0, 0, 0) != 0x00000102u ||
+        (uint32_t)NtUserMsgWaitForMultipleObjectsEx_raw(0, 0, 0, 0x0020u, 0,
+        0, 0, 0, 0, 0, 0, 0) != 0u) {
+        fail_test(h_out, "NtUserMsgWaitForMultipleObjectsEx wake_mask mismatch", 47);
+    }
+    if (NtUserSetParent_raw(hwnd_btn, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != hwnd ||
+        NtUserSetParent_raw(hwnd_btn, hwnd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0x10000ULL) {
+        fail_test(h_out, "NtUserSetParent roundtrip mismatch", 48);
+    }
+    if (NtUserSetProgmanWindow_raw(hwnd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 1 ||
+        NtUserSetShellWindowEx_raw(hwnd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 1) {
+        fail_test(h_out, "NtUserSetProgmanWindow/SetShellWindowEx failed", 49);
+    }
+
     NtUserShowWindow_raw(hwnd, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     uint8_t ps[72];
@@ -332,6 +414,43 @@ void GuiTestEntry(void* peb_arg) {
     NtGdiSetBkMode_raw(hdc, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     NtGdiSetTextColor_raw(hdc, 0x00202020u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     NtGdiExtTextOutW_raw(hdc, 24, 100, 0, 0, (uint64_t)wmsg, 11, 0, 0, 0, 0, 0);
+
+    uint8_t dib_bmi[40] = {0};
+    *(uint32_t*)(dib_bmi + 0) = 40;
+    *(int32_t*)(dib_bmi + 4) = 8;
+    *(int32_t*)(dib_bmi + 8) = -8;
+    *(uint16_t*)(dib_bmi + 12) = 1;
+    *(uint16_t*)(dib_bmi + 14) = 32;
+    uint64_t dib_bits = 0;
+    uint64_t dib_bmp = NtGdiCreateDIBSection_raw(hdc, 0, 0, (uint64_t)dib_bmi, 0, 0, 0, 0,
+        (uint64_t)&dib_bits, 0, 0, 0);
+    if (!dib_bmp || !dib_bits) {
+        fail_test(h_out, "NtGdiCreateDIBSection failed", 50);
+    }
+    uint64_t dib_dc = NtGdiCreateCompatibleDC_raw(hdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtGdiSelectBitmap_raw(dib_dc, dib_bmp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtGdiSelectBrush_raw(dib_dc, hbr_grn, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtGdiPatBlt_raw(dib_dc, 0, 0, 8, 8, 0x00F00021u, 0, 0, 0, 0, 0, 0);
+    uint8_t q_bmi[40] = {0};
+    *(uint32_t*)(q_bmi + 0) = 40;
+    if (NtGdiGetDIBitsInternal_raw(dib_dc, dib_bmp, 0, 8, 0, (uint64_t)q_bmi, 0, 0, 40, 0, 0, 0) != 1 ||
+        *(int32_t*)(q_bmi + 4) != 8 || *(uint16_t*)(q_bmi + 14) != 32) {
+        fail_test(h_out, "NtGdiGetDIBitsInternal header query mismatch", 51);
+    }
+    uint32_t readback[64] = {0};
+    if (NtGdiGetDIBitsInternal_raw(dib_dc, dib_bmp, 0, 8, (uint64_t)readback, (uint64_t)dib_bmi,
+        0, sizeof(readback), 40, 0, 0, 0) != 8 || readback[0] != 0xFF10B050u) {
+        fail_test(h_out, "NtGdiGetDIBitsInternal pixel readback mismatch", 52);
+    }
+    if (NtGdiStretchDIBitsInternal_raw(hdc, 310, 20, 16, 16, 0, 0, 8, 8,
+        (uint64_t)readback, (uint64_t)dib_bmi, 0) != 8) {
+        fail_test(h_out, "NtGdiStretchDIBitsInternal mismatch", 53);
+    }
+    uint8_t gm[20] = {0};
+    if (NtGdiGetGlyphOutline_raw(hdc, 'A', 0, (uint64_t)gm, 0, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        *(uint32_t*)(gm + 0) == 0 || *(uint32_t*)(gm + 4) == 0) {
+        fail_test(h_out, "NtGdiGetGlyphOutline metrics mismatch", 54);
+    }
 
     NtUserEndPaint_raw(hwnd, (uint64_t)ps, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
