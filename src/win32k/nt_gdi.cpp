@@ -805,6 +805,26 @@ NTSTATUS sys_NtGdiOpenDCW(TrapFrame& tf) {
 NTSTATUS sys_NtGdiCombineRgn(TrapFrame& /*tf*/) { return 2; }
 NTSTATUS sys_NtGdiExtSelectClipRgn(TrapFrame& /*tf*/) { return 2; }
 
+NTSTATUS sys_NtGdiGetRandomRgn(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    auto* rgn = Win32kState::instance().get_gdi_object(arg_at(tf, 1));
+    int code = static_cast<int>(arg_at(tf, 2));
+    if (code == 4 && rgn) {
+        int w = dc ? dc->width : 640;
+        int h = dc ? dc->height : 480;
+        if (dc && dc->hwnd) {
+            if (auto* win = Win32kState::instance().get_window(dc->hwnd)) {
+                w = win->w;
+                h = win->h;
+            }
+        }
+        rgn->width = w;
+        rgn->height = h;
+        return 1;
+    }
+    return 0;
+}
+
 NTSTATUS sys_NtGdiGetClipBox(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
@@ -939,6 +959,8 @@ REGISTER_NT_SYSCALL(NtGdiSetDIBitsToDeviceInternal, 0x1025, sys_NtGdiSetDIBitsTo
 REGISTER_NT_SYSCALL(NtGdiExtSelectClipRgn, 0x1027, sys_NtGdiExtSelectClipRgn);
 REGISTER_NT_SYSCALL(NtGdiGetDCObject, 0x1030, sys_NtGdiGetDCObject);
 REGISTER_NT_SYSCALL(NtGdiGetClipBox, 0x1039, sys_NtGdiGetClipBox);
+REGISTER_NT_SYSCALL(NtGdiGetAppClipBox, 0x103E, sys_NtGdiGetClipBox);
+REGISTER_NT_SYSCALL(NtGdiGetRandomRgn, 0x1026, sys_NtGdiGetRandomRgn);
 REGISTER_NT_SYSCALL(NtGdiGetDCDword, 0x103A, sys_NtGdiGetDCDword);
 REGISTER_NT_SYSCALL(NtGdiGetTextCharsetInfo, 0x1048, sys_NtGdiGetTextCharsetInfo);
 REGISTER_NT_SYSCALL(NtGdiExtGetObjectW, 0x104D, sys_NtGdiExtGetObjectW);

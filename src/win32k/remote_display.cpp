@@ -168,7 +168,7 @@ const char* kViewerHtml = R"HTML(<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>winDroid Headless Remote Desktop (Windows 11 ARM64)</title>
+<title>winDroid Framebuffer</title>
 <style>
   :root { color-scheme: dark; }
   body {
@@ -199,7 +199,7 @@ const char* kViewerHtml = R"HTML(<!doctype html>
 </head>
 <body>
 <header>
-  <div><strong>winDroid v0.7.0</strong> · Windows 11 ARM64 Interactive Remote Desktop</div>
+  <div><strong>winDroid</strong> · Win32k Remote Framebuffer</div>
   <div id="gpu" class="badge">Connecting...</div>
 </header>
 <div class="stage" tabindex="0" id="stage">
@@ -374,27 +374,18 @@ static bool get_top_window_outer_rect(Win32Window& win,
     int& out_banner_pad) {
     if (win.parent != 0 || !win.visible) return false;
     out_banner_pad = 0;
-    if (win.class_name == "#32770") {
-        for (uint64_t ch_id : Win32kState::instance().window_order()) {
-            const auto* ch = Win32kState::instance().get_window(ch_id);
-            if (ch && ch->parent == win.hwnd && ch->menu_or_id == 13095 && !ch->visible && ch->y < 50) {
-                out_banner_pad = 82;
-                break;
-            }
-        }
-    }
     const auto* top_menu = (win.hmenu != 0) ? Win32kState::instance().get_menu(win.hmenu) : nullptr;
     bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
     bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
     out_title_h = has_caption ? 34 : 0;
     out_menu_h = has_menubar ? 28 : 0;
     out_w = std::max(120, win.w);
-    out_h = out_title_h + out_menu_h + std::max(60, win.h + out_banner_pad);
+    out_h = out_title_h + out_menu_h + std::max(60, win.h);
     out_x = win.x;
     out_y = win.y;
     if (win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
         out_x = std::max(24, (fw - out_w) / 2);
-        out_y = std::max(24, ((fh - 44) - out_h) / 2);
+        out_y = std::max(24, (fh - out_h) / 2);
     }
     return true;
 }
@@ -830,7 +821,7 @@ void RemoteDisplayServer::handle_move_window(int x0, int y0, int x1, int y1) {
 
         if (title_h > 0 && x0 >= ox && x0 < ox + ow && y0 >= oy && y0 < oy + title_h) {
             int nx = std::clamp(ox + (x1 - x0), 4, std::max(4, fw - ow - 4));
-            int ny = std::clamp(oy + (y1 - y0), 4, std::max(4, fh - 48 - title_h));
+            int ny = std::clamp(oy + (y1 - y0), 4, std::max(4, fh - title_h - 4));
             if (nx <= 48 && ny <= 48) nx = 49;
             win->x = nx;
             win->y = ny;

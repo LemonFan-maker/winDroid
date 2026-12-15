@@ -20,13 +20,6 @@
 
 namespace ntkernel {
 namespace {
-inline uint32_t pack_rgb(int r, int g, int b) {
-    return 0xFF000000u |
-        (static_cast<uint32_t>(std::clamp(r, 0, 255)) << 16) |
-            (static_cast<uint32_t>(std::clamp(g, 0, 255)) << 8) |
-        static_cast<uint32_t>(std::clamp(b, 0, 255));
-}
-
 inline void blend_px(uint32_t* fb, int fw, int fh, int x, int y, uint32_t argb) {
     if (x < 0 || y < 0 || x >= fw || y >= fh) return;
     uint32_t a = (argb >> 24) & 0xFFu;
@@ -69,88 +62,12 @@ void fill_rect_alpha(uint32_t* fb, int fw, int fh, int rx, int ry, int rw, int r
     }
 }
 
-inline float sd_round_rect(float px, float py, float rx, float ry, float rw, float rh, float rad) {
-    float cx = rx + rw * 0.5f;
-    float cy = ry + rh * 0.5f;
-    float hx = rw * 0.5f - rad;
-    float hy = rh * 0.5f - rad;
-    float dx = std::fabs(px - cx) - hx;
-    float dy = std::fabs(py - cy) - hy;
-    float out_d = std::hypot(std::max(dx, 0.0f), std::max(dy, 0.0f));
-    float in_d = std::min(std::max(dx, dy), 0.0f);
-    return out_d + in_d - rad;
-}
-
-void draw_rounded_shadow(uint32_t* fb, int fw, int fh,
-    int rx, int ry, int rw, int rh, float radius, int spread, int max_alpha) {
-    constexpr float kOffsetY = 6.0f;
-    int x0 = std::max(0, rx - spread);
-    int y0 = std::max(0, ry - spread + static_cast<int>(kOffsetY));
-    int x1 = std::min(fw, rx + rw + spread);
-    int y1 = std::min(fh, ry + rh + spread + static_cast<int>(kOffsetY) + 2);
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            if (x >= rx + 8 && x < rx + rw - 8 && y >= ry + 8 && y < ry + rh - 8) continue;
-            float d = std::max(0.0f,
-                sd_round_rect(x + 0.5f, y + 0.5f - kOffsetY,
-                static_cast<float>(rx), static_cast<float>(ry),
-                static_cast<float>(rw), static_cast<float>(rh), radius));
-            if (d < static_cast<float>(spread)) {
-                float t = 1.0f - d / static_cast<float>(spread);
-                int a = static_cast<int>(std::lround(max_alpha * t * t));
-                if (a > 0) {
-                    blend_px(fb, fw, fh, x, y, (static_cast<uint32_t>(a) << 24));
-                }
-            }
-        }
-    }
-}
-
-void fill_round_rect_aa(uint32_t* fb, int fw, int fh,
-    int rx, int ry, int rw, int rh, float radius,
-    uint32_t fill_argb, uint32_t border_argb, float border_w = 1.0f) {
-    int x0 = std::max(0, rx - 1);
-    int y0 = std::max(0, ry - 1);
-    int x1 = std::min(fw, rx + rw + 1);
-    int y1 = std::min(fh, ry + rh + 1);
-    uint32_t fill_a = (fill_argb >> 24) & 0xFFu;
-    uint32_t border_a = (border_argb >> 24) & 0xFFu;
-
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            float d = sd_round_rect(x + 0.5f, y + 0.5f,
-                static_cast<float>(rx), static_cast<float>(ry),
-                static_cast<float>(rw), static_cast<float>(rh), radius);
-            if (d < 0.5f) {
-                float outer_cov = std::clamp(0.5f - d, 0.0f, 1.0f);
-                if (border_w > 0.0f && border_a > 0 && d > -border_w - 0.5f) {
-                    float inner_cov = std::clamp(-border_w + 0.5f - d, 0.0f, 1.0f);
-                    if (inner_cov > 0.0f && fill_a > 0) {
-                        uint32_t fa = static_cast<uint32_t>(std::lround(fill_a * inner_cov));
-                        blend_px(fb, fw, fh, x, y, (fa << 24) | (fill_argb & 0x00FFFFFFu));
-                    }
-                    float b_cov = std::max(0.0f, outer_cov - inner_cov);
-                    if (b_cov > 0.0f) {
-                        uint32_t ba = static_cast<uint32_t>(std::lround(border_a * b_cov));
-                        blend_px(fb, fw, fh, x, y, (ba << 24) | (border_argb & 0x00FFFFFFu));
-                    }
-                } else if (fill_a > 0) {
-                    uint32_t fa = static_cast<uint32_t>(std::lround(fill_a * outer_cov));
-                    blend_px(fb, fw, fh, x, y, (fa << 24) | (fill_argb & 0x00FFFFFFu));
-                }
-            }
-        }
-    }
-}
-
-void blit_rgba_image(uint32_t* fb, int fw, int fh, int dx, int dy, const RgbaImage& img) {
-    if (img.width <= 0 || img.height <= 0) return;
-    for (int y = 0; y < img.height; ++y) {
-        const uint32_t* srow = img.pixels.data() + static_cast<size_t>(y) * img.width;
-        for (int x = 0; x < img.width; ++x) {
-            blend_px(fb, fw, fh, dx + x, dy + y, srow[x]);
-        }
-    }
+void draw_rect_border(uint32_t* fb, int fw, int fh, int rx, int ry, int rw, int rh, uint32_t argb) {
+    if (rw <= 0 || rh <= 0) return;
+    fill_rect_alpha(fb, fw, fh, rx, ry, rw, 1, argb);
+    fill_rect_alpha(fb, fw, fh, rx, ry + rh - 1, rw, 1, argb);
+    fill_rect_alpha(fb, fw, fh, rx, ry, 1, rh, argb);
+    fill_rect_alpha(fb, fw, fh, rx + rw - 1, ry, 1, rh, argb);
 }
 
 std::string strip_menu_mnemonic(const std::string& s) {
@@ -189,31 +106,6 @@ std::vector<std::string> split_text_lines(const std::string& s) {
     }
     lines.push_back(cur);
     return lines;
-}
-
-std::string reg_value_to_utf8(const RegistryValue& rv) {
-    if ((rv.type == 1 || rv.type == 2) && rv.data.size() >= 2) {
-        size_t chars = rv.data.size() / 2;
-        UNICODE_STRING us{};
-        us.Length = static_cast<USHORT>(chars * 2);
-        us.MaximumLength = us.Length;
-        us.Buffer = reinterpret_cast<uint64_t>(rv.data.data());
-        std::string s = NtVfs::utf16_to_utf8(us);
-        while (!s.empty() && s.back() == '\0') s.pop_back();
-        return s;
-    }
-    return {};
-}
-
-std::string strip_mui_placeholders(std::string s) {
-    for (const char* tok : {"%1", "%2", "%3"}) {
-        size_t pos = 0;
-        while ((pos = s.find(tok, pos)) != std::string::npos) {
-            s.erase(pos, 2);
-        }
-    }
-    while (!s.empty() && s.back() == ' ') s.pop_back();
-    return s;
 }
 }
 
@@ -349,7 +241,7 @@ void Win32kState::ensure_initialized() {
     sm[7] = 3; sm[8] = 3; sm[9] = 17; sm[10] = 17;
     sm[11] = 32; sm[12] = 32; sm[13] = 32; sm[14] = 32; sm[15] = 20;
     sm[16] = static_cast<int32_t>(fb_width_);
-    sm[17] = static_cast<int32_t>(fb_height_ - 40);
+    sm[17] = static_cast<int32_t>(fb_height_);
     sm[20] = 17; sm[21] = 17; sm[28] = 136; sm[29] = 39;
     sm[30] = 36; sm[31] = 22; sm[32] = 4; sm[33] = 4;
     sm[34] = 136; sm[35] = 39; sm[36] = 4; sm[37] = 4;
@@ -380,7 +272,7 @@ void Win32kState::ensure_initialized() {
     uint64_t hmon = 0x10001ULL;
     uint32_t mon_flags = 1;
     int32_t rc_mon[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_)};
-    int32_t rc_work[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_ - 40)};
+    int32_t rc_work[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_)};
     uint16_t dpi = 96;
     std::memcpy(mon + 0x00, &hmon, 8);
     std::memcpy(mon + 0x18, &mon_flags, 4);
@@ -516,9 +408,8 @@ void Win32kState::ensure_initialized() {
         }
     }
 
-    fb_.assign(static_cast<size_t>(fb_width_) * fb_height_, 0xFF0E213Bu);
+    fb_.assign(static_cast<size_t>(fb_width_) * fb_height_, 0xFF1E1E1Eu);
     PanthorDrmBackend::instance().allocate_scanout_bo(fb_width_, fb_height_);
-    load_branding_assets();
     FontEngine::instance().init(NtVfs::instance().root(), custom_font_);
 
     std::fprintf(stderr,
@@ -527,82 +418,6 @@ void Win32kState::ensure_initialized() {
         static_cast<unsigned long long>(handle_table_addr_),
         static_cast<unsigned long long>(disp_info_addr_),
         fb_width_, fb_height_);
-}
-
-void Win32kState::load_branding_assets() {
-    if (branding_loaded_) return;
-    branding_loaded_ = true;
-
-    branding_tokens_["%MICROSOFT_COMPANYNAME%"] = "Microsoft";
-    branding_tokens_["%WINDOWS_GENERIC%"] = "Windows";
-    branding_tokens_["%WINDOWS_SHORT%"] = "Windows 11";
-    branding_tokens_["%WINDOWS_LONG%"] = "Windows 11";
-    branding_tokens_["%WINDOWS_COPYRIGHT%"] = "Copyright (c) Microsoft Corporation.";
-
-    std::string basebrd_path;
-    if (NtVfs::instance().resolve_nt_path("C:\\Windows\\Branding\\Basebrd\\basebrd.dll", basebrd_path)) {
-        std::vector<uint8_t> png_bytes;
-        if (extract_pe_resource(basebrd_path, "IMAGE", 0, 123, png_bytes)) {
-            if (decode_png_rgba(png_bytes.data(), png_bytes.size(), banner_logo_)) {
-                std::fprintf(stderr,
-                    "[ntkernel][WIN32K] Loaded Windows branding logo from basebrd.dll (%dx%d RGBA)\n",
-                    banner_logo_.width, banner_logo_.height);
-            }
-        }
-    }
-
-    std::string edition_id;
-    uint32_t hive_id = 0, key_cell = 0;
-    if (RegistryManager::instance().open_key(
-        0, 0, "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion",
-        hive_id, key_cell)) {
-        RegistryValue rv{};
-        if (RegistryManager::instance().query_value(hive_id, key_cell, "EditionID", rv)) {
-            edition_id = reg_value_to_utf8(rv);
-        }
-    }
-
-    std::string mui_path;
-    if (NtVfs::instance().resolve_nt_path("C:\\Windows\\Branding\\Basebrd\\zh-CN\\basebrd.dll.mui", mui_path) ||
-        NtVfs::instance().resolve_nt_path("C:\\Windows\\Branding\\Basebrd\\en-US\\basebrd.dll.mui", mui_path)) {
-        std::unordered_map<uint32_t, std::string> strs;
-        if (extract_pe_string_table(mui_path, strs)) {
-            if (strs.count(14)) branding_tokens_["%WINDOWS_COPYRIGHT%"] = strs[14];
-            if (strs.count(15)) branding_tokens_["%MICROSOFT_COMPANYNAME%"] = strs[15];
-            if (strs.count(12)) branding_tokens_["%WINDOWS_GENERIC%"] = strip_mui_placeholders(strs[12]);
-            if (strs.count(13)) branding_tokens_["%WINDOWS_SHORT%"] = strip_mui_placeholders(strs[13]);
-
-            uint32_t long_id = 332;
-            if (edition_id.find("Enterprise") != std::string::npos) long_id = 314;
-            else if (edition_id == "Core" || edition_id.find("Home") != std::string::npos) long_id = 272;
-
-            if (strs.count(long_id)) {
-                branding_tokens_["%WINDOWS_LONG%"] = strip_mui_placeholders(strs[long_id]);
-            } else if (strs.count(332)) {
-                branding_tokens_["%WINDOWS_LONG%"] = strip_mui_placeholders(strs[332]);
-            }
-        }
-    }
-}
-
-std::string Win32kState::expand_branding_tokens(const std::string& text) {
-    if (text.find('%') == std::string::npos) return text;
-    if (!branding_loaded_) load_branding_assets();
-    if (text.rfind("%WINDOWS_COPYRIGHT%", 0) == 0) {
-        return branding_tokens_["%WINDOWS_COPYRIGHT%"];
-    }
-    if (text.rfind("%MICROSOFT_COMPANYNAME% %WINDOWS_GENERIC%", 0) == 0) {
-        return branding_tokens_["%MICROSOFT_COMPANYNAME%"] + " " + branding_tokens_["%WINDOWS_GENERIC%"];
-    }
-    std::string out = text;
-    for (const auto& [tok, val] : branding_tokens_) {
-        size_t pos = 0;
-        while ((pos = out.find(tok, pos)) != std::string::npos) {
-            out.replace(pos, tok.size(), val);
-            pos += val.size();
-        }
-    }
-    return out;
 }
 
 void Win32kState::fill_shared_info(void* shared_info_buf, size_t len) {
@@ -821,7 +636,7 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
 
     Win32Window w = spec;
     w.hwnd = hwnd;
-    w.title = expand_branding_tokens(spec.title);
+    w.title = spec.title;
 
     if (const auto* reg_cls = find_window_class(w.class_name)) {
         w.class_name = reg_cls->class_name;
@@ -1004,51 +819,18 @@ void Win32kState::composite_desktop() {
 
     const int fw = static_cast<int>(fb_width_);
     const int fh = static_cast<int>(fb_height_);
-    const int work_h = fh - 44;
     if (fb_.size() != static_cast<size_t>(fw) * fh) {
-        fb_.assign(static_cast<size_t>(fw) * fh, 0xFF0E213Bu);
+        fb_.assign(static_cast<size_t>(fw) * fh, 0xFF1E1E1Eu);
+    } else {
+        std::fill(fb_.begin(), fb_.end(), 0xFF1E1E1Eu);
     }
     uint32_t* fb = fb_.data();
 
-    for (int y = 0; y < fh; ++y) {
-        float ny = static_cast<float>(y) / static_cast<float>(fh);
-        uint32_t* row = fb + static_cast<size_t>(y) * fw;
-        for (int x = 0; x < fw; ++x) {
-            float nx = static_cast<float>(x) / static_cast<float>(fw);
-            float dx1 = nx - 0.56f, dy1 = ny - 0.44f;
-            float g1 = std::exp(-(dx1 * dx1 * 5.2f + dy1 * dy1 * 6.5f));
-            float dx2 = nx - 0.36f, dy2 = ny - 0.62f;
-            float g2 = std::exp(-(dx2 * dx2 * 7.5f + dy2 * dy2 * 7.5f));
-
-            float r = 10.0f + 16.0f * (1.0f - ny) + 28.0f * g1 + 18.0f * g2;
-            float g = 26.0f + 36.0f * (1.0f - ny * 0.6f) + 92.0f * g1 + 54.0f * g2;
-            float b = 56.0f + 58.0f * (1.0f - ny * 0.4f) + 158.0f * g1 + 115.0f * g2;
-            row[x] = pack_rgb(static_cast<int>(r), static_cast<int>(g), static_cast<int>(b));
-        }
-    }
-
-    std::string active_app_title;
     for (uint64_t top_hwnd : window_order_) {
         auto tit = windows_.find(top_hwnd);
         if (tit == windows_.end()) continue;
         const Win32Window& win = tit->second;
         if (win.parent != 0 || !win.visible) continue;
-        active_app_title = win.title;
-
-        int banner_pad = 0;
-        bool draw_about_banner = false;
-        if (win.class_name == "#32770" && banner_logo_.width > 0) {
-            for (uint64_t ch_id : window_order_) {
-                const auto* ch = get_window(ch_id);
-                if (ch && ch->parent == win.hwnd && ch->menu_or_id == 13095) {
-                    if (!ch->visible && ch->y < 50) {
-                        banner_pad = 82;
-                        draw_about_banner = true;
-                    }
-                    break;
-                }
-            }
-        }
 
         const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
         const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
@@ -1056,7 +838,7 @@ void Win32kState::composite_desktop() {
         const int title_h = has_caption ? 34 : 0;
         const int menu_h = has_menubar ? 28 : 0;
         const int client_w = std::max(120, win.w);
-        const int client_h = std::max(60, win.h + banner_pad);
+        const int client_h = std::max(60, win.h);
         const int outer_w = client_w;
         const int outer_h = title_h + menu_h + client_h;
 
@@ -1064,67 +846,48 @@ void Win32kState::composite_desktop() {
         int outer_y = win.y;
         if (win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
             outer_x = std::max(24, (fw - outer_w) / 2);
-            outer_y = std::max(24, (work_h - outer_h) / 2);
+            outer_y = std::max(24, (fh - outer_h) / 2);
         }
 
-        draw_rounded_shadow(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 8.0f, 24, 120);
-        fill_round_rect_aa(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 8.0f,
-            0xFFF5F5F5u, 0x55000000u, 1.0f);
+        fill_rect_alpha(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 0xFFF0F0F0u);
+        draw_rect_border(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 0xFF404040u);
 
         if (has_caption) {
-            fill_round_rect_aa(fb, fw, fh, outer_x + 1, outer_y + 1, outer_w - 2, title_h + 6, 7.0f,
-                0xFFEFEFEFu, 0x00000000u, 0.0f);
-            fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h, outer_w - 2, 10, 0xFFF5F5F5u);
-            fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h - 1, outer_w - 2, 1, 0xFFE3E3E3u);
-
-            int title_tx = outer_x + 16;
-            if (win.class_name != "#32770") {
-                int ix = outer_x + 12;
-                int iy = outer_y + 9;
-                fill_round_rect_aa(fb, fw, fh, ix, iy, 16, 16, 3.0f, 0xFF0078D4u, 0xFF005A9Eu, 1.0f);
-                fill_rect_alpha(fb, fw, fh, ix + 3, iy + 4, 10, 2, 0xFFFFFFFFu);
-                fill_rect_alpha(fb, fw, fh, ix + 3, iy + 8, 10, 2, 0xCCFFFFFFu);
-                fill_rect_alpha(fb, fw, fh, ix + 3, iy + 12, 7, 2, 0xAAFFFFFFu);
-                title_tx = outer_x + 34;
-            }
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + 1, outer_w - 2, title_h - 1, 0xFFDCDCDCu);
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h - 1, outer_w - 2, 1, 0xFFA0A0A0u);
 
             if (!win.title.empty()) {
                 FontEngine::instance().draw_text_line(
-                    fb, fw, fh, title_tx, outer_y + 9, win.title, 14, 0xFF1A1A1Au);
+                    fb, fw, fh, outer_x + 10, outer_y + 9, win.title, 14, 0xFF000000u);
             }
 
             int btn_right = outer_x + outer_w - 24;
             int btn_cy = outer_y + title_h / 2;
             for (int i = -4; i <= 4; ++i) {
-                blend_px(fb, fw, fh, btn_right + i, btn_cy + i, 0xDD1F1F1Fu);
-                blend_px(fb, fw, fh, btn_right + i, btn_cy - i, 0xDD1F1F1Fu);
-                blend_px(fb, fw, fh, btn_right + i + 1, btn_cy + i, 0x551F1F1Fu);
-                blend_px(fb, fw, fh, btn_right + i + 1, btn_cy - i, 0x551F1F1Fu);
+                blend_px(fb, fw, fh, btn_right + i, btn_cy + i, 0xFF000000u);
+                blend_px(fb, fw, fh, btn_right + i, btn_cy - i, 0xFF000000u);
             }
 
             if (win.style & 0x00010000u) {
                 int mx = btn_right - 46;
-                fill_rect_alpha(fb, fw, fh, mx - 5, btn_cy - 5, 10, 1, 0xCC1F1F1Fu);
-                fill_rect_alpha(fb, fw, fh, mx - 5, btn_cy + 4, 10, 1, 0xCC1F1F1Fu);
-                fill_rect_alpha(fb, fw, fh, mx - 5, btn_cy - 5, 1, 10, 0xCC1F1F1Fu);
-                fill_rect_alpha(fb, fw, fh, mx + 4, btn_cy - 5, 1, 10, 0xCC1F1F1Fu);
+                draw_rect_border(fb, fw, fh, mx - 5, btn_cy - 5, 10, 10, 0xFF000000u);
             }
             if (win.style & 0x00020000u) {
                 int nx = btn_right - 92;
-                fill_rect_alpha(fb, fw, fh, nx - 5, btn_cy, 10, 1, 0xCC1F1F1Fu);
+                fill_rect_alpha(fb, fw, fh, nx - 5, btn_cy, 10, 1, 0xFF000000u);
             }
         }
 
         if (has_menubar) {
             int my = outer_y + title_h;
-            fill_rect_alpha(fb, fw, fh, outer_x + 1, my, outer_w - 2, menu_h, 0xFFF8F9FAu);
-            fill_rect_alpha(fb, fw, fh, outer_x + 1, my + menu_h - 1, outer_w - 2, 1, 0xFFE1E4E8u);
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, my, outer_w - 2, menu_h, 0xFFF0F0F0u);
+            fill_rect_alpha(fb, fw, fh, outer_x + 1, my + menu_h - 1, outer_w - 2, 1, 0xFFC0C0C0u);
 
             int mx = outer_x + 12;
             for (size_t mi = 0; mi < top_menu->items.size(); ++mi) {
                 const auto& item = top_menu->items[mi];
                 if ((item.f_type & 0x0800u) != 0) {
-                    fill_rect_alpha(fb, fw, fh, mx + 4, my + 6, 1, menu_h - 12, 0xFFD0D5DDu);
+                    fill_rect_alpha(fb, fw, fh, mx + 4, my + 6, 1, menu_h - 12, 0xFFA0A0A0u);
                     mx += 10;
                     continue;
                 }
@@ -1137,13 +900,10 @@ void Win32kState::composite_desktop() {
                     menu_popup_.owner_hwnd == win.hwnd &&
                     menu_popup_.top_index == static_cast<int32_t>(mi));
                 if (is_open_tab) {
-                    fill_round_rect_aa(fb, fw, fh, mx, my + 3, item_w, menu_h - 6, 4.0f,
-                        0xFFDCEBFAu, 0xFF99C8F2u, 1.0f);
-                } else if (mi == 0 && menu_popup_.sub_hmenu == 0) {
-                    fill_round_rect_aa(fb, fw, fh, mx, my + 3, item_w, menu_h - 7, 4.0f,
-                        0xFFEFF4F9u, 0x00000000u, 0.0f);
+                    fill_rect_alpha(fb, fw, fh, mx, my + 2, item_w, menu_h - 4, 0xFFCDE2F7u);
+                    draw_rect_border(fb, fw, fh, mx, my + 2, item_w, menu_h - 4, 0xFF808080u);
                 }
-                uint32_t tc = ((item.f_state & 0x3u) != 0) ? 0xFF9CA3AFu : 0xFF1F2937u;
+                uint32_t tc = ((item.f_state & 0x3u) != 0) ? 0xFF808080u : 0xFF000000u;
                 FontEngine::instance().draw_text_line(
                     fb, fw, fh, mx + 9, my + 6, label, 13, tc);
                 mx += item_w + 4;
@@ -1167,26 +927,14 @@ void Win32kState::composite_desktop() {
             }
         }
 
-        if (draw_about_banner) {
-            int logo_x = client_x + (client_w - banner_logo_.width) / 2;
-            int logo_y = client_y + 12;
-            blit_rgba_image(fb, fw, fh, logo_x, logo_y, banner_logo_);
-
-            int sep_x = client_x + 20;
-            int sep_y = client_y + 12 + banner_logo_.height + 10;
-            int sep_w = client_w - 40;
-            fill_rect_alpha(fb, fw, fh, sep_x, sep_y, sep_w, 1, 0xFFD6D6D6u);
-            fill_rect_alpha(fb, fw, fh, sep_x, sep_y + 1, sep_w, 1, 0xFFFFFFFFu);
-        }
-
-        auto draw_children = [&](auto&& self, uint64_t parent_hwnd, int ox, int oy, int pad, int depth) -> void {
+        auto draw_children = [&](auto&& self, uint64_t parent_hwnd, int ox, int oy, int depth) -> void {
             if (depth > 8) return;
             for (uint64_t ch_hwnd : window_order_) {
                 const auto* ch = get_window(ch_hwnd);
                 if (!ch || ch->parent != parent_hwnd || !ch->visible) continue;
 
                 int cx = ox + ch->x;
-                int cy = oy + ch->y + pad;
+                int cy = oy + ch->y;
                 int cw = ch->w;
                 int ch_h = ch->h;
                 if (ch->x + cw <= 0 || ch->y + ch_h <= 0 || cw <= 0 || ch_h <= 0) continue;
@@ -1207,236 +955,192 @@ void Win32kState::composite_desktop() {
                     }
                 }
 
-                if (has_painted && ch->wnd_proc > 0x10000ULL) {
-                    self(self, ch->hwnd, cx, cy, 0, depth + 1);
+                // guest wndproc owns its own pixels; never fake-paint over it
+                if (ch->wnd_proc > 0x10000ULL) {
+                    if (!has_painted && ((ch->style & 0x00800000u) || (ch->ex_style & 0x00000200u))) {
+                        int bw = std::min(cw, std::max(0, client_x + client_w - cx));
+                        int bh = std::min(ch_h, std::max(0, client_y + client_h - cy));
+                        draw_rect_border(fb, fw, fh, cx, cy, bw, bh, 0xFFA0A0A0u);
+                    }
+                    self(self, ch->hwnd, cx, cy, depth + 1);
                     continue;
                 }
 
-            if (cls_lo == "static") {
-                uint32_t st_type = ch->style & 0x1Fu;
-                if (st_type == 0x10u) {
-                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, 1, 0xFFD6D6D6u);
-                    fill_rect_alpha(fb, fw, fh, cx, cy + 1, cw, 1, 0xFFFFFFFFu);
-                } else if (st_type != 0x03u && st_type != 0x0Eu && !ch->title.empty()) {
-                    if (st_type == 0x0Cu || ch_h <= 24) {
-                        FontEngine::instance().draw_text_line(
-                            fb, fw, fh, cx, cy + 1, ch->title, 14, 0xFF1A1A1Au);
-                    } else {
-                        FontEngine::instance().draw_text_wrapped(
-                            fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF1A1A1Au, false);
+                if (cls_lo == "static") {
+                    uint32_t st_type = ch->style & 0x1Fu;
+                    if (st_type == 0x10u) {
+                        fill_rect_alpha(fb, fw, fh, cx, cy, cw, 1, 0xFFA0A0A0u);
+                    } else if (st_type != 0x03u && st_type != 0x0Eu && !ch->title.empty()) {
+                        if (st_type == 0x0Cu || ch_h <= 24) {
+                            FontEngine::instance().draw_text_line(
+                                fb, fw, fh, cx, cy + 1, ch->title, 14, 0xFF000000u);
+                        } else {
+                            FontEngine::instance().draw_text_wrapped(
+                                fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF000000u, false);
+                        }
                     }
-                }
-            } else if (cls_lo == "syslink") {
-                if (!ch->title.empty()) {
-                    FontEngine::instance().draw_text_wrapped(
-                        fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF1A1A1Au, true, 0xFF0067C0u);
-                }
-            } else if (cls_lo == "button") {
-                bool is_def = (ch->style & 0x0Fu) == 0x01u;
-                uint32_t fill_col = is_def ? 0xFF0067C0u : 0xFFFFFFFFu;
-                uint32_t border_col = is_def ? 0xFF005A9Eu : 0xFFC8C8C8u;
-                uint32_t text_col = is_def ? 0xFFFFFFFFu : 0xFF141414u;
-                if (win.class_name == "#32770") {
-                    fill_col = 0xFFFFFFFFu;
-                    border_col = is_def ? 0xFF0067C0u : 0xFFC8C8C8u;
-                    text_col = 0xFF141414u;
-                }
-                float border_th = is_def ? 1.8f : 1.0f;
-                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.5f,
-                    fill_col, border_col, border_th);
-                if (!ch->title.empty()) {
-                    std::string label = strip_menu_mnemonic(ch->title);
-                    int tw = FontEngine::instance().measure_text_width(label, 14);
-                    int tx = cx + std::max(4, (cw - tw) / 2);
-                    int ty = cy + std::max(2, (ch_h - 15) / 2);
-                    FontEngine::instance().draw_text_line(
-                        fb, fw, fh, tx, ty, label, 14, text_col);
-                }
-            } else if (cls_lo == "edit") {
-                bool is_multiline = ((ch->style & 0x0004u) != 0) || (ch_h > 44);
-                bool has_foc = (focused_hwnd_ == ch->hwnd) || (caret_.hwnd == ch->hwnd && caret_.visible);
-                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
-                    0xFFFFFFFFu, has_foc ? 0xFF0067C0u : 0xFFD0D5DDu, 1.0f);
-                if (!is_multiline) {
-                    fill_rect_alpha(fb, fw, fh, cx + 2, cy + ch_h - 2, cw - 4, 2, 0xFF0067C0u);
+                } else if (cls_lo == "syslink") {
                     if (!ch->title.empty()) {
+                        FontEngine::instance().draw_text_wrapped(
+                            fb, fw, fh, cx, cy, cw, ch_h, ch->title, 14, 0xFF000000u, true, 0xFF0000EEu);
+                    }
+                } else if (cls_lo == "button") {
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFE1E1E1u);
+                    draw_rect_border(fb, fw, fh, cx, cy, cw, ch_h, 0xFF606060u);
+                    if (!ch->title.empty()) {
+                        std::string label = strip_menu_mnemonic(ch->title);
+                        int tw = FontEngine::instance().measure_text_width(label, 14);
+                        int tx = cx + std::max(4, (cw - tw) / 2);
+                        int ty = cy + std::max(2, (ch_h - 15) / 2);
                         FontEngine::instance().draw_text_line(
-                            fb, fw, fh, cx + 8, cy + std::max(2, (ch_h - 15) / 2),
-                            ch->title, 14, 0xFF141414u);
+                            fb, fw, fh, tx, ty, label, 14, 0xFF000000u);
                     }
-                } else {
-                    auto lines = split_text_lines(ch->title);
-                    const int line_h = 20;
-                    int vis_lines = std::max(1, (ch_h - 16) / line_h);
-                    int max_scroll = std::max(0, static_cast<int>(lines.size()) - vis_lines);
-                    int scroll_line = std::clamp<int>(ch->vscroll.pos, 0, max_scroll);
+                } else if (cls_lo == "edit") {
+                    bool is_multiline = ((ch->style & 0x0004u) != 0) || (ch_h > 44);
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFFFFFFFu);
+                    draw_rect_border(fb, fw, fh, cx, cy, cw, ch_h, 0xFF808080u);
+                    if (!is_multiline) {
+                        if (!ch->title.empty()) {
+                            FontEngine::instance().draw_text_line(
+                                fb, fw, fh, cx + 6, cy + std::max(2, (ch_h - 15) / 2),
+                                ch->title, 14, 0xFF000000u);
+                        }
+                    } else {
+                        auto lines = split_text_lines(ch->title);
+                        const int line_h = 20;
+                        int vis_lines = std::max(1, (ch_h - 16) / line_h);
+                        int max_scroll = std::max(0, static_cast<int>(lines.size()) - vis_lines);
+                        int scroll_line = std::clamp<int>(ch->vscroll.pos, 0, max_scroll);
 
-                    int sb_w = (ch->vscroll.visible || (ch->style & 0x00200000u) != 0) ? 14 : 0;
-                    if (sb_w > 0 && cw > 32) {
-                        int sx = cx + cw - sb_w - 1;
-                        fill_rect_alpha(fb, fw, fh, sx, cy + 1, sb_w, ch_h - 2, 0xFFF8F9FAu);
-                        fill_rect_alpha(fb, fw, fh, sx, cy + 1, 1, ch_h - 2, 0xFFE5E7EBu);
-                        int track_h = std::max(24, ch_h - 12);
-                        int thumb_h = std::clamp(track_h * vis_lines / std::max(vis_lines, static_cast<int>(lines.size())), 22, track_h);
-                        int thumb_y = cy + 6 + ((max_scroll > 0) ? ((track_h - thumb_h) * scroll_line / max_scroll) : 0);
-                        fill_round_rect_aa(fb, fw, fh, sx + 4, thumb_y, 6, thumb_h, 3.0f,
-                            0xFFB4BCC8u, 0, 0.0f);
+                        int sb_w = (ch->vscroll.visible || (ch->style & 0x00200000u) != 0) ? 16 : 0;
+                        if (sb_w > 0 && cw > 32) {
+                            int sx = cx + cw - sb_w - 1;
+                            fill_rect_alpha(fb, fw, fh, sx, cy + 1, sb_w, ch_h - 2, 0xFFE8E8E8u);
+                            fill_rect_alpha(fb, fw, fh, sx, cy + 1, 1, ch_h - 2, 0xFFC0C0C0u);
+                            int track_h = std::max(24, ch_h - 8);
+                            int thumb_h = std::clamp(track_h * vis_lines / std::max(vis_lines, static_cast<int>(lines.size())), 20, track_h);
+                            int thumb_y = cy + 4 + ((max_scroll > 0) ? ((track_h - thumb_h) * scroll_line / max_scroll) : 0);
+                            fill_rect_alpha(fb, fw, fh, sx + 2, thumb_y, sb_w - 4, thumb_h, 0xFFB0B0B0u);
+                        }
+
+                        int cur_y = cy + 6;
+                        for (size_t li = static_cast<size_t>(scroll_line); li < lines.size(); ++li) {
+                            if (cur_y + 15 > cy + ch_h - 4) break;
+                            if (!lines[li].empty()) {
+                                FontEngine::instance().draw_text_line(
+                                    fb, fw, fh, cx + 8, cur_y, lines[li], 14, 0xFF000000u);
+                            }
+                            cur_y += line_h;
+                        }
                     }
-
-                    int pad_x = 12;
-                    int pad_y = 10;
 
                     if (caret_.hwnd == ch->hwnd && caret_.visible) {
-                        int active_line_y = cy + std::clamp(caret_.y - 2, 2, std::max(2, ch_h - line_h - 2));
-                        fill_rect_alpha(fb, fw, fh, cx + 2, active_line_y,
-                            std::max(10, cw - sb_w - 4), line_h, 0xFFF3F8FDu);
+                        int car_x = cx + caret_.x;
+                        int car_y = cy + caret_.y;
+                        fill_rect_alpha(fb, fw, fh, car_x, car_y,
+                            std::clamp(caret_.width, 1, 2),
+                            std::clamp(caret_.height, 12, 24),
+                            0xFF000000u);
                     }
-
-                    int cur_y = cy + pad_y;
-                    for (size_t li = static_cast<size_t>(scroll_line); li < lines.size(); ++li) {
-                        if (cur_y + 15 > cy + ch_h - 4) break;
-                        if (!lines[li].empty()) {
-                            FontEngine::instance().draw_text_line(
-                                fb, fw, fh, cx + pad_x, cur_y, lines[li], 14, 0xFF111827u);
+                } else if (cls_lo == "listbox" || cls_lo == "combobox") {
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFFFFFFFu);
+                    draw_rect_border(fb, fw, fh, cx, cy, cw, ch_h, 0xFF808080u);
+                    const int row_h = 22;
+                    int ry = cy + 2;
+                    for (size_t i = 0; i < ch->items.size(); ++i) {
+                        if (ry + row_h > cy + ch_h - 2) break;
+                        bool sel = (static_cast<int32_t>(i) == ch->selected_index);
+                        if (sel) {
+                            fill_rect_alpha(fb, fw, fh, cx + 1, ry, cw - 2, row_h, 0xFF0078D7u);
                         }
-                        cur_y += line_h;
+                        FontEngine::instance().draw_text_line(
+                            fb, fw, fh, cx + 6, ry + 3, ch->items[i], 13,
+                            sel ? 0xFFFFFFFFu : 0xFF000000u);
+                        ry += row_h;
                     }
-                }
-
-                if (caret_.hwnd == ch->hwnd && caret_.visible) {
-                    int car_x = cx + caret_.x;
-                    int car_y = cy + caret_.y;
-                    int car_w = std::clamp(caret_.width, 2, 8);
-                    int car_h = std::clamp(caret_.height, 12, 24);
-                    fill_rect_alpha(fb, fw, fh, car_x, car_y, car_w, car_h, 0xFF0067C0u);
-                }
-            } else if (cls_lo == "listbox" || cls_lo == "combobox") {
-                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
-                    0xFFFFFFFFu, 0xFFD0D5DDu, 1.0f);
-                const int row_h = 24;
-                int ry = cy + 4;
-                for (size_t i = 0; i < ch->items.size(); ++i) {
-                    if (ry + row_h > cy + ch_h - 2) break;
-                    bool sel = (static_cast<int32_t>(i) == ch->selected_index);
-                    if (sel) {
-                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry, cw - 8, row_h - 2, 4.0f,
-                            0xFFE5F1FBu, 0, 0.0f);
-                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry + 4, 3, row_h - 10, 1.5f,
-                            0xFF0067C0u, 0, 0.0f);
-                    }
-                    FontEngine::instance().draw_text_line(
-                        fb, fw, fh, cx + 14, ry + 4, ch->items[i], 13,
-                        sel ? 0xFF0F172Au : 0xFF334155u);
-                    ry += row_h;
-                }
-            } else if (cls_lo == "systreeview32") {
-                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
-                    0xFFFCFCFDu, 0xFFD0D5DDu, 1.0f);
-                const int row_h = 24;
-                int ry = cy + 6;
-                for (size_t i = 0; i < ch->items.size(); ++i) {
-                    if (ry + row_h > cy + ch_h - 4) break;
-                    const std::string& raw_node = ch->items[i];
-                    int depth = 0;
-                    size_t pos = 0;
-                    while (pos < raw_node.size() && raw_node[pos] == ' ') { ++depth; ++pos; }
-                    int indent = 10 + (depth / 2) * 14;
-                    bool sel = (static_cast<int32_t>(i) == ch->selected_index);
-                    if (sel) {
-                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry, cw - 8, row_h - 2, 4.0f,
-                            0xFFE5F1FBu, 0, 0.0f);
-                        fill_round_rect_aa(fb, fw, fh, cx + 4, ry + 4, 3, row_h - 10, 1.5f,
-                            0xFF0067C0u, 0, 0.0f);
-                    }
-                    int gx = cx + indent;
-                    int gy = ry + 8;
-                    fill_rect_alpha(fb, fw, fh, gx, gy + 1, 5, 1, 0xFF64748Bu);
-                    fill_rect_alpha(fb, fw, fh, gx + 1, gy + 2, 3, 1, 0xFF64748Bu);
-                    fill_rect_alpha(fb, fw, fh, gx + 2, gy + 3, 1, 1, 0xFF64748Bu);
-                    fill_round_rect_aa(fb, fw, fh, gx + 9, ry + 5, 12, 10, 2.0f,
-                        sel ? 0xFF0284C7u : 0xFFF59E0Bu, 0, 0.0f);
-
-                    FontEngine::instance().draw_text_line(
-                        fb, fw, fh, gx + 26, ry + 4, raw_node.substr(pos), 13,
-                        sel ? 0xFF0F172Au : 0xFF1E293Bu);
-                    ry += row_h;
-                }
-            } else if (cls_lo == "syslistview32") {
-                bool has_header_child = false;
-                for (uint64_t sub_h : window_order_) {
-                    const auto* sub = get_window(sub_h);
-                    if (sub && sub->parent == ch->hwnd && sub->visible &&
-                        lower_ascii(sub->class_name) == "sysheader32") {
-                        has_header_child = true;
-                        break;
-                    }
-                }
-                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, has_header_child ? 0.0f : 4.0f,
-                    0xFFFFFFFFu, 0xFFD0D5DDu, 1.0f);
-                if (has_header_child) {
-                    self(self, ch->hwnd, cx, cy, 0, depth + 1);
-                    continue;
-                }
-                const int hdr_h = 26;
-                fill_rect_alpha(fb, fw, fh, cx + 1, cy + 1, cw - 2, hdr_h, 0xFFF3F4F6u);
-                fill_rect_alpha(fb, fw, fh, cx + 1, cy + hdr_h, cw - 2, 1, 0xFFE2E8F0u);
-
-                int col_x = cx + 10;
-                for (size_t ci = 0; ci < ch->lv_columns.size(); ++ci) {
-                    const auto& col = ch->lv_columns[ci];
-                    if (col_x >= cx + cw - 8) break;
-                    FontEngine::instance().draw_text_line(
-                        fb, fw, fh, col_x, cy + 6, col.text, 12, 0xFF475569u);
-                    col_x += col.width;
-                    if (col_x < cx + cw - 4) {
-                        fill_rect_alpha(fb, fw, fh, col_x - 6, cy + 5, 1, hdr_h - 10, 0xFFD1D5DBu);
-                    }
-                }
-
-                const int row_h = 23;
-                int ry = cy + hdr_h + 2;
-                for (size_t ri = 0; ri < ch->lv_rows.size(); ++ri) {
-                    if (ry + row_h > cy + ch_h - 2) break;
-                    bool sel = (static_cast<int32_t>(ri) == ch->selected_index);
-                    if (sel) {
-                        fill_rect_alpha(fb, fw, fh, cx + 2, ry, cw - 4, row_h, 0xFFE5F1FBu);
-                    } else if ((ri & 1u) == 1u) {
-                        fill_rect_alpha(fb, fw, fh, cx + 2, ry, cw - 4, row_h, 0xFFF9FAFBu);
-                    }
-                    int cell_x = cx + 10;
-                    const auto& row = ch->lv_rows[ri];
-                    for (size_t ci = 0; ci < row.size(); ++ci) {
-                        int col_w = (ci < ch->lv_columns.size()) ? ch->lv_columns[ci].width : 140;
-                        if (cell_x >= cx + cw - 8) break;
-                        if (!row[ci].empty()) {
-                            FontEngine::instance().draw_text_line(
-                                fb, fw, fh, cell_x, ry + 4, row[ci], 13, 0xFF1E293Bu);
+                } else if (cls_lo == "systreeview32") {
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFFFFFFFu);
+                    draw_rect_border(fb, fw, fh, cx, cy, cw, ch_h, 0xFF808080u);
+                    const int row_h = 22;
+                    int ry = cy + 4;
+                    for (size_t i = 0; i < ch->items.size(); ++i) {
+                        if (ry + row_h > cy + ch_h - 2) break;
+                        const std::string& raw_node = ch->items[i];
+                        int depth_sp = 0;
+                        size_t pos = 0;
+                        while (pos < raw_node.size() && raw_node[pos] == ' ') { ++depth_sp; ++pos; }
+                        int indent = 8 + (depth_sp / 2) * 14;
+                        bool sel = (static_cast<int32_t>(i) == ch->selected_index);
+                        if (sel) {
+                            fill_rect_alpha(fb, fw, fh, cx + 1, ry, cw - 2, row_h, 0xFF0078D7u);
                         }
-                        cell_x += col_w;
+                        FontEngine::instance().draw_text_line(
+                            fb, fw, fh, cx + indent, ry + 3, raw_node.substr(pos), 13,
+                            sel ? 0xFFFFFFFFu : 0xFF000000u);
+                        ry += row_h;
                     }
-                    ry += row_h;
+                } else if (cls_lo == "syslistview32") {
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFFFFFFFu);
+                    draw_rect_border(fb, fw, fh, cx, cy, cw, ch_h, 0xFF808080u);
+                    const int hdr_h = 24;
+                    fill_rect_alpha(fb, fw, fh, cx + 1, cy + 1, cw - 2, hdr_h, 0xFFE8E8E8u);
+                    fill_rect_alpha(fb, fw, fh, cx + 1, cy + hdr_h, cw - 2, 1, 0xFFC0C0C0u);
+
+                    int col_x = cx + 8;
+                    for (size_t ci = 0; ci < ch->lv_columns.size(); ++ci) {
+                        const auto& col = ch->lv_columns[ci];
+                        if (col_x >= cx + cw - 8) break;
+                        FontEngine::instance().draw_text_line(
+                            fb, fw, fh, col_x, cy + 5, col.text, 12, 0xFF000000u);
+                        col_x += col.width;
+                        if (col_x < cx + cw - 4) {
+                            fill_rect_alpha(fb, fw, fh, col_x - 4, cy + 2, 1, hdr_h - 4, 0xFFB0B0B0u);
+                        }
+                    }
+
+                    const int row_h = 22;
+                    int ry = cy + hdr_h + 2;
+                    for (size_t ri = 0; ri < ch->lv_rows.size(); ++ri) {
+                        if (ry + row_h > cy + ch_h - 2) break;
+                        bool sel = (static_cast<int32_t>(ri) == ch->selected_index);
+                        if (sel) {
+                            fill_rect_alpha(fb, fw, fh, cx + 1, ry, cw - 2, row_h, 0xFF0078D7u);
+                        }
+                        int cell_x = cx + 8;
+                        const auto& row = ch->lv_rows[ri];
+                        for (size_t ci = 0; ci < row.size(); ++ci) {
+                            int col_w = (ci < ch->lv_columns.size()) ? ch->lv_columns[ci].width : 140;
+                            if (cell_x >= cx + cw - 8) break;
+                            if (!row[ci].empty()) {
+                                FontEngine::instance().draw_text_line(
+                                    fb, fw, fh, cell_x, ry + 3, row[ci], 13,
+                                    sel ? 0xFFFFFFFFu : 0xFF000000u);
+                            }
+                            cell_x += col_w;
+                        }
+                        ry += row_h;
+                    }
+                } else if (cls_lo == "msctls_statusbar32") {
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFE8E8E8u);
+                    fill_rect_alpha(fb, fw, fh, cx, cy, cw, 1, 0xFFC0C0C0u);
+                    if (!ch->title.empty()) {
+                        FontEngine::instance().draw_text_line(
+                            fb, fw, fh, cx + 8, cy + std::max(2, (ch_h - 14) / 2),
+                            ch->title, 12, 0xFF000000u);
+                    }
                 }
-            } else if (cls_lo == "msctls_statusbar32") {
-                fill_rect_alpha(fb, fw, fh, cx, cy, cw, ch_h, 0xFFF1F5F9u);
-                fill_rect_alpha(fb, fw, fh, cx, cy, cw, 1, 0xFFE2E8F0u);
-                if (!ch->title.empty()) {
-                    FontEngine::instance().draw_text_line(
-                        fb, fw, fh, cx + 12, cy + std::max(2, (ch_h - 14) / 2),
-                        ch->title, 12, 0xFF475569u);
-                }
-            }
-                self(self, ch->hwnd, cx, cy, 0, depth + 1);
+                self(self, ch->hwnd, cx, cy, depth + 1);
             }
         };
-        draw_children(draw_children, win.hwnd, client_x, client_y, banner_pad, 0);
+        draw_children(draw_children, win.hwnd, client_x, client_y, 0);
 
         if (caret_.hwnd == win.hwnd && caret_.visible) {
             int car_x = client_x + caret_.x;
             int car_y = client_y + caret_.y;
             fill_rect_alpha(fb, fw, fh, car_x, car_y,
-                std::clamp(caret_.width, 2, 8),
+                std::clamp(caret_.width, 1, 2),
                 std::clamp(caret_.height, 12, 24),
-                0xFF0067C0u);
+                0xFF000000u);
         }
     }
 
@@ -1446,25 +1150,20 @@ void Win32kState::composite_desktop() {
             int py = menu_popup_.y;
             int pw = menu_popup_.w;
             int ph = menu_popup_.h;
-            for (int s = 6; s >= 1; --s) {
-                uint32_t sa = static_cast<uint32_t>(11 * (7 - s));
-                fill_round_rect_aa(fb, fw, fh, px - s + 2, py - s + 4, pw + s * 2, ph + s * 2,
-                    6.0f + static_cast<float>(s), sa << 24, 0, 0.0f);
-            }
-            fill_round_rect_aa(fb, fw, fh, px, py, pw, ph, 6.0f, 0xFFFFFFFFu, 0xFFCBD5E1u, 1.0f);
+            fill_rect_alpha(fb, fw, fh, px, py, pw, ph, 0xFFF2F2F2u);
+            draw_rect_border(fb, fw, fh, px, py, pw, ph, 0xFF808080u);
 
             int iy = py + 5;
             for (size_t i = 0; i < pop->items.size(); ++i) {
                 const auto& it = pop->items[i];
                 if ((it.f_type & 0x0800u) != 0) {
-                    fill_rect_alpha(fb, fw, fh, px + 10, iy + 4, pw - 20, 1, 0xFFE2E8F0u);
+                    fill_rect_alpha(fb, fw, fh, px + 6, iy + 4, pw - 12, 1, 0xFFC0C0C0u);
                     iy += 9;
                     continue;
                 }
                 bool hov = (static_cast<int32_t>(i) == menu_popup_.hover_index);
                 if (hov) {
-                    fill_round_rect_aa(fb, fw, fh, px + 5, iy, pw - 10, 26, 4.0f, 0xFFE5F1FBu, 0, 0.0f);
-                    fill_round_rect_aa(fb, fw, fh, px + 5, iy + 5, 3, 16, 1.5f, 0xFF0067C0u, 0, 0.0f);
+                    fill_rect_alpha(fb, fw, fh, px + 2, iy, pw - 4, 26, 0xFFCDE2F7u);
                 }
                 std::string clean = strip_menu_mnemonic(it.text);
                 std::string left_lbl = clean;
@@ -1474,45 +1173,17 @@ void Win32kState::composite_desktop() {
                     left_lbl = clean.substr(0, tab);
                     right_accel = clean.substr(tab + 1);
                 }
-                uint32_t tc = ((it.f_state & 0x3u) != 0) ? 0xFF94A3B8u : 0xFF0F172Au;
-                FontEngine::instance().draw_text_line(fb, fw, fh, px + 16, iy + 5, left_lbl, 13, tc);
+                uint32_t tc = ((it.f_state & 0x3u) != 0) ? 0xFF808080u : 0xFF000000u;
+                FontEngine::instance().draw_text_line(fb, fw, fh, px + 14, iy + 5, left_lbl, 13, tc);
                 if (!right_accel.empty()) {
                     int aw = FontEngine::instance().measure_text_width(right_accel, 12);
                     FontEngine::instance().draw_text_line(
-                        fb, fw, fh, px + pw - aw - 14, iy + 6, right_accel, 12, 0xFF64748Bu);
+                        fb, fw, fh, px + pw - aw - 12, iy + 6, right_accel, 12, 0xFF505050u);
                 }
                 iy += 28;
             }
         }
     }
-
-    const int tb_y = work_h;
-    fill_rect_alpha(fb, fw, fh, 0, tb_y, fw, 44, 0xDC111927u);
-    fill_rect_alpha(fb, fw, fh, 0, tb_y, fw, 1, 0x44FFFFFFu);
-
-    int start_x = fw / 2 - 28;
-    int start_y = tb_y + 11;
-    fill_round_rect_aa(fb, fw, fh, start_x, start_y, 10, 10, 1.8f, 0xFF38BDF8u, 0, 0.0f);
-    fill_round_rect_aa(fb, fw, fh, start_x + 12, start_y, 10, 10, 1.8f, 0xFF0EA5E9u, 0, 0.0f);
-    fill_round_rect_aa(fb, fw, fh, start_x, start_y + 12, 10, 10, 1.8f, 0xFF0EA5E9u, 0, 0.0f);
-    fill_round_rect_aa(fb, fw, fh, start_x + 12, start_y + 12, 10, 10, 1.8f, 0xFF0284C7u, 0, 0.0f);
-
-    if (!active_app_title.empty()) {
-        int app_x = start_x + 40;
-        fill_round_rect_aa(fb, fw, fh, app_x - 6, tb_y + 5, 34, 34, 5.0f, 0x26FFFFFFu, 0, 0.0f);
-        fill_round_rect_aa(fb, fw, fh, app_x, tb_y + 11, 22, 18, 3.0f, 0xFFF8FAFCu, 0xFF0284C7u, 1.5f);
-        fill_rect_alpha(fb, fw, fh, app_x + 2, tb_y + 13, 18, 4, 0xFF0078D4u);
-        fill_round_rect_aa(fb, fw, fh, app_x + 3, tb_y + 36, 16, 3, 1.5f, 0xFF38BDF8u, 0, 0.0f);
-    }
-
-    const auto& gst = PanthorDrmBackend::instance().stats();
-    if (gst.available) {
-        FontEngine::instance().draw_text_line(fb, fw, fh, fw - 208, tb_y + 15, "Mali-G610 · ARM64", 12, 0xEE7DD3FCu);
-    } else {
-        FontEngine::instance().draw_text_line(fb, fw, fh, fw - 154, tb_y + 15, "ARM64", 12, 0xCC94A3B8u);
-    }
-    FontEngine::instance().draw_text_line(fb, fw, fh, fw - 88, tb_y + 7, "14:45", 12, 0xFFE2E8F0u);
-    FontEngine::instance().draw_text_line(fb, fw, fh, fw - 98, tb_y + 23, "2026/12/14", 11, 0xFFCBD5E1u);
 
     PanthorDrmBackend::instance().upload_frame(fb_.data(), fb_.size() * sizeof(uint32_t));
 }

@@ -224,8 +224,6 @@ public:
     GdiObject* get_gdi_object(uint64_t h);
     uint64_t get_stock_object(int index);
 
-    std::string expand_branding_tokens(const std::string& text);
-
     uint32_t width() const { return fb_width_; }
     uint32_t height() const { return fb_height_; }
     uint32_t* framebuffer() { return fb_.data(); }
@@ -255,12 +253,10 @@ public:
 private:
     Win32kState() = default;
 
-    void load_branding_assets();
     void flush_configured_outputs();
     static std::string lower_ascii(const std::string& s);
 
     bool initialized_ = false;
-    bool branding_loaded_ = false;
     bool visible_frame_flushed_ = false;
     bool outputs_presented_ = false;
     uint64_t server_info_addr_ = 0;
@@ -297,9 +293,6 @@ private:
     std::deque<Win32Msg> msg_queue_;
     bool quit_posted_ = false;
     uint64_t quit_code_ = 0;
-
-    RgbaImage banner_logo_;
-    std::unordered_map<std::string, std::string> branding_tokens_;
 
     std::string dump_ppm_path_;
     std::string dump_bmp_path_;

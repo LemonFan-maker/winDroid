@@ -957,12 +957,22 @@ NTSTATUS sys_NtUserBeginPaint(TrapFrame& tf) {
     dc.sel_pen = Win32kState::instance().get_stock_object(7);
     dc.sel_font = Win32kState::instance().get_stock_object(17);
     uint64_t hdc = Win32kState::instance().create_gdi_object(dc);
+
+    auto* win = Win32kState::instance().get_window(hwnd);
+    uint32_t f_erase = 1;
+    if (win) {
+        mark_window_dirty(win, false);
+        if (win->wnd_proc > 0x10000ULL) {
+            uint64_t erased = invoke_guest_wndproc(tf, win->wnd_proc, hwnd, 0x0014u, hdc, 0);
+            if (erased != 0) f_erase = 0;
+        }
+    }
+
     if (ps) {
         std::memset(ps, 0, 72);
         std::memcpy(ps + 0, &hdc, 8);
-        uint32_t f_erase = 1;
         std::memcpy(ps + 8, &f_erase, 4);
-        if (auto* win = Win32kState::instance().get_window(hwnd)) {
+        if (win) {
             int32_t rc[4] = {0, 0, win->w, win->h};
             std::memcpy(ps + 12, rc, 16);
         }
@@ -1158,7 +1168,7 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
     if (win && win->wnd_proc > 0x10000ULL && (fnid == 0x02B1u || fnid == 0x02B2u)) {
         uint64_t wp = win->wnd_proc;
         if (msg == 0x000Cu && lparam > 0x10000ULL) {
-            win->title = Win32kState::instance().expand_branding_tokens(read_settext_lparam(lparam));
+            win->title = read_settext_lparam(lparam);
             RemoteDisplayServer::instance().bump_revision();
         }
         uint64_t res = invoke_guest_wndproc(tf, wp, hwnd, msg, wparam, lparam);
@@ -1168,7 +1178,21 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
     }
 
     if (msg == 0x0081u) return 1;
-    if (msg == 0x0014u) return 1;
+    if (msg == 0x0014u) {
+        if (!win || win->hbr_background == 0) return 0;
+        uint32_t col = 0xFFF0F0F0u;
+        if (win->hbr_background <= 32) {
+            int idx = static_cast<int>(win->hbr_background) - 1;
+            if (idx == 5 || idx == 7 || idx == 20) col = 0xFFFFFFFFu;
+            else if (idx == 15) col = 0xFFF0F0F0u;
+            else if (idx == 1 || idx == 12) col = 0xFF808080u;
+        } else if (auto* br = Win32kState::instance().get_gdi_object(win->hbr_background)) {
+            col = 0xFF000000u | (br->color & 0x00FFFFFFu);
+        }
+        win->ensure_canvas();
+        std::fill(win->client_canvas.begin(), win->client_canvas.end(), col);
+        return 1;
+    }
     if (msg == 0x0084u) return 1;
     if (msg == 0x0086u) return 1;
     if (msg == 0x0010u && win) {
@@ -1189,8 +1213,7 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
 
     if (msg == 0x000Cu && lparam > 0x10000ULL) {
         if (win) {
-            std::string raw = read_settext_lparam(lparam);
-            win->title = Win32kState::instance().expand_branding_tokens(raw);
+            win->title = read_settext_lparam(lparam);
             RemoteDisplayServer::instance().bump_revision();
             std::fprintf(stderr, "[ntkernel][WIN32K] WM_SETTEXT hwnd=0x%llx (id=%llu class='%s') -> '%s'\n",
                 static_cast<unsigned long long>(hwnd),
@@ -1494,8 +1517,7 @@ NTSTATUS sys_NtUserDefSetText(TrapFrame& tf) {
     uint64_t text = arg_at(tf, 1);
     auto* win = Win32kState::instance().get_window(hwnd);
     if (win && text > 0x10000ULL) {
-        std::string raw = read_settext_lparam(text);
-        win->title = Win32kState::instance().expand_branding_tokens(raw);
+        win->title = read_settext_lparam(text);
         RemoteDisplayServer::instance().bump_revision();
         std::fprintf(stderr, "[ntkernel][WIN32K] DefSetText hwnd=0x%llx (id=%llu class='%s') -> '%s'\n",
             static_cast<unsigned long long>(hwnd),
