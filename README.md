@@ -42,11 +42,14 @@ Current rendering honesty notes:
   with SortDefault.nls. Edition branding strings/logo stay blank because
   winbrand.dll queries Windows SPP kernel crypto (SystemPolicyInformation
   0x86 / clipsp.sys).
-- Multi-process session daemon (--server / --session) composites
+- The multi-process session daemon (--server / --session) composites
   independent regedit.exe, notepad.exe, and winver.exe processes onto
-  one shared framebuffer via Unix sockets and zero-copy memfd surfaces,
-  and shares named sync objects, named sections, and COW registry state.
-- No explorer.exe desktop shell yet (see TODO for the full roadmap).
+  one shared framebuffer via Unix sockets and memfd surfaces. Its HTTP
+  viewer includes a taskbar and an optional application menu. Clients
+  also share named sync objects, named sections, and COW registry state.
+- Experimental Explorer startup reaches Progman, SHELLDLL_DefView,
+  SysListView32 (FolderView) and Shell_TrayWnd. Desktop icons, wallpaper,
+  Start menu and Settings remain open checks in tasks/todo.md.
 
 HOW IT WORKS
 
@@ -81,7 +84,7 @@ BUILDING
 TESTING
 
     ./tests/guest_native_hello/build.sh
-    ./tests/guest_win32k_gui/build.sh
+    bash ./tests/guest_win32k_gui/build.sh
     ./tests/guest_win32_workbench/build.sh
     ./tests/guest_win32_mt_regedit/build.sh
     ./tests/run_tests.sh
@@ -90,7 +93,32 @@ With an extracted Windows 11 ARM64 rootfs:
 
     WINDROID_WIN11_ROOT=./rootfs ./tests/run_tests.sh
 
-RUNNING WINDOWS 11 BINARIES
+NATIVE EXPLORER SHELL EXPERIMENT
+
+Use an ARM64 Linux host with an active local desktop and the SDL2
+development package. Extract into a new directory with 7z and wimlib.
+The desktop profile has been tested with Windows 11 ARM64 26100.1 zh-CN.
+Keep all extracted files outside version control.
+
+    ./scripts/extract_win11_iso.sh --desktop Win11_ARM64.iso \
+        build-desktop/rootfs
+    cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DWINDROID_STATIC=OFF -DWINDROID_SDL2=ON
+    cmake --build build-native
+    ./scripts/run_explorer.sh build-desktop/rootfs
+
+The script starts a private session and the original explorer.exe without
+a folder argument. SDL2 presents the guest framebuffer and routes local
+input. The server runs without an HTTP listener or host application menu.
+Set WINDROID_TRACE=1 to record syscall diagnostics on stderr. Shell startup
+is incomplete and may exit before presenting a usable desktop.
+
+On a headless ARM64 test board, verify guest pixels, a double-click and
+keyboard input with a clean-room guest using Xvfb, xauth and libXtst.
+
+    bash tests/guest_session/native.sh ./build-native/ntkernel
+
+RUNNING INDIVIDUAL WINDOWS 11 BINARIES
 
 Extract minimal system files from an official Windows 11 ARM64 ISO:
 
@@ -110,7 +138,50 @@ Run unmodified Windows 11 regedit.exe or notepad.exe:
         --ntdll ./rootfs/Windows/System32/ntdll.dll --boot-ntdll \
         --listen 8080 ./rootfs/Windows/System32/notepad.exe
 
-Run multiple unmodified Win11 apps together on one shared session:
+Start a diagnostic HTTP session on an ARM64 Linux host with an extracted
+Windows 11 root. The optional launcher requires an explicit root and a
+loopback listener. With the launcher disabled, clients can still join
+through the session socket.
+
+    session_dir=$(mktemp -d)
+    ./build-arm64/ntkernel --server "$session_dir/desktop.sock" \
+        --root ./rootfs --trap=seccomp --listen 127.0.0.1:8080 --launcher
+
+Open http://127.0.0.1:8080 on the host or forward the port over SSH.
+Use the application menu to start Notepad, Registry Editor or winver.
+Selecting a running launcher entry activates its window. The taskbar
+also lists windows started manually. Click a task to switch to it or
+click the active task to minimize it. Double-click a title bar to toggle
+maximization, drag the title bar to move, or drag the bottom-right
+corner to resize. Available controls depend on the window style.
+
+The taskbar belongs to the HTTP viewer. Raw BMP and PPM captures contain
+only the guest desktop. The server recomposites the bounding rectangle
+of changed pixels and exposed surfaces. The viewer fetches independent
+lossless full frames from /frame.rle. The /frame.bmp endpoint still
+returns a complete BMP with X-WinDroid-Damage (x,y,width,height) for
+the most recent composition. Rebuild both server and clients together
+when upgrading to session protocol 3.
+
+The session routes synchronous SendMessage calls through NtUserMessageCall
+to published top-level windows. A waiting sender can handle a nested sent
+message and receives the full 64-bit window procedure result. Private
+messages carry scalar parameters. WM_SETTEXT and WM_GETTEXT copy UTF-16
+buffers of up to 4096 code units including the terminator between
+processes. Other supported system messages are WM_NULL, WM_GETTEXTLENGTH,
+WM_CLOSE, WM_COMMAND and WM_SYSCOMMAND. ANSI text, WM_COPYDATA, broadcast
+and SendMessageTimeout are outside this implementation. A receiver that
+exits releases pending callers. A live receiver must pump messages.
+
+Run the session tests separately with:
+
+    python3 tests/guest_session/run.py build-arm64/ntkernel ./rootfs
+
+The final argument is optional. When Notepad is present, a separate
+ARM64 guest looks up its window and reads back the document title.
+
+To start the clients manually, run the server and applications with the
+same socket path:
 
     ./build-arm64/ntkernel --server /tmp/wd.sock --listen 8080 &
     ./build-arm64/ntkernel --trap=seccomp --session /tmp/wd.sock \
@@ -177,8 +248,14 @@ Clipboard. Verified with unmodified Win11 24H2 regedit.exe (recursive
 tree expansion + values), notepad.exe (file open, typing, Ctrl+S save),
 winver.exe, and cmd.exe natively on RK3588S --trap=seccomp.
 
-Milestone 3C (todo): Wayland and Android ANativeWindow presentation,
-D3DKMT/DXGI to Vulkan acceleration.
+Milestone 3C (in progress) targets the original Windows Explorer shell on
+RK3588S. Double-click This PC on the guest desktop to browse a drive.
+Click the Windows logo on the guest taskbar, open Settings from Start
+and navigate to System > About. Both flows use native display and input.
+
+Milestone 3D (planned) adds interactive Windows PowerShell and ARM64 Edge
+on the same desktop. See tasks/plan.md and TODO for acceptance checks and
+deferred platform work.
 
 CLEAN-ROOM NOTICE
 

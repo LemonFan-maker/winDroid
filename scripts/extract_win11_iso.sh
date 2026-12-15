@@ -1,14 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 2 ]]; then
-  echo "Usage: $0 <Win11_ARM64.iso> <output_rootfs_dir> [wim_index=1]"
+DESKTOP=0
+if [[ ${1:-} == --desktop ]]; then
+  DESKTOP=1
+  shift
+fi
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "Usage: $0 [--desktop] <Win11_ARM64.iso> <output_rootfs_dir> [wim_index=1]"
   exit 1
 fi
 
 ISO_PATH="$1"
 OUT_DIR="$2"
 WIM_INDEX="${3:-1}"
+
+if (( DESKTOP )); then
+  if ! command -v wimextract >/dev/null || ! command -v wimdir >/dev/null; then
+    echo "The desktop profile requires wimlib (wimextract and wimdir)." >&2
+    exit 1
+  fi
+  if [[ -e "$OUT_DIR" && ( ! -d "$OUT_DIR" || -n "$(ls -A -- "$OUT_DIR")" ) ]]; then
+    echo "Choose a new or empty desktop root to avoid mixing Windows builds." >&2
+    exit 1
+  fi
+fi
 
 if ! command -v 7z >/dev/null 2>&1; then
   echo "Error: '7z' (p7zip) is required. Install with: sudo pacman -S 7zip (or apt install p7zip-full)"
@@ -34,6 +50,28 @@ fi
 
 echo "[2/3] Extracting Windows ARM64 System32 DLLs, cmd/winver/notepad/regedit, Branding, Fonts, and Hives..."
 if command -v wimextract >/dev/null 2>&1; then
+  if (( DESKTOP )); then
+    # Keep the package layout and resources. The common-controls v6
+    # selection below must run after the System32 wildcard.
+    echo "Extracting Explorer, Start, ShellExperienceHost and Settings..."
+    wimextract "$WIM_FILE" "$WIM_INDEX" \
+      /Windows/explorer.exe /Windows/ImmersiveControlPanel \
+      /Windows/resources/themes/aero /Windows/Web/Wallpaper/Windows \
+      '/Windows/SystemApps/Microsoft.Windows.StartMenuExperienceHost_*' \
+      '/Windows/SystemApps/ShellExperienceHost_*' \
+      /Windows/Registration /Windows/SystemResources '/Windows/System32/*.dll' \
+      /Windows/System32/winspool.drv /Windows/Globalization/Sorting/SortDefault.nls \
+      --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
+    wimextract "$WIM_FILE" "$WIM_INDEX" \
+      /Windows/zh-CN /Windows/en-US /Windows/System32/zh-CN /Windows/System32/en-US \
+      --nullglob --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
+    for target in "$OUT_DIR/Windows/explorer.exe" \
+        "$OUT_DIR"/Windows/SystemApps/Microsoft.Windows.StartMenuExperienceHost_*/StartMenuExperienceHost.exe \
+        "$OUT_DIR"/Windows/SystemApps/ShellExperienceHost_*/ShellExperienceHost.exe \
+        "$OUT_DIR/Windows/ImmersiveControlPanel/SystemSettings.exe"; do
+      [[ -s "$target" ]] || { echo "Missing desktop component: $target" >&2; exit 1; }
+    done
+  fi
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/ntdll.dll \
     /Windows/System32/kernel32.dll \
@@ -98,11 +136,13 @@ if command -v wimextract >/dev/null 2>&1; then
     "${OUT_DIR}/Windows/Branding/ShellBrd" "${OUT_DIR}/Windows/Globalization/Sorting" \
     "${OUT_DIR}/Windows/Fonts"
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
-    /Windows/Globalization/Sorting/sortdefault.nls \
+    /Windows/Globalization/Sorting/SortDefault.nls \
     --nullglob --dest-dir="${OUT_DIR}/Windows/Globalization/Sorting" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/Fonts/segoeui.ttf \
     /Windows/Fonts/msyh.ttc \
+    /Windows/Fonts/SegoeIcons.ttf \
+    /Windows/Fonts/segmdl2.ttf \
     --nullglob --dest-dir="${OUT_DIR}/Windows/Fonts" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/zh-CN/cmd.exe.mui \
@@ -168,6 +208,11 @@ else
   cp -a "${WORK_TMP}/wim/${WIM_INDEX}/Windows/." "${OUT_DIR}/Windows/"
 fi
 
+if (( DESKTOP )); then
+  echo "[3/3] Desktop files extracted to: $OUT_DIR"
+  echo "Explorer is experimental. See README.md for native display setup."
+  exit 0
+fi
 echo "[3/3] Done. Minimal Windows ARM64 rootfs extracted to: ${OUT_DIR}"
 echo "Try running:"
 echo "  ./build-arm64/ntkernel --root ${OUT_DIR} --ntdll ${OUT_DIR}/Windows/System32/ntdll.dll --boot-ntdll --dump-bmp winver.bmp ${OUT_DIR}/Windows/System32/winver.exe"
