@@ -219,7 +219,7 @@ void* guest_pthread_entry(void* raw_arg) {
         init_ctx->ContextFlags = CONTEXT_FULL_ARM64;
         init_ctx->X[18] = th->thread_teb_va;
         init_ctx->Sp = (ctx_sp - 64) & ~0xFULL;
-        if (cfg.rtl_user_thread_start != 0) {
+        if (cfg.rtl_user_thread_start != 0 && th->thread_start_routine != cfg.rtl_user_thread_start) {
             init_ctx->Pc = cfg.rtl_user_thread_start;
             init_ctx->X[0] = th->thread_start_routine;
             init_ctx->X[1] = th->thread_start_param;
@@ -269,24 +269,11 @@ void* guest_pthread_entry(void* raw_arg) {
     return nullptr;
 }
 
-NTSTATUS sys_NtCreateThreadEx(TrapFrame& tf) {
-    auto* out_th_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
-    HANDLE proc_h = arg_at(tf, 3);
-    uint64_t start_routine = arg_at(tf, 4);
-    uint64_t start_param = arg_at(tf, 5);
-    ULONG create_flags = static_cast<ULONG>(arg_at(tf, 6));
-    SIZE_T stack_commit = static_cast<SIZE_T>(arg_at(tf, 8));
-    SIZE_T stack_reserve = static_cast<SIZE_T>(arg_at(tf, 9));
-    auto* attr_list = reinterpret_cast<uint8_t*>(arg_at(tf, 10));
-
-    if (!out_th_h || start_routine < 0x10000ULL) {
+NTSTATUS create_local_guest_thread_impl(uint64_t start_routine, uint64_t start_param,
+    uint64_t caller_teb_va, size_t stack_reserve, size_t stack_commit,
+    bool suspended, bool skip_attach, std::shared_ptr<NtObject>& out_th) {
+    if (start_routine < 0x10000ULL) {
         return STATUS_INVALID_PARAMETER;
-    }
-    if (proc_h != 0 && proc_h != NT_CURRENT_PROCESS) {
-        auto pobj = ObjectManager::instance().get(proc_h);
-        if (!pobj || pobj->type != NtObjectType::Process || pobj->child_pid > 0) {
-            return STATUS_NOT_IMPLEMENTED;
-        }
     }
 
     size_t stack_sz = std::max<size_t>({stack_reserve, stack_commit, 1024u * 1024u});
@@ -311,7 +298,7 @@ NTSTATUS sys_NtCreateThreadEx(TrapFrame& tf) {
     uint64_t stack_base = stack_limit + stack_sz;
     uint64_t teb_va = reinterpret_cast<uint64_t>(teb_mem);
 
-    auto* caller_teb = reinterpret_cast<const TEB*>(tf.x[18]);
+    auto* caller_teb = reinterpret_cast<const TEB*>(caller_teb_va);
     uint64_t peb_va = (caller_teb && caller_teb->ProcessEnvironmentBlock)
         ? caller_teb->ProcessEnvironmentBlock
         : kernel_launch_config().peb_addr;
@@ -335,13 +322,10 @@ NTSTATUS sys_NtCreateThreadEx(TrapFrame& tf) {
     std::memcpy(teb_bytes + 0x2C8, &actctx_base, 8);
     if (caller_teb) {
         const auto* cbytes = reinterpret_cast<const uint8_t*>(caller_teb);
-        std::memcpy(teb_bytes + 0x58, cbytes + 0x58, 8);
         std::memcpy(teb_bytes + 0x78, cbytes + 0x78, 8);
         std::memcpy(teb_bytes + 0x800, cbytes + 0x800, 0x60);
     }
 
-    bool suspended = (create_flags & 0x1u) != 0;
-    bool skip_attach = (create_flags & 0x2u) != 0;
     if (skip_attach) {
         uint16_t stf = 0x0020u; // SameTebFlags.SkipThreadAttach
         std::memcpy(teb_bytes + 0x17EE, &stf, 2);
@@ -382,6 +366,37 @@ NTSTATUS sys_NtCreateThreadEx(TrapFrame& tf) {
         std::unique_lock<std::mutex> lk(boot->start_mu);
         boot->start_cv.wait(lk, [&]() { return boot->started; });
     }
+    out_th = std::move(th);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtCreateThreadEx(TrapFrame& tf) {
+    auto* out_th_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    HANDLE proc_h = arg_at(tf, 3);
+    uint64_t start_routine = arg_at(tf, 4);
+    uint64_t start_param = arg_at(tf, 5);
+    ULONG create_flags = static_cast<ULONG>(arg_at(tf, 6));
+    SIZE_T stack_commit = static_cast<SIZE_T>(arg_at(tf, 8));
+    SIZE_T stack_reserve = static_cast<SIZE_T>(arg_at(tf, 9));
+    auto* attr_list = reinterpret_cast<uint8_t*>(arg_at(tf, 10));
+
+    if (!out_th_h || start_routine < 0x10000ULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (proc_h != 0 && proc_h != NT_CURRENT_PROCESS) {
+        auto pobj = ObjectManager::instance().get(proc_h);
+        if (!pobj || pobj->type != NtObjectType::Process || pobj->child_pid > 0) {
+            return STATUS_NOT_IMPLEMENTED;
+        }
+    }
+
+    bool suspended = (create_flags & 0x1u) != 0;
+    bool skip_attach = (create_flags & 0x2u) != 0;
+    std::shared_ptr<NtObject> th;
+    NTSTATUS st = create_local_guest_thread_impl(start_routine, start_param, tf.x[18],
+        stack_reserve, stack_commit, suspended, skip_attach, th);
+    if (st != STATUS_SUCCESS) return st;
+    uint64_t teb_va = th->thread_teb_va;
 
     struct PS_ATTRIBUTE {
         ULONG_PTR Attribute;
@@ -865,20 +880,31 @@ NTSTATUS sys_NtSetInformationProcess(TrapFrame& tf) {
         size_t max_entries = (buf_len - 16) / sizeof(THREAD_TLS_INFORMATION);
         size_t cnt = std::min<size_t>(info->ThreadDataCount, max_entries);
 
-        for (size_t idx = 0; idx < cnt; ++idx) {
-            TEB* teb = (idx == 0) ? caller_teb : nullptr;
-            if (!teb && info->ThreadData[idx].ThreadId != 0) {
-                std::lock_guard<std::mutex> lk(g_thread_map_mu);
-                auto it = g_threads_by_tid.find(static_cast<int>(info->ThreadData[idx].ThreadId));
-                if (it != g_threads_by_tid.end()) {
-                    if (auto sp = it->second.lock()) {
-                        teb = reinterpret_cast<TEB*>(sp->thread_teb_va);
+        std::vector<TEB*> live_tebs;
+        auto add_teb = [&](TEB* t) {
+            if (!t) return;
+            for (TEB* e : live_tebs) if (e == t) return;
+            live_tebs.push_back(t);
+        };
+        add_teb(caller_teb);
+        if (uint64_t mteb = kernel_launch_config().main_teb_addr) {
+            add_teb(reinterpret_cast<TEB*>(mteb));
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_thread_map_mu);
+            for (const auto& [tid, wp] : g_threads_by_tid) {
+                if (auto sp = wp.lock()) {
+                    if (!sp->thread_exited && sp->thread_teb_va) {
+                        add_teb(reinterpret_cast<TEB*>(sp->thread_teb_va));
                     }
                 }
             }
+        }
+
+        for (size_t idx = 0; idx < cnt; ++idx) {
+            TEB* teb = (idx < live_tebs.size()) ? live_tebs[idx] : nullptr;
             if (!teb) {
                 info->ThreadData[idx].Flags = 0x1;
-                info->ThreadData[idx].TlsData = 0;
                 continue;
             }
             uint64_t sentinel = reinterpret_cast<uint64_t>(&teb->ThreadLocalStoragePointer);
@@ -997,6 +1023,13 @@ NTSTATUS sys_NtContinue(TrapFrame& tf) {
     const auto* ctx = reinterpret_cast<const ARM64_CONTEXT*>(arg_at(tf, 0));
     if (!ctx) return STATUS_INVALID_PARAMETER;
 
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [Continue] pc=0x%llx lr=0x%llx sp=0x%llx x0=0x%llx\n",
+            static_cast<unsigned long long>(ctx->Pc),
+            static_cast<unsigned long long>(ctx->Lr),
+            static_cast<unsigned long long>(ctx->Sp),
+            static_cast<unsigned long long>(ctx->X[0]));
+    }
     if (SyscallTable::instance().trace_enabled() &&
         (ctx->X[0] == 0x40010006ULL || ctx->X[0] == 0x4001000AULL)) {
         const auto base_va = reinterpret_cast<uint64_t>(ctx);
@@ -1035,11 +1068,78 @@ NTSTATUS sys_NtRaiseException(TrapFrame& tf) {
     bool first_chance = (arg_at(tf, 2) & 0xFFu) != 0;
     uint64_t dispatcher = kernel_launch_config().ki_user_exception_dispatcher;
 
-    if (!first_chance || dispatcher == 0 || !is_mapped_va(exc_va) || !is_mapped_va(ctx_va)) {
-        uint32_t code = is_mapped_va(exc_va) ? *reinterpret_cast<const uint32_t*>(exc_va) : 0;
-        std::fprintf(stderr, "[ntkernel][EXC] Unhandled NtRaiseException code=0x%08x first=%d\n",
-            code, first_chance ? 1 : 0);
-        return STATUS_UNSUCCESSFUL;
+    if (!is_mapped_va(exc_va) || !is_mapped_va(exc_va + 0x98 - 1) ||
+        !is_mapped_va(ctx_va) || !is_mapped_va(ctx_va + sizeof(ARM64_CONTEXT) - 1))
+        return STATUS_ACCESS_VIOLATION;
+
+    if (!first_chance) {
+        // returning error makes ntdll recurse on the same stack
+        uint32_t code = 0;
+        uint32_t nparams = 0;
+        uint64_t params[4] = {};
+        std::memcpy(&code, reinterpret_cast<const void*>(exc_va), sizeof(code));
+        std::memcpy(&nparams, reinterpret_cast<const uint8_t*>(exc_va) + 0x18, sizeof(nparams));
+        if (nparams > 4) nparams = 4;
+        if (nparams > 0) {
+            std::memcpy(params, reinterpret_cast<const uint8_t*>(exc_va) + 0x20, nparams * 8);
+        }
+        auto* context = reinterpret_cast<const ARM64_CONTEXT*>(ctx_va);
+        std::fprintf(stderr, "[ntkernel][EXC] Unhandled second-chance exception 0x%08x "
+            "pc=0x%llx lr=0x%llx fp=0x%llx sp=0x%llx tid=%d\n", code,
+            static_cast<unsigned long long>(context->Pc),
+            static_cast<unsigned long long>(context->Lr),
+            static_cast<unsigned long long>(context->Fp),
+            static_cast<unsigned long long>(context->Sp), static_cast<int>(::gettid()));
+        if (code == 0xE06D7363u && nparams >= 3) {
+            uint64_t obj_va = params[1];
+            uint64_t ti_va = params[2];
+            uint64_t mod_base = (nparams >= 4) ? params[3] : 0;
+            const char* type_name = "?";
+            if (mod_base && is_mapped_va(ti_va) && is_mapped_va(ti_va + 15)) {
+                uint32_t cta_rva = 0;
+                std::memcpy(&cta_rva, reinterpret_cast<const uint8_t*>(ti_va) + 12, 4);
+                uint64_t cta_va = mod_base + cta_rva;
+                if (cta_rva && is_mapped_va(cta_va) && is_mapped_va(cta_va + 7)) {
+                    uint32_t ct_rva = 0;
+                    std::memcpy(&ct_rva, reinterpret_cast<const uint8_t*>(cta_va) + 4, 4);
+                    uint64_t ct_va = mod_base + ct_rva;
+                    if (ct_rva && is_mapped_va(ct_va) && is_mapped_va(ct_va + 7)) {
+                        uint32_t td_rva = 0;
+                        std::memcpy(&td_rva, reinterpret_cast<const uint8_t*>(ct_va) + 4, 4);
+                        uint64_t td_va = mod_base + td_rva;
+                        if (td_rva && is_mapped_va(td_va + 16) && is_mapped_va(td_va + 143)) {
+                            type_name = reinterpret_cast<const char*>(td_va + 16);
+                        }
+                    }
+                }
+            }
+            uint32_t dwords[4] = {};
+            if (is_mapped_va(obj_va) && is_mapped_va(obj_va + 15)) {
+                std::memcpy(dwords, reinterpret_cast<const void*>(obj_va), sizeof(dwords));
+            }
+            std::fprintf(stderr, "[ntkernel][EXC] C++ throw mod=0x%llx type='%s' obj=0x%llx "
+                "w0=0x%08x w1=0x%08x w2=0x%08x w3=0x%08x\n",
+                static_cast<unsigned long long>(mod_base), type_name,
+                static_cast<unsigned long long>(obj_va),
+                dwords[0], dwords[1], dwords[2], dwords[3]);
+        }
+        uint64_t fp = context->Fp;
+        for (int depth = 0; depth < 12 && fp >= 0x10000ULL && (fp & 7ULL) == 0 &&
+            is_mapped_va(fp) && is_mapped_va(fp + 15); ++depth) {
+            uint64_t next_fp = 0, ret_lr = 0;
+            std::memcpy(&next_fp, reinterpret_cast<const void*>(fp), 8);
+            std::memcpy(&ret_lr, reinterpret_cast<const uint8_t*>(fp) + 8, 8);
+            std::fprintf(stderr, "[ntkernel][EXC]   bt[%d] lr=0x%llx fp=0x%llx\n",
+                depth, static_cast<unsigned long long>(ret_lr),
+                static_cast<unsigned long long>(fp));
+            if (next_fp <= fp) break;
+            fp = next_fp;
+        }
+        _exit((code & 0xff) ? static_cast<int>(code & 0xff) : 1);
+    }
+    if (!dispatcher) {
+        std::fprintf(stderr, "[ntkernel][EXC] No guest exception dispatcher installed\n");
+        return STATUS_NOT_IMPLEMENTED;
     }
 
     const auto* src_ctx = reinterpret_cast<const ARM64_CONTEXT*>(ctx_va);
@@ -1114,6 +1214,20 @@ REGISTER_NT_SYSCALL(NtRaiseHardError, 0x0169, sys_NtRaiseHardError);
 REGISTER_NT_SYSCALL(NtRaiseException, 0x0174, sys_NtRaiseException);
 REGISTER_NT_SYSCALL(NtSuspendThread, 0x01CF, sys_NtSuspendThread);
 REGISTER_NT_SYSCALL(NtTestAlert, 0x01D3, sys_NtTestAlert);
+}
+
+bool is_local_guest_thread(uint32_t tid) {
+    if (tid == static_cast<uint32_t>(::getpid())) return true;
+    std::lock_guard<std::mutex> lock(g_thread_map_mu);
+    auto it = g_threads_by_tid.find(static_cast<int>(tid));
+    return it != g_threads_by_tid.end() && !it->second.expired();
+}
+
+NTSTATUS spawn_worker_guest_thread(uint64_t start_routine, uint64_t start_param,
+    uint64_t caller_teb_va, size_t stack_reserve, size_t stack_commit) {
+    std::shared_ptr<NtObject> th;
+    return create_local_guest_thread_impl(start_routine, start_param, caller_teb_va,
+        stack_reserve, stack_commit, false, false, th);
 }
 
 void link_syscalls_process() {}

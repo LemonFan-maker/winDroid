@@ -191,6 +191,8 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
                 std::memcpy(b + 0x0100 + 0x38, &maj, 2);
                 std::memcpy(b + 0x0100 + 0x3A, &minv, 2);
                 std::memcpy(b + 0x0100 + 0x3C, &bld, 2);
+                uint64_t ini_srv = kSrvBase + 0x1400ULL;
+                std::memcpy(b + 0x0100 + 0x170, &ini_srv, 8); // IniFileMapping
                 std::memcpy(b + 0x0100 + 0x9E8, &bssd_srv, 8);
                 ::munmap(sm, kSharedSize);
             }
@@ -274,6 +276,11 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
 
         *base_ptr = img.base;
         *view_size_ptr = img.size;
+        struct stat st{};
+        bool has_id = (!sec->host_path.empty() && ::stat(sec->host_path.c_str(), &st) == 0);
+        VirtualMemoryManager::instance().register_view(img.base, img.size, sec->name,
+            has_id ? static_cast<uint64_t>(st.st_dev) : 0,
+            has_id ? static_cast<uint64_t>(st.st_ino) : 0, has_id);
         std::fprintf(stderr,
             "[ntkernel] Dynamically mapped DLL '%s' @ 0x%llx (size=0x%zx, ssns=%zu)\n",
             sec->host_path.c_str(),
@@ -307,7 +314,11 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
 
     *base_ptr = reinterpret_cast<uint64_t>(mapped);
     *view_size_ptr = len;
-    VirtualMemoryManager::instance().register_view(*base_ptr, len, sec->name);
+    struct stat st{};
+    bool has_id = (sec->fd >= 0 && ::fstat(sec->fd, &st) == 0);
+    VirtualMemoryManager::instance().register_view(*base_ptr, len, sec->name,
+        has_id ? static_cast<uint64_t>(st.st_dev) : 0,
+        has_id ? static_cast<uint64_t>(st.st_ino) : 0, has_id);
     return STATUS_SUCCESS;
 }
 

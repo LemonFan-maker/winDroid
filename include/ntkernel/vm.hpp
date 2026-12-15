@@ -45,15 +45,20 @@ public:
     void register_image(uint64_t base, size_t size);
     bool find_image(uint64_t addr, uint64_t& out_base, size_t& out_size);
 
-    void register_view(uint64_t base, size_t size, const std::string& nt_path);
+    void register_view(uint64_t base, size_t size, const std::string& nt_path,
+        uint64_t dev = 0, uint64_t ino = 0, bool has_file_id = false);
     void unregister_view(uint64_t base);
     bool find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path);
+    NTSTATUS are_mapped_files_same(uint64_t addr1, uint64_t addr2);
 
 private:
     struct MappedView {
         uint64_t base = 0;
         size_t size = 0;
         std::string nt_path;
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+        bool has_file_id = false;
     };
     VirtualMemoryManager() = default;
     std::mutex mu_;

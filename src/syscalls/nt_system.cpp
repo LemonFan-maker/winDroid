@@ -114,6 +114,17 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
+    if (info_cls == 0x3A) {
+        if (ret_len) *ret_len = sizeof(ULONG);
+        if (buf_len < sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf) return STATUS_ACCESS_VIOLATION;
+        const long line = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+        const ULONG alignment = line >= 64 && line <= 4096 && (line & (line - 1)) == 0
+            ? static_cast<ULONG>(line) : 64;
+        std::memcpy(buf, &alignment, sizeof(alignment));
+        return STATUS_SUCCESS;
+    }
+
     if (info_cls == 0xC5) {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -233,6 +244,28 @@ NTSTATUS sys_NtQuerySystemInformationEx(TrapFrame& tf) {
         }
         std::memcpy(out_b, record, rec_size);
         return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 0xD2) {
+        if (!in_b || in_len < 8 || !out_b || out_len < 24) {
+            if (ret_len) *ret_len = 24;
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        uint32_t feature_id = 0;
+        std::memcpy(&feature_id, in_b + 4, 4);
+        std::memset(out_b, 0, 24);
+        uint64_t stamp = 1;
+        std::memcpy(out_b, &stamp, 8);
+        if (ret_len) *ret_len = 24;
+
+        // Disable Win11 fail-fast on missing XAML taskbar extension so explorer uses in-proc tray.
+        if (feature_id == 42537950u) {
+            uint32_t flags = 0x8u | (1u << 4); // Priority=8, EnabledState=Disabled
+            std::memcpy(out_b + 8, &feature_id, 4);
+            std::memcpy(out_b + 12, &flags, 4);
+            return STATUS_SUCCESS;
+        }
+        return static_cast<NTSTATUS>(0xC0000225u); // STATUS_NOT_FOUND
     }
 
     return STATUS_INVALID_INFO_CLASS;

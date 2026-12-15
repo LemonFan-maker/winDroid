@@ -61,6 +61,8 @@ public:
 
     void mount_standard_hives(const std::string& sandbox_root);
     bool mount_hive(const std::string& nt_prefix, const std::string& host_file_path);
+    std::string key_display_name(const std::string& normalized_path,
+        uint32_t hive_id, uint32_t key_cell) const;
 
     bool open_key(uint32_t parent_hive_id,
         uint32_t parent_cell,

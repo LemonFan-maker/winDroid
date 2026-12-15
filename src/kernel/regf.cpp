@@ -414,10 +414,27 @@ void RegistryManager::ensure_seed_unlocked() {
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft",
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows",
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
         "\\Registry\\User\\S-1-5-18\\Control Panel",
         "\\Registry\\User\\S-1-5-18\\Control Panel\\Desktop",
         "\\Registry\\User\\S-1-5-18\\Environment",
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Notepad",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Metadata",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Index\\UserSid\\S-1-5-18\\1",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Data\\1",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageFamily\\Index\\PackageFamilyName",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Package\\Index\\PackageFullName",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Package\\Data",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageUser\\Index\\UserAndPackage",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageUser\\Data",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\AppExtension\\Index\\Name",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\AppExtension\\Data",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\ApplicationExtension\\Data",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Application\\Data",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PkgExtension\\Index\\Name",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PkgExtension\\Data",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageExtension\\Data",
     };
     for (const char* s : seeds) {
         std::string norm = normalize_reg_path("", s);
@@ -432,6 +449,65 @@ void RegistryManager::ensure_seed_unlocked() {
         rv.data.assign(4, 0);
         np.value_order.push_back("showstorebanner");
         np.values["showstorebanner"] = std::move(rv);
+    }
+    {
+        std::string adv_norm = normalize_reg_path("",
+            "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+        auto& adv = overlay_[adv_norm];
+        RegistryValue smi{};
+        smi.name = "StartMenuInit";
+        smi.type = 4;
+        smi.data = {13, 0, 0, 0};
+        adv.value_order.push_back("startmenuinit");
+        adv.values["startmenuinit"] = std::move(smi);
+    }
+    {
+        auto add_sz = [](auto& k, const char* name, const char* key_lo, const char* val) {
+            RegistryValue rv{};
+            rv.name = name;
+            rv.type = 1;
+            for (const char* p = val; *p; ++p) {
+                rv.data.push_back(static_cast<uint8_t>(*p));
+                rv.data.push_back(0);
+            }
+            rv.data.push_back(0);
+            rv.data.push_back(0);
+            k.value_order.push_back(key_lo);
+            k.values[key_lo] = std::move(rv);
+        };
+        std::string desk_norm = normalize_reg_path("", "\\Registry\\User\\S-1-5-18\\Control Panel\\Desktop");
+        auto& desk = overlay_[desk_norm];
+        add_sz(desk, "WallPaper", "wallpaper", "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg");
+        add_sz(desk, "WallpaperStyle", "wallpaperstyle", "10");
+        add_sz(desk, "TileWallpaper", "tilewallpaper", "0");
+    }
+    {
+        // Volatile cache normally built at boot by StateRepository service.
+        std::string sr_norm = normalize_reg_path("",
+            "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Metadata");
+        auto& sr = overlay_[sr_norm];
+        RegistryValue rv{};
+        rv.name = "Revision";
+        rv.type = 4;
+        rv.data = {1, 0, 0, 0};
+        sr.value_order.push_back("revision");
+        sr.values["revision"] = std::move(rv);
+
+        std::string u_norm = normalize_reg_path("",
+            "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Data\\1");
+        auto& u = overlay_[u_norm];
+        RegistryValue sid{};
+        sid.name = "UserSid";
+        sid.type = 1; // REG_SZ
+        const char* sid_str = "S-1-5-18";
+        for (size_t i = 0; sid_str[i]; ++i) {
+            sid.data.push_back(static_cast<uint8_t>(sid_str[i]));
+            sid.data.push_back(0);
+        }
+        sid.data.push_back(0);
+        sid.data.push_back(0);
+        u.value_order.push_back("usersid");
+        u.values["usersid"] = std::move(sid);
     }
 }
 
@@ -489,6 +565,22 @@ void RegistryManager::mount_standard_hives(const std::string& sandbox_root) {
             mount_hive(c.nt_prefix, sandbox_root + c.rel2);
         }
     }
+}
+
+std::string RegistryManager::key_display_name(const std::string& normalized_path,
+    uint32_t hive_id, uint32_t key_cell) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    // winrt compares leaf casing
+    for (const auto& mh : hives_) {
+        if (mh.id == hive_id && key_cell != mh.hive.root_cell()) {
+            auto name = mh.hive.key_name(key_cell);
+            if (!name.empty()) return name;
+        }
+    }
+    auto it = overlay_.find(normalized_path);
+    if (it != overlay_.end() && !it->second.display_name.empty())
+        return it->second.display_name;
+    return normalized_path.substr(normalized_path.find_last_of('\\') + 1);
 }
 
 bool RegistryManager::open_key_ex(const std::string& parent_path,

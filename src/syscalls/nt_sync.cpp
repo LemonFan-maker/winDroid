@@ -312,6 +312,9 @@ NTSTATUS sys_NtCreateEvent(TrapFrame& tf) {
 NTSTATUS sys_NtOpenEvent(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [OpenEvent] '%s'\n", oa.full_name.c_str());
+    }
     if (!out_h || oa.full_name.empty()) return STATUS_INVALID_PARAMETER;
     if (SessionClient::instance().is_connected()) {
         uint64_t sid = 0;
@@ -325,7 +328,51 @@ NTSTATUS sys_NtOpenEvent(TrapFrame& tf) {
         }
     }
     auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Event);
-    if (!existing) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!existing) {
+        std::string lower = oa.full_name;
+        for (char& c : lower) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        static const char* const kLowConds[] = {
+            "\\kernelobjects\\maximumcommitcondition",
+            "\\kernelobjects\\lowmemorycondition",
+            "\\kernelobjects\\lowcommitcondition",
+            "\\kernelobjects\\lowpagedpoolcondition",
+            "\\kernelobjects\\lownonpagedpoolcondition",
+        };
+        static const char* const kHighConds[] = {
+            "\\kernelobjects\\highmemorycondition",
+            "\\kernelobjects\\highcommitcondition",
+            "\\kernelobjects\\highpagedpoolcondition",
+            "\\kernelobjects\\highnonpagedpoolcondition",
+        };
+        bool matched = false;
+        bool init_sig = false;
+        for (const char* s : kLowConds) {
+            if (lower == s) {
+                matched = true;
+                init_sig = false;
+                break;
+            }
+        }
+        if (!matched) {
+            for (const char* s : kHighConds) {
+                if (lower == s) {
+                    matched = true;
+                    init_sig = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) return STATUS_OBJECT_NAME_NOT_FOUND;
+        auto obj = std::make_shared<NtObject>();
+        obj->type = NtObjectType::Event;
+        obj->name = oa.full_name;
+        obj->manual_reset = true;
+        obj->signaled = init_sig;
+        ObjectManager::instance().register_named(oa.full_name, obj);
+        existing = std::move(obj);
+    }
     *out_h = ObjectManager::instance().insert(existing);
     return STATUS_SUCCESS;
 }
@@ -464,6 +511,9 @@ NTSTATUS sys_NtCreateMutant(TrapFrame& tf) {
 NTSTATUS sys_NtOpenMutant(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [OpenMutant] '%s'\n", oa.full_name.c_str());
+    }
     if (!out_h || oa.full_name.empty()) return STATUS_INVALID_PARAMETER;
     if (SessionClient::instance().is_connected()) {
         uint64_t sid = 0;
@@ -925,6 +975,28 @@ NTSTATUS sys_NtOpenIoCompletion(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+void maybe_spawn_wf_worker(const std::shared_ptr<NtObject>& wf, uint64_t caller_teb_va) {
+    if (!wf) return;
+    uint64_t start_fn = 0;
+    uint64_t start_param = 0;
+    size_t s_res = 0, s_com = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (wf->wf_shutdown || wf->wf_paused || wf->wf_start_routine < 0x10000ULL) return;
+        uint32_t cap = std::min<uint32_t>(std::max<uint32_t>(wf->wf_max_threads, 1u), 32u);
+        if (wf->wf_waiting_workers > 0 || wf->wf_live_workers >= cap) return;
+        ++wf->wf_live_workers;
+        start_fn = wf->wf_start_routine;
+        start_param = wf->wf_start_parameter;
+        s_res = static_cast<size_t>(wf->wf_stack_reserve);
+        s_com = static_cast<size_t>(wf->wf_stack_commit);
+    }
+    if (spawn_worker_guest_thread(start_fn, start_param, caller_teb_va, s_res, s_com) != STATUS_SUCCESS) {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (wf->wf_live_workers > 0) --wf->wf_live_workers;
+    }
+}
+
 NTSTATUS sys_NtSetIoCompletion(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     uint64_t key = arg_at(tf, 1);
@@ -934,12 +1006,15 @@ NTSTATUS sys_NtSetIoCompletion(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
 
+    std::shared_ptr<NtObject> wf;
     {
         std::lock_guard<std::mutex> lk(g_sync_mu);
         obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
         obj->signaled = true;
+        wf = obj->iocp_worker_factory.lock();
     }
     g_sync_cv.notify_all();
+    maybe_spawn_wf_worker(wf, tf.x[18]);
     return STATUS_SUCCESS;
 }
 
@@ -952,12 +1027,15 @@ NTSTATUS sys_NtSetIoCompletionEx(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
 
+    std::shared_ptr<NtObject> wf;
     {
         std::lock_guard<std::mutex> lk(g_sync_mu);
         obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
         obj->signaled = true;
+        wf = obj->iocp_worker_factory.lock();
     }
     g_sync_cv.notify_all();
+    maybe_spawn_wf_worker(wf, tf.x[18]);
     return STATUS_SUCCESS;
 }
 
@@ -1079,6 +1157,16 @@ NTSTATUS sys_NtCancelWaitCompletionPacket(TrapFrame& /*tf*/) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtAllocateReserveObject(TrapFrame& tf) {
+    auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    if (!out_h) return STATUS_INVALID_PARAMETER;
+    auto obj = std::make_shared<NtObject>();
+    obj->type = NtObjectType::IoCompletion;
+    obj->name = "\\ReserveObject";
+    *out_h = ObjectManager::instance().insert(std::move(obj));
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS sys_NtCreateWorkerFactory(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
@@ -1098,9 +1186,16 @@ NTSTATUS sys_NtCreateWorkerFactory(TrapFrame& tf) {
     obj->wf_process_handle = proc_h;
     obj->wf_start_routine = start_routine;
     obj->wf_start_parameter = start_parameter;
-    obj->wf_max_threads = (max_threads > 0) ? max_threads : 4u;
+    obj->wf_max_threads = (max_threads > 0) ? max_threads : 32u;
     obj->wf_stack_reserve = stack_reserve;
     obj->wf_stack_commit = stack_commit;
+
+    if (auto iocp = ObjectManager::instance().get(iocp_h)) {
+        if (iocp->type == NtObjectType::IoCompletion) {
+            std::lock_guard<std::mutex> lk(g_sync_mu);
+            iocp->iocp_worker_factory = obj;
+        }
+    }
 
     *out_h = ObjectManager::instance().insert(std::move(obj));
     return STATUS_SUCCESS;
@@ -1158,6 +1253,12 @@ NTSTATUS sys_NtQueryInformationWorkerFactory(TrapFrame& tf) {
 NTSTATUS sys_NtReleaseWorkerFactoryWorker(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(arg_at(tf, 0));
     if (!obj || obj->type != NtObjectType::WorkerFactory) return STATUS_INVALID_HANDLE;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        ++obj->wf_pending_releases;
+    }
+    g_sync_cv.notify_one();
+    maybe_spawn_wf_worker(obj, tf.x[18]);
     return STATUS_SUCCESS;
 }
 
@@ -1170,14 +1271,72 @@ NTSTATUS sys_NtWorkerFactoryWorkerReady(TrapFrame& tf) {
 NTSTATUS sys_NtShutdownWorkerFactory(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(arg_at(tf, 0));
     if (!obj || obj->type != NtObjectType::WorkerFactory) return STATUS_INVALID_HANDLE;
-    obj->wf_shutdown = true;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        obj->wf_shutdown = true;
+    }
     g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtWaitForWorkViaWorkerFactory(TrapFrame& tf) {
+    struct GuestFileIoCompletionInfo {
+        uint64_t KeyContext;
+        uint64_t ApcContext;
+        IO_STATUS_BLOCK IoStatusBlock;
+    };
     auto obj = ObjectManager::instance().get(arg_at(tf, 0));
+    auto* packets = reinterpret_cast<GuestFileIoCompletionInfo*>(arg_at(tf, 1));
+    ULONG max_count = static_cast<ULONG>(arg_at(tf, 2));
+    auto* returned_ptr = reinterpret_cast<ULONG*>(arg_at(tf, 3));
     if (!obj || obj->type != NtObjectType::WorkerFactory) return STATUS_INVALID_HANDLE;
+    if (!packets || max_count == 0 || !returned_ptr) return STATUS_INVALID_PARAMETER;
+
+    auto iocp = ObjectManager::instance().get(obj->wf_iocp_handle);
+    if (iocp && iocp->type != NtObjectType::IoCompletion) iocp.reset();
+
+    std::unique_lock<std::mutex> lk(g_sync_mu);
+    ++obj->wf_waiting_workers;
+    auto ready = [&]() {
+        return obj->wf_shutdown || obj->wf_pending_releases > 0 ||
+            (iocp && !iocp->iocp_queue.empty());
+    };
+    if (!ready()) {
+        g_sync_cv.wait_for(lk, std::chrono::seconds(5), ready);
+    }
+    if (obj->wf_waiting_workers > 0) --obj->wf_waiting_workers;
+
+    if (obj->wf_shutdown) {
+        if (obj->wf_live_workers > 0) --obj->wf_live_workers;
+        *returned_ptr = 0;
+        return static_cast<NTSTATUS>(0x00000080u);
+    }
+
+    if (iocp && !iocp->iocp_queue.empty()) {
+        ULONG n = 0;
+        while (n < max_count && !iocp->iocp_queue.empty()) {
+            IoCompletionPacket pkt = iocp->iocp_queue.front();
+            iocp->iocp_queue.pop_front();
+            packets[n].KeyContext = pkt.key_context;
+            packets[n].ApcContext = pkt.apc_context;
+            packets[n].IoStatusBlock.Status = pkt.status;
+            packets[n].IoStatusBlock.Information = pkt.information;
+            ++n;
+        }
+        iocp->signaled = !iocp->iocp_queue.empty();
+        *returned_ptr = n;
+        return STATUS_SUCCESS;
+    }
+
+    if (obj->wf_pending_releases > 0) {
+        --obj->wf_pending_releases;
+        std::memset(&packets[0], 0, sizeof(GuestFileIoCompletionInfo));
+        *returned_ptr = 1;
+        return STATUS_SUCCESS;
+    }
+
+    if (obj->wf_live_workers > obj->wf_min_threads) --obj->wf_live_workers;
+    *returned_ptr = 0;
     return STATUS_TIMEOUT;
 }
 
@@ -1208,6 +1367,7 @@ REGISTER_NT_SYSCALL(NtCreateSemaphore, 0x00C2, sys_NtCreateSemaphore);
 REGISTER_NT_SYSCALL(NtCreateTimer, 0x00CB, sys_NtCreateTimer);
 REGISTER_NT_SYSCALL(NtCreateTimer2, 0x00CC, sys_NtCreateTimer2);
 REGISTER_NT_SYSCALL(NtCreateWaitCompletionPacket, 0x00D2, sys_NtCreateWaitCompletionPacket);
+REGISTER_NT_SYSCALL(NtAllocateReserveObject, 0x0074, sys_NtAllocateReserveObject);
 REGISTER_NT_SYSCALL(NtCreateWorkerFactory, 0x00D5, sys_NtCreateWorkerFactory);
 REGISTER_NT_SYSCALL(NtOpenIoCompletion, 0x0129, sys_NtOpenIoCompletion);
 REGISTER_NT_SYSCALL(NtOpenMutant, 0x012F, sys_NtOpenMutant);
@@ -1264,6 +1424,54 @@ void alert_thread_by_tid(uint32_t tid) {
     uint32_t* word = get_thread_alert_word(tid);
     __atomic_store_n(word, 1u, __ATOMIC_SEQ_CST);
     ::syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+
+NTSTATUS wait_for_objects_timeout_ms(ULONG count, const HANDLE* handles,
+    bool wait_all, uint32_t timeout_ms) {
+    if (count == 0 || count > 64 || !handles) return STATUS_INVALID_PARAMETER;
+    std::vector<std::shared_ptr<NtObject>> objs(count);
+    for (ULONG i = 0; i < count; ++i) {
+        objs[i] = ObjectManager::instance().get(handles[i]);
+        if (!objs[i]) return STATUS_INVALID_HANDLE;
+    }
+
+    auto check_ready = [&](NTSTATUS& out_status) -> bool {
+        if (wait_all) {
+            for (ULONG i = 0; i < count; ++i) {
+                auto& o = objs[i];
+                if (o->type == NtObjectType::Timer) refresh_timer_state_unlocked(o);
+                if (o->type == NtObjectType::Thread && o->thread_is_local && !o->thread_exited) return false;
+                if ((o->type == NtObjectType::Event || o->type == NtObjectType::Timer) && !o->signaled) return false;
+                if (o->type == NtObjectType::Semaphore && o->sem_count <= 0) return false;
+                if (o->type == NtObjectType::IoCompletion && !o->signaled && o->iocp_queue.empty()) return false;
+            }
+            for (ULONG i = 0; i < count; ++i) try_consume_object_unlocked(objs[i]);
+            out_status = STATUS_WAIT_0;
+            return true;
+        }
+        for (ULONG i = 0; i < count; ++i) {
+            if (try_consume_object_unlocked(objs[i])) {
+                out_status = static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::unique_lock<std::mutex> lk(g_sync_mu);
+    NTSTATUS ready_status = STATUS_WAIT_0;
+    if (check_ready(ready_status)) return ready_status;
+    if (timeout_ms == 0) return STATUS_TIMEOUT;
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (rem <= std::chrono::milliseconds(0)) break;
+        g_sync_cv.wait_for(lk, std::min(rem, std::chrono::milliseconds(10)));
+        if (check_ready(ready_status)) return ready_status;
+    }
+    return check_ready(ready_status) ? ready_status : STATUS_TIMEOUT;
 }
 
 void link_syscalls_sync() {}

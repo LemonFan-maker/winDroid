@@ -38,18 +38,19 @@ bool extract_key_target(const OBJECT_ATTRIBUTES* oa,
     return true;
 }
 
-void write_ascii_as_utf16(uint8_t* dst, const std::string& s) {
-    for (size_t i = 0; i < s.size(); ++i) {
-        uint16_t ch = static_cast<uint8_t>(s[i]);
-        std::memcpy(dst + i * 2, &ch, 2);
+void write_ascii_as_utf16_partial(uint8_t* dst, const std::string& s, ULONG max_bytes) {
+    ULONG pos = 0;
+    for (size_t i = 0; i < s.size() && pos < max_bytes; ++i) {
+        uint8_t b[2] = {static_cast<uint8_t>(s[i]), 0};
+        ULONG n = std::min<ULONG>(2, max_bytes - pos);
+        std::memcpy(dst + pos, b, n);
+        pos += n;
     }
 }
 
-std::string leaf_key_name(const std::string& full_path) {
-    if (full_path.empty()) return {};
-    auto pos = full_path.find_last_of('\\');
-    if (pos == std::string::npos) return full_path;
-    return full_path.substr(pos + 1);
+std::string leaf_key_name(const NtObject& key) {
+    return RegistryManager::instance().key_display_name(
+        key.key_path, key.key_hive_id, key.key_cell_offset);
 }
 
 NTSTATUS open_key_common(TrapFrame& tf) {
@@ -201,24 +202,24 @@ NTSTATUS write_key_value_info(const RegistryValue& rv,
         const ULONG name_bytes = static_cast<ULONG>(rv.name.size() * 2);
         const ULONG needed = 12 + name_bytes;
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return (buf_len >= 12 && buf) ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
+        if (!buf || buf_len < 12) return STATUS_BUFFER_TOO_SMALL;
         ULONG hdr[3] = {0, rv.type, name_bytes};
         std::memcpy(buf, hdr, sizeof(hdr));
-        write_ascii_as_utf16(buf + 12, rv.name);
-        return STATUS_SUCCESS;
+        write_ascii_as_utf16_partial(buf + 12, rv.name, buf_len - 12);
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
     if (info_cls == 2) {
         const ULONG needed = 12 + static_cast<ULONG>(rv.data.size());
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return (buf_len >= 12 && buf) ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
-
+        if (!buf || buf_len < 12) return STATUS_BUFFER_TOO_SMALL;
         ULONG hdr[3] = {0, rv.type, static_cast<ULONG>(rv.data.size())};
         std::memcpy(buf, hdr, sizeof(hdr));
-        if (!rv.data.empty()) {
-            std::memcpy(buf + 12, rv.data.data(), rv.data.size());
+        const size_t copy_len = std::min<size_t>(buf_len - 12, rv.data.size());
+        if (copy_len > 0) {
+            std::memcpy(buf + 12, rv.data.data(), copy_len);
         }
-        return STATUS_SUCCESS;
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
     if (info_cls == 1) {
@@ -226,16 +227,16 @@ NTSTATUS write_key_value_info(const RegistryValue& rv,
         const ULONG data_offset = (20 + name_bytes + 7) & ~7u;
         const ULONG needed = data_offset + static_cast<ULONG>(rv.data.size());
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return (buf_len >= 20 && buf) ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
-
-        std::memset(buf, 0, needed);
+        if (!buf || buf_len < 20) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(buf, 0, std::min(buf_len, needed));
         ULONG hdr[5] = {0, rv.type, data_offset, static_cast<ULONG>(rv.data.size()), name_bytes};
         std::memcpy(buf, hdr, sizeof(hdr));
-        write_ascii_as_utf16(buf + 20, rv.name);
-        if (!rv.data.empty()) {
-            std::memcpy(buf + data_offset, rv.data.data(), rv.data.size());
+        write_ascii_as_utf16_partial(buf + 20, rv.name, buf_len - 20);
+        if (buf_len > data_offset && !rv.data.empty()) {
+            const size_t copy_len = std::min<size_t>(buf_len - data_offset, rv.data.size());
+            std::memcpy(buf + data_offset, rv.data.data(), copy_len);
         }
-        return STATUS_SUCCESS;
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
     return STATUS_INVALID_INFO_CLASS;
@@ -293,39 +294,39 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
     if (!obj || obj->type != NtObjectType::Key) return STATUS_INVALID_HANDLE;
 
     if (info_cls == 0) {
-        std::string leaf = leaf_key_name(obj->key_path);
+        std::string leaf = leaf_key_name(*obj);
         ULONG name_bytes = static_cast<ULONG>(leaf.size() * 2);
         ULONG needed = 16 + name_bytes;
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
-        std::memset(buf, 0, needed);
+        if (!buf || buf_len < 16) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(buf, 0, std::min(buf_len, needed));
         std::memcpy(buf + 12, &name_bytes, 4);
-        write_ascii_as_utf16(buf + 16, leaf);
-        return STATUS_SUCCESS;
+        write_ascii_as_utf16_partial(buf + 16, leaf, buf_len - 16);
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
     if (info_cls == 1) {
-        std::string leaf = leaf_key_name(obj->key_path);
+        std::string leaf = leaf_key_name(*obj);
         ULONG name_bytes = static_cast<ULONG>(leaf.size() * 2);
         ULONG needed = 24 + name_bytes;
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
-        std::memset(buf, 0, needed);
+        if (!buf || buf_len < 24) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(buf, 0, std::min(buf_len, needed));
         ULONG no_cls = 0xFFFFFFFFu;
         std::memcpy(buf + 12, &no_cls, 4);
         std::memcpy(buf + 20, &name_bytes, 4);
-        write_ascii_as_utf16(buf + 24, leaf);
-        return STATUS_SUCCESS;
+        write_ascii_as_utf16_partial(buf + 24, leaf, buf_len - 24);
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
     if (info_cls == 3) {
         ULONG name_bytes = static_cast<ULONG>(obj->key_path.size() * 2);
         ULONG needed = 4 + name_bytes;
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+        if (!buf || buf_len < 4) return STATUS_BUFFER_TOO_SMALL;
         std::memcpy(buf, &name_bytes, 4);
-        write_ascii_as_utf16(buf + 4, obj->key_path);
-        return STATUS_SUCCESS;
+        write_ascii_as_utf16_partial(buf + 4, obj->key_path, buf_len - 4);
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
     if (info_cls == 7) {
@@ -372,7 +373,7 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
             kci.Values = static_cast<ULONG>(vals.size());
             kci.MaxValueNameLen = max_val_name;
             kci.MaxValueDataLen = max_val_data;
-            kci.NameLength = static_cast<ULONG>(leaf_key_name(obj->key_path).size() * 2);
+            kci.NameLength = static_cast<ULONG>(leaf_key_name(*obj).size() * 2);
             std::memcpy(buf, &kci, needed);
             return STATUS_SUCCESS;
         }
@@ -427,23 +428,23 @@ NTSTATUS sys_NtEnumerateKey(TrapFrame& tf) {
     if (info_cls == 0) {
         const ULONG needed = 16 + name_bytes;
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return (buf_len >= 16 && buf) ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
-        std::memset(buf, 0, needed);
+        if (!buf || buf_len < 16) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(buf, 0, std::min(buf_len, needed));
         std::memcpy(buf + 12, &name_bytes, 4);
-        write_ascii_as_utf16(buf + 16, name);
-        return STATUS_SUCCESS;
+        write_ascii_as_utf16_partial(buf + 16, name, buf_len - 16);
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
     if (info_cls == 1) {
         const ULONG needed = 24 + name_bytes;
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return (buf_len >= 24 && buf) ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;
-        std::memset(buf, 0, needed);
+        if (!buf || buf_len < 24) return STATUS_BUFFER_TOO_SMALL;
+        std::memset(buf, 0, std::min(buf_len, needed));
         ULONG no_cls = 0xFFFFFFFFu;
         std::memcpy(buf + 12, &no_cls, 4);
         std::memcpy(buf + 20, &name_bytes, 4);
-        write_ascii_as_utf16(buf + 24, name);
-        return STATUS_SUCCESS;
+        write_ascii_as_utf16_partial(buf + 24, name, buf_len - 24);
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
     return STATUS_INVALID_INFO_CLASS;
 }

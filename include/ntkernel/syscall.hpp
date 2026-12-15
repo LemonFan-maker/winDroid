@@ -67,6 +67,7 @@ struct KernelLaunchConfig {
     std::string session_sock;
     bool trace = false;
     uint64_t peb_addr = 0;
+    uint64_t main_teb_addr = 0;
     uint64_t ntdll_base = 0;
     uint64_t ldr_initialize_thunk = 0;
     uint64_t rtl_user_thread_start = 0;
@@ -76,5 +77,10 @@ struct KernelLaunchConfig {
 KernelLaunchConfig& kernel_launch_config();
 
 void register_builtin_syscalls();
+bool is_local_guest_thread(uint32_t tid);
+NTSTATUS spawn_worker_guest_thread(uint64_t start_routine, uint64_t start_param,
+    uint64_t caller_teb_va, size_t stack_reserve, size_t stack_commit);
 std::string lookup_global_atom(uint16_t atom);
+NTSTATUS wait_for_objects_timeout_ms(ULONG count, const HANDLE* handles,
+    bool wait_all, uint32_t timeout_ms);
 }

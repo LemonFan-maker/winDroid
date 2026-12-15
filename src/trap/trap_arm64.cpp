@@ -280,6 +280,11 @@ size_t patch_svc_in_range(uint64_t start, size_t len) {
     for (size_t i = 0; i < count; ++i) {
         uint32_t insn = words[i];
         if ((insn & kSvcBrkMask) == kSvcPattern) {
+            bool after_ret = (i > 0 && words[i - 1] == 0xD65F03C0u);
+            bool before_ret = (i + 1 < count && words[i + 1] == 0xD65F03C0u);
+            if (after_ret && !before_ret) {
+                continue; // skip post-ret literal/EH data (e.g. sppc.dll)
+            }
             words[i] = kBrkPattern | (insn & 0x001FFFE0u);
             ++patched;
         }

@@ -283,18 +283,21 @@ bool VirtualMemoryManager::find_image(uint64_t addr, uint64_t& out_base, size_t&
     return false;
 }
 
-void VirtualMemoryManager::register_view(uint64_t base, size_t size, const std::string& nt_path) {
+void VirtualMemoryManager::register_view(uint64_t base, size_t size, const std::string& nt_path,
+    uint64_t dev, uint64_t ino, bool has_file_id) {
     if (base == 0 || size == 0) return;
     std::lock_guard<std::mutex> lk(mu_);
     views_.erase(std::remove_if(views_.begin(), views_.end(),
         [&](const MappedView& v) { return v.base == base; }), views_.end());
-    views_.push_back(MappedView{base, size, nt_path});
+    views_.push_back(MappedView{base, size, nt_path, dev, ino, has_file_id});
 }
 
 void VirtualMemoryManager::unregister_view(uint64_t base) {
     std::lock_guard<std::mutex> lk(mu_);
     views_.erase(std::remove_if(views_.begin(), views_.end(),
         [&](const MappedView& v) { return base >= v.base && base < v.base + v.size; }), views_.end());
+    images_.erase(std::remove_if(images_.begin(), images_.end(),
+        [&](const auto& img) { return base >= img.first && base < img.first + img.second; }), images_.end());
 }
 
 bool VirtualMemoryManager::find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path) {
@@ -308,5 +311,48 @@ bool VirtualMemoryManager::find_view(uint64_t addr, uint64_t& out_base, size_t& 
         }
     }
     return false;
+}
+
+NTSTATUS VirtualMemoryManager::are_mapped_files_same(uint64_t addr1, uint64_t addr2) {
+    constexpr NTSTATUS kStatusConflictingAddresses = static_cast<NTSTATUS>(0xC0000018u);
+    constexpr NTSTATUS kStatusNotSameDevice = static_cast<NTSTATUS>(0xC00000D4u);
+    constexpr NTSTATUS kStatusInvalidAddress = static_cast<NTSTATUS>(0xC0000141u);
+    if (!addr1 || !addr2) return kStatusInvalidAddress;
+
+    std::lock_guard<std::mutex> lk(mu_);
+    const MappedView* v1 = nullptr;
+    const MappedView* v2 = nullptr;
+    for (const auto& v : views_) {
+        if (!v1 && addr1 >= v.base && addr1 < v.base + v.size) v1 = &v;
+        if (!v2 && addr2 >= v.base && addr2 < v.base + v.size) v2 = &v;
+    }
+    if (!v1 || !v2) {
+        auto in_alloc = [&](uint64_t a) {
+            for (const auto& r : regions_) {
+                if (a >= r.base && a < r.base + r.size) return true;
+            }
+            return false;
+        };
+        if (in_alloc(addr1) || in_alloc(addr2)) return kStatusConflictingAddresses;
+        return kStatusInvalidAddress;
+    }
+    if (v1 == v2) return STATUS_SUCCESS;
+    if (v1->has_file_id && v2->has_file_id) {
+        return (v1->dev == v2->dev && v1->ino == v2->ino) ? STATUS_SUCCESS : kStatusNotSameDevice;
+    }
+    if (!v1->nt_path.empty() && !v2->nt_path.empty()) {
+        if (v1->nt_path.size() == v2->nt_path.size()) {
+            bool eq = true;
+            for (size_t i = 0; i < v1->nt_path.size(); ++i) {
+                char a = v1->nt_path[i];
+                char b = v2->nt_path[i];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) { eq = false; break; }
+            }
+            if (eq) return STATUS_SUCCESS;
+        }
+    }
+    return kStatusNotSameDevice;
 }
 }

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -89,6 +90,28 @@ KUSER_SHARED_DATA* map_kuser_shared_data() {
     data->ProcessorFeatures[29] = 1;
     data->ProcessorFeatures[30] = 1;
     data->ProcessorFeatures[31] = 1;
+
+    auto* raw = reinterpret_cast<uint8_t*>(data);
+    uint16_t cycles_per_yield = 10;
+    uint32_t active_console_id = 1;
+    uint32_t phys_pages = 4 * 1024 * 1024;
+    int64_t qpc_freq = 10000000LL;
+    uint32_t cookie = 0x5A17C0DEu;
+    uint16_t unparked_cpus = 4;
+    uint32_t cpu_affinity = 0xFu;
+    uint32_t active_cpus = 4;
+    uint8_t active_groups = 1;
+    uint64_t fc_stamp = 1;
+    std::memcpy(raw + 0x2D6, &cycles_per_yield, 2);
+    std::memcpy(raw + 0x2D8, &active_console_id, 4);
+    std::memcpy(raw + 0x2E8, &phys_pages, 4);
+    std::memcpy(raw + 0x300, &qpc_freq, 8);
+    std::memcpy(raw + 0x330, &cookie, 4);
+    std::memcpy(raw + 0x36A, &unparked_cpus, 2);
+    std::memcpy(raw + 0x3A8, &cpu_affinity, 4);
+    std::memcpy(raw + 0x3C0, &active_cpus, 4);
+    std::memcpy(raw + 0x3C4, &active_groups, 1);
+    std::memcpy(raw + 0x720, &fc_stamp, 8);
 
     refresh_kuser_shared_data_time(data);
     return data;
@@ -259,6 +282,11 @@ bool load_pe64_image(const std::string& file_path,
     }
 
     VirtualMemoryManager::instance().register_image(out_image.base, out_image.size);
+    struct stat st{};
+    if (::stat(file_path.c_str(), &st) == 0) {
+        VirtualMemoryManager::instance().register_view(out_image.base, out_image.size, {},
+            static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino), true);
+    }
     return true;
 }
 

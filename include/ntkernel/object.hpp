@@ -30,6 +30,8 @@ enum class NtObjectType {
     WaitCompletionPacket,
     WorkerFactory,
     Timer,
+    WindowStation,
+    Desktop,
 };
 
 struct IoCompletionPacket {
@@ -79,6 +81,7 @@ struct NtObject {
     uint64_t thread_start_routine = 0;
     uint64_t thread_start_param = 0;
     std::deque<IoCompletionPacket> iocp_queue;
+    std::weak_ptr<NtObject> iocp_worker_factory;
     HANDLE wf_iocp_handle = 0;
     HANDLE wf_process_handle = 0;
     uint64_t wf_start_routine = 0;
@@ -87,6 +90,9 @@ struct NtObject {
     uint32_t wf_min_threads = 0;
     uint64_t wf_stack_reserve = 0;
     uint64_t wf_stack_commit = 0;
+    uint32_t wf_pending_releases = 0;
+    uint32_t wf_live_workers = 0;
+    uint32_t wf_waiting_workers = 0;
     bool wf_paused = false;
     bool wf_shutdown = false;
     bool timer_armed = false;

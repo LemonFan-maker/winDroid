@@ -330,6 +330,12 @@ NTSTATUS sys_NtWriteVirtualMemory(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtAreMappedFilesTheSame(TrapFrame& tf) {
+    return VirtualMemoryManager::instance().are_mapped_files_same(arg_at(tf, 0), arg_at(tf, 1));
+}
+
+NTSTATUS sys_NtSetInformationVirtualMemory(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+
 REGISTER_NT_SYSCALL(NtAllocateVirtualMemory, 0x0018, sys_NtAllocateVirtualMemory);
 REGISTER_NT_SYSCALL(NtFreeVirtualMemory, 0x001E, sys_NtFreeVirtualMemory);
 REGISTER_NT_SYSCALL(NtQueryVirtualMemory, 0x0023, sys_NtQueryVirtualMemory);
@@ -337,6 +343,8 @@ REGISTER_NT_SYSCALL(NtWriteVirtualMemory, 0x003A, sys_NtWriteVirtualMemory);
 REGISTER_NT_SYSCALL(NtReadVirtualMemory, 0x003F, sys_NtReadVirtualMemory);
 REGISTER_NT_SYSCALL(NtProtectVirtualMemory, 0x0050, sys_NtProtectVirtualMemory);
 REGISTER_NT_SYSCALL(NtAllocateVirtualMemoryEx, 0x0078, sys_NtAllocateVirtualMemoryEx);
+REGISTER_NT_SYSCALL(NtAreMappedFilesTheSame, 0x0090, sys_NtAreMappedFilesTheSame);
+REGISTER_NT_SYSCALL(NtSetInformationVirtualMemory, 0x01B0, sys_NtSetInformationVirtualMemory);
 }
 
 void link_syscalls_vm() {}
