@@ -193,6 +193,56 @@ void GdiObject::sync_to_dib() const {
     }
 }
 
+void GdiObject::sync_from_dc_attr() {
+    if (type != 1 || dc_attr_va <= 0x10000ULL) return;
+    const auto* da = reinterpret_cast<const uint8_t*>(dc_attr_va);
+    uint64_t hbr = 0;
+    uint32_t cr_bg = 0, cr_fg = 0, cr_br = 0, ta = 0;
+    int32_t bm = 0, wo[2] = {0, 0}, vo[2] = {0, 0};
+    std::memcpy(&hbr, da + 0xA0, 8);
+    std::memcpy(&cr_bg, da + 0xB4, 4);
+    std::memcpy(&cr_fg, da + 0xBC, 4);
+    std::memcpy(&cr_br, da + 0xC4, 4);
+    std::memcpy(&bm, da + 0xE0, 4);
+    std::memcpy(&ta, da + 0x114, 4);
+    std::memcpy(wo, da + 0x134, 8);
+    std::memcpy(vo, da + 0x144, 8);
+    if (hbr != 0) sel_brush = hbr;
+    bk_color = colorref_to_argb(cr_bg);
+    text_color = colorref_to_argb(cr_fg);
+    dc_brush_color = colorref_to_argb(cr_br);
+    if (bm == 1 || bm == 2) bk_mode = bm;
+    text_align = ta;
+    win_org_x = wo[0];
+    win_org_y = wo[1];
+    vp_org_x = vo[0];
+    vp_org_y = vo[1];
+}
+
+void GdiObject::sync_to_dc_attr() const {
+    if (type != 1 || dc_attr_va <= 0x10000ULL) return;
+    auto* da = reinterpret_cast<uint8_t*>(dc_attr_va);
+    auto argb_to_cr = [](uint32_t c) -> uint32_t {
+        return ((c >> 16) & 0xFFu) | (c & 0xFF00u) | ((c & 0xFFu) << 16);
+    };
+    uint32_t cr_bg = argb_to_cr(bk_color);
+    uint32_t cr_fg = argb_to_cr(text_color);
+    uint32_t cr_br = argb_to_cr(dc_brush_color);
+    int32_t wo[2] = {win_org_x, win_org_y};
+    int32_t vo[2] = {vp_org_x, vp_org_y};
+    std::memcpy(da + 0xA0, &sel_brush, 8);
+    std::memcpy(da + 0xB0, &cr_bg, 4);
+    std::memcpy(da + 0xB4, &cr_bg, 4);
+    std::memcpy(da + 0xB8, &cr_fg, 4);
+    std::memcpy(da + 0xBC, &cr_fg, 4);
+    std::memcpy(da + 0xC0, &cr_br, 4);
+    std::memcpy(da + 0xC4, &cr_br, 4);
+    std::memcpy(da + 0xE0, &bk_mode, 4);
+    std::memcpy(da + 0x114, &text_align, 4);
+    std::memcpy(da + 0x134, wo, 8);
+    std::memcpy(da + 0x144, vo, 8);
+}
+
 Win32kState& Win32kState::instance() {
     static Win32kState st;
     return st;
@@ -304,7 +354,8 @@ void Win32kState::ensure_initialized() {
         if (m < 0x400u) def_bits[m >> 3] |= static_cast<uint8_t>(1u << (m & 7u));
     };
     for (uint32_t m : {0x000Cu, 0x000Du, 0x000Eu, 0x000Fu, 0x0010u, 0x0014u,
-        0x0081u, 0x0082u, 0x0083u, 0x0084u, 0x0085u, 0x0086u, 0x0112u}) {
+        0x0081u, 0x0082u, 0x0083u, 0x0084u, 0x0085u, 0x0086u, 0x0112u,
+        0x0132u, 0x0133u, 0x0134u, 0x0135u, 0x0136u, 0x0137u, 0x0138u}) {
         set_def_bit(m);
     }
 
@@ -398,6 +449,7 @@ void Win32kState::ensure_initialized() {
         sb.type = 0x10;
         sb.color = argb;
         uint64_t hbr = create_gdi_object(sb);
+        sys_color_brushes_[i] = hbr;
         std::memcpy(si + 0x1258 + i * 8, &hbr, 8);
     }
 
@@ -790,7 +842,21 @@ uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
             uint64_t dc_attr_va = gdi_shared_table_addr_ + 0x190000ULL +
                 static_cast<uint64_t>(slot & 0xFFu) * 0x400ULL;
             std::memset(reinterpret_cast<void*>(dc_attr_va), 0, 0x400);
+            gdi_objects_[handle].dc_attr_va = dc_attr_va;
+            gdi_objects_[handle].sync_to_dc_attr();
             uint64_t encoded = dc_attr_va ^ 0x40ULL;
+            std::memcpy(ent + 0x10, &encoded, 8);
+        } else if (spec.type == 4) {
+            // gdi32!CreateRectRgn deletes the region if pUser (RGN_ATTR) is null
+            uint64_t rgn_attr_va = gdi_shared_table_addr_ + 0x1D0000ULL +
+                static_cast<uint64_t>(slot & 0x3FFu) * 0x40ULL;
+            auto* ra = reinterpret_cast<uint8_t*>(rgn_attr_va);
+            std::memset(ra, 0, 0x40);
+            uint32_t cpx = (spec.width > 0 && spec.height > 0) ? 2u : 1u;
+            int32_t rc[4] = {0, 0, std::max(0, spec.width), std::max(0, spec.height)};
+            std::memcpy(ra + 0x04, &cpx, 4);
+            std::memcpy(ra + 0x08, rc, 16);
+            uint64_t encoded = rgn_attr_va ^ 0x40ULL;
             std::memcpy(ent + 0x10, &encoded, 8);
         }
     }
@@ -801,6 +867,14 @@ uint64_t Win32kState::get_stock_object(int index) {
     ensure_initialized();
     if (index >= 0 && index < 32 && stock_objects_[index] != 0) {
         return stock_objects_[index];
+    }
+    return stock_objects_[0];
+}
+
+uint64_t Win32kState::get_sys_color_brush(int index) {
+    ensure_initialized();
+    if (index >= 0 && index < 31 && sys_color_brushes_[index] != 0) {
+        return sys_color_brushes_[index];
     }
     return stock_objects_[0];
 }

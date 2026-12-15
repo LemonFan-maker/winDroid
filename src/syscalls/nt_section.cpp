@@ -216,6 +216,7 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
 
     *base_ptr = reinterpret_cast<uint64_t>(mapped);
     *view_size_ptr = len;
+    VirtualMemoryManager::instance().register_view(*base_ptr, len, sec->name);
     return STATUS_SUCCESS;
 }
 
@@ -313,6 +314,7 @@ NTSTATUS sys_NtQuerySection(TrapFrame& tf) {
 NTSTATUS sys_NtUnmapViewOfSection(TrapFrame& tf) {
     uint64_t base = arg_at(tf, 1);
     if (base == 0) return STATUS_INVALID_PARAMETER;
+    VirtualMemoryManager::instance().unregister_view(base);
     return STATUS_SUCCESS;
 }
 

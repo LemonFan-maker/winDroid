@@ -12,6 +12,7 @@ build*/
 *.wim
 rootfs/
 windows_sys/
+refers/
 .vscode/
 .idea/
 .DS_Store

@@ -282,4 +282,31 @@ bool VirtualMemoryManager::find_image(uint64_t addr, uint64_t& out_base, size_t&
     }
     return false;
 }
+
+void VirtualMemoryManager::register_view(uint64_t base, size_t size, const std::string& nt_path) {
+    if (base == 0 || size == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    views_.erase(std::remove_if(views_.begin(), views_.end(),
+        [&](const MappedView& v) { return v.base == base; }), views_.end());
+    views_.push_back(MappedView{base, size, nt_path});
+}
+
+void VirtualMemoryManager::unregister_view(uint64_t base) {
+    std::lock_guard<std::mutex> lk(mu_);
+    views_.erase(std::remove_if(views_.begin(), views_.end(),
+        [&](const MappedView& v) { return base >= v.base && base < v.base + v.size; }), views_.end());
+}
+
+bool VirtualMemoryManager::find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& v : views_) {
+        if (addr >= v.base && addr < v.base + v.size) {
+            out_base = v.base;
+            out_size = v.size;
+            out_path = v.nt_path;
+            return true;
+        }
+    }
+    return false;
+}
 }

@@ -75,6 +75,32 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
     size_t buf_len = static_cast<size_t>(arg_at(tf, 4));
     auto* ret_len = reinterpret_cast<size_t*>(arg_at(tf, 5));
 
+    if (info_cls == 2) {
+        uint64_t vbase = 0;
+        size_t vsz = 0;
+        std::string nt_path;
+        if (!VirtualMemoryManager::instance().find_view(addr, vbase, vsz, nt_path) || nt_path.empty()) {
+            return static_cast<NTSTATUS>(0xC0000098u);
+        }
+        std::string dev_path = nt_path;
+        if (dev_path.size() >= 6 && dev_path.rfind("\\??\\", 0) == 0 && dev_path[5] == ':') {
+            dev_path = "\\Device\\HarddiskVolume1" + dev_path.substr(6);
+        }
+        size_t chars = dev_path.size();
+        size_t need = sizeof(UNICODE_STRING) + (chars + 1) * 2;
+        if (ret_len) *ret_len = need;
+        if (!buf || buf_len < need) return static_cast<NTSTATUS>(0x80000005u);
+        auto* us = reinterpret_cast<UNICODE_STRING*>(buf);
+        uint64_t str_va = reinterpret_cast<uint64_t>(buf + sizeof(UNICODE_STRING));
+        us->Length = static_cast<USHORT>(chars * 2);
+        us->MaximumLength = static_cast<USHORT>((chars + 1) * 2);
+        us->Buffer = str_va;
+        auto* dst = reinterpret_cast<uint16_t*>(buf + sizeof(UNICODE_STRING));
+        for (size_t i = 0; i < chars; ++i) dst[i] = static_cast<uint8_t>(dev_path[i]);
+        dst[chars] = 0;
+        return STATUS_SUCCESS;
+    }
+
     if (info_cls == 3) {
         struct MEMORY_REGION_INFORMATION {
             PVOID AllocationBase;
@@ -101,17 +127,28 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
             mri.RegionSize = img_sz;
             mri.CommitSize = img_sz;
         } else {
-            VmRegion reg{};
-            if (VirtualMemoryManager::instance().query(addr, reg) != STATUS_SUCCESS) {
-                reg.base = addr & ~0xFFFULL;
-                reg.size = 0x10000;
-                reg.protect = PAGE_READONLY;
+            uint64_t vbase = 0;
+            size_t vsz = 0;
+            std::string vpath;
+            if (VirtualMemoryManager::instance().find_view(addr, vbase, vsz, vpath)) {
+                mri.AllocationBase = vbase;
+                mri.AllocationProtect = PAGE_READONLY;
+                mri.RegionType = 0x00000002u;
+                mri.RegionSize = vsz;
+                mri.CommitSize = vsz;
+            } else {
+                VmRegion reg{};
+                if (VirtualMemoryManager::instance().query(addr, reg) != STATUS_SUCCESS) {
+                    reg.base = addr & ~0xFFFULL;
+                    reg.size = 0x10000;
+                    reg.protect = PAGE_READONLY;
+                }
+                mri.AllocationBase = reg.base;
+                mri.AllocationProtect = reg.protect;
+                mri.RegionType = 0x00000002u;
+                mri.RegionSize = reg.size;
+                mri.CommitSize = reg.size;
             }
-            mri.AllocationBase = reg.base;
-            mri.AllocationProtect = reg.protect;
-            mri.RegionType = 0x00000002u;
-            mri.RegionSize = reg.size;
-            mri.CommitSize = reg.size;
         }
         std::memcpy(buf, &mri, out_sz);
         return STATUS_SUCCESS;

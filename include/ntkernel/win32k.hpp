@@ -145,7 +145,15 @@ struct GdiObject {
     uint32_t bk_color = 0xFFFFFFFFu;
     uint32_t dc_brush_color = 0xFFFFFFFFu;
     uint32_t dc_pen_color = 0xFF000000u;
-    int32_t bk_mode = 1;
+    int32_t bk_mode = 2;
+    uint32_t text_align = 0;
+    int32_t win_org_x = 0;
+    int32_t win_org_y = 0;
+    int32_t vp_org_x = 0;
+    int32_t vp_org_y = 0;
+    uint64_t dc_attr_va = 0;
+    bool bounds_enabled = false;
+    int32_t bounds[4] = {0, 0, 0, 0};
     std::string font_name;
     int32_t font_height = 14;
     int32_t font_weight = 400;
@@ -157,6 +165,8 @@ struct GdiObject {
 
     void sync_from_dib();
     void sync_to_dib() const;
+    void sync_from_dc_attr();
+    void sync_to_dc_attr() const;
 };
 
 inline uint32_t colorref_to_argb(uint32_t cr) {
@@ -223,6 +233,7 @@ public:
     uint64_t create_gdi_object(const GdiObject& spec);
     GdiObject* get_gdi_object(uint64_t h);
     uint64_t get_stock_object(int index);
+    uint64_t get_sys_color_brush(int index);
 
     uint32_t width() const { return fb_width_; }
     uint32_t height() const { return fb_height_; }
@@ -280,6 +291,7 @@ private:
     std::unordered_map<uint64_t, Win32Menu> menus_;
     std::unordered_map<uint64_t, GdiObject> gdi_objects_;
     uint64_t stock_objects_[32] = {0};
+    uint64_t sys_color_brushes_[31] = {0};
 
     uint64_t focused_hwnd_ = 0;
     Win32MenuPopupState menu_popup_{};

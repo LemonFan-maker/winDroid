@@ -12,9 +12,9 @@ win32u.dll, gdi32.dll, gdi32full.dll, shell32.dll, windows.storage.dll,
 comctl32.dll v6, uxtheme.dll, SHCore.dll, combase.dll, and winbrand.dll,
 spawn preemptive pthread guest threads with per-thread x18 TEB and Linux
 futex address waits, mutate a copy-on-write registry overlay, and render
-render individual windows onto a bare 1280x720 framebuffer (no fake
-desktop shell, wallpaper, or taskbar) over HTTP remote display, PPM/BMP,
-or /dev/fb0.
+individual windows onto a bare 1280x720 framebuffer (no fake desktop
+shell, wallpaper, or taskbar) over HTTP remote display, PPM/BMP, or
+/dev/fb0.
 
 SCREENSHOTS (RK3588S, --trap=seccomp, bare Win32k framebuffer)
 
@@ -25,17 +25,17 @@ SCREENSHOTS (RK3588S, --trap=seccomp, bare Win32k framebuffer)
 ![winver on RK3588S](docs/screenshots/rk3588s_winver.png)
 
 Current rendering honesty notes:
-- regedit.exe: SysTreeView32, SysHeader32, and SysListView32 background
-  are painted directly by Microsoft comctl32.dll v6 via GDI syscalls.
-  The top Edit address bar is blank because uxtheme buffered paint blit
-  is still incomplete.
-- notepad.exe: window and menu bar come from unmodified notepad.exe and
-  notepad.exe.mui; its Edit child currently uses ntkernel's plain
-  server-side fallback until SxS ActivationContext class redirection is
-  implemented.
-- winver.exe: dialog layout and OS version come from unmodified
-  winver.exe and shell32.dll; raw %WINDOWS_*% placeholders remain visible
-  until winbrand.dll MUI lookup is fixed.
+- regedit.exe: Edit address bar, SysTreeView32, SysHeader32, and
+  SysListView32 are all painted directly by Microsoft comctl32.dll v6
+  and uxtheme.dll via GDI syscalls (RGN_ATTR + DC_ATTR).
+- notepad.exe: Edit area and msctls_statusbar32 are painted directly by
+  Microsoft comctl32.dll v6 via PEB ActivationContextData SxS class
+  redirection (no server-side fallback controls).
+- winver.exe: Static labels, blue SysLink, and centered 3D Button are
+  painted directly by Microsoft comctl32.dll v6 and shell32.dll.mui
+  with SortDefault.nls. Edition branding strings/logo stay blank because
+  winbrand.dll queries Windows SPP kernel crypto (SystemPolicyInformation
+  0x86 / clipsp.sys).
 - No explorer.exe desktop shell yet (see TODO for the full roadmap).
 
 HOW IT WORKS
@@ -140,17 +140,19 @@ objects and kernel timers, Win32 window class registration and WndProc
 lifecycle, HMENU menu bars, Caret, CF_UNICODETEXT Clipboard, ScrollBars,
 multi-line Edit, ListBox, SysTreeView32, SysListView32, and StatusBar.
 
-Milestone 3B (done, v0.7.0): 321 built-in syscalls, preemptive
+Milestone 3B (done, v0.7.0): 325 built-in syscalls, preemptive
 NtCreateThreadEx pthread engine with per-thread 8 KB x18 TEB and Ldr TLS
 init, Linux SYS_futex NtWaitForAlertByThreadId and
 NtAlertThreadByThreadIdEx for RtlWaitOnAddress and SRWLOCK, mutable HKCU
 and HKLM copy-on-write registry overlay (NtCreateKey, NtSetValueKey,
 NtDeleteKey, NtDeleteValueKey), interactive HTTP floating HMENU dropdown
 popups, gSharedInfo DefWindowMsgs, gpsi DPI metrics and system colors,
-GDI DC_ATTR/gCookie, RT_MENU resource loader, 32bpp RGBA icon blitting,
-WM_ERASEBKGND in NtUserBeginPaint, NtGdiGetAppClipBox, and \Device\CNG.
-Verified with unmodified Win11 24H2 regedit.exe, notepad.exe, winver.exe,
-and cmd.exe natively on RK3588S --trap=seccomp.
+PEB ActivationContextData SxS redirection for comctl32 v6, GDI DC_ATTR
+and RGN_ATTR sync, NtGdiSetBoundsRect/GetBoundsRect, RT_MENU resource
+loader, 32bpp RGBA icon blitting, WM_ERASEBKGND in NtUserBeginPaint,
+NtGdiGetAppClipBox, and \Device\CNG. Verified with unmodified Win11 24H2
+regedit.exe, notepad.exe, winver.exe, and cmd.exe natively on RK3588S
+--trap=seccomp.
 
 Milestone 3C (todo): Wayland and Android ANativeWindow presentation,
 D3DKMT/DXGI to Vulkan acceleration.

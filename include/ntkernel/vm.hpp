@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <sys/types.h>
 #include <vector>
 
@@ -44,10 +45,20 @@ public:
     void register_image(uint64_t base, size_t size);
     bool find_image(uint64_t addr, uint64_t& out_base, size_t& out_size);
 
+    void register_view(uint64_t base, size_t size, const std::string& nt_path);
+    void unregister_view(uint64_t base);
+    bool find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path);
+
 private:
+    struct MappedView {
+        uint64_t base = 0;
+        size_t size = 0;
+        std::string nt_path;
+    };
     VirtualMemoryManager() = default;
     std::mutex mu_;
     std::vector<VmRegion> regions_;
     std::vector<std::pair<uint64_t, size_t>> images_;
+    std::vector<MappedView> views_;
 };
 }

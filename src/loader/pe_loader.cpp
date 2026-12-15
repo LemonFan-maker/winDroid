@@ -1,5 +1,6 @@
 #include "ntkernel/pe_loader.hpp"
 #include "ntkernel/vm.hpp"
+#include "ntkernel/win32k.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -313,6 +314,193 @@ bool find_pe_section(const LoadedImage& image,
     return false;
 }
 
+static uint32_t actctx_hash_x65599_upper(const std::u16string& s) {
+    uint32_t h = 0;
+    for (char16_t ch : s) {
+        if (ch >= u'a' && ch <= u'z') ch = static_cast<char16_t>(ch - u'a' + u'A');
+        h = h * 65599u + static_cast<uint32_t>(ch);
+    }
+    return h;
+}
+
+static PVOID build_comctl32_actctx(const std::string& exe_path) {
+    if (exe_path.empty()) return 0;
+    std::vector<uint8_t> manifest;
+    if (!extract_pe_resource(exe_path, "", 24, 1, manifest) &&
+        !extract_pe_resource(exe_path, "", 24, 2, manifest)) {
+        return 0;
+    }
+    std::string xml(reinterpret_cast<const char*>(manifest.data()), manifest.size());
+    if (xml.find("Microsoft.Windows.Common-Controls") == std::string::npos) {
+        return 0;
+    }
+
+    static const char* kClasses[] = {
+        "Button", "ComboBox", "ComboBoxEx32", "ComboLBox", "Edit",
+        "ListBox", "msctls_hotkey32", "msctls_progress32",
+        "msctls_statusbar32", "msctls_trackbar32", "msctls_updown32",
+        "NativeFontCtl", "ReBarWindow32", "ScrollBar", "Static",
+        "SysAnimate32", "SysDateTimePick32", "SysHeader32",
+        "SysIPAddress32", "SysLink", "SysListView32", "SysMonthCal32",
+        "SysPager", "SysTabControl32", "SysTreeView32",
+        "ToolbarWindow32", "tooltips_class32",
+    };
+    constexpr uint32_t kNumClasses = sizeof(kClasses) / sizeof(kClasses[0]);
+
+    std::vector<uint8_t> buf;
+    auto align4 = [&]() {
+        while ((buf.size() & 3u) != 0) buf.push_back(0);
+    };
+    auto append_u32 = [&](uint32_t v) {
+        size_t pos = buf.size();
+        buf.resize(pos + 4);
+        std::memcpy(buf.data() + pos, &v, 4);
+    };
+    auto patch_u32 = [&](size_t off, uint32_t v) {
+        std::memcpy(buf.data() + off, &v, 4);
+    };
+    auto append_utf16 = [&](const std::u16string& s) -> uint32_t {
+        align4();
+        uint32_t off = static_cast<uint32_t>(buf.size());
+        size_t bytes = (s.size() + 1) * 2;
+        buf.resize(off + bytes, 0);
+        std::memcpy(buf.data() + off, s.data(), s.size() * 2);
+        return off;
+    };
+    auto to_u16 = [](const std::string& s) {
+        std::u16string u;
+        u.reserve(s.size());
+        for (unsigned char c : s) u.push_back(static_cast<char16_t>(c));
+        return u;
+    };
+
+    append_u32(0x78746341u); // 'Actx'
+    append_u32(32u);
+    append_u32(1u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+
+    uint32_t toc_off = static_cast<uint32_t>(buf.size());
+    patch_u32(0x10, toc_off);
+    append_u32(16u);
+    append_u32(1u);
+    append_u32(toc_off + 16u);
+    append_u32(2u);
+
+    uint32_t toc_entry_off = static_cast<uint32_t>(buf.size());
+    append_u32(3u); // WINDOW_CLASS_REDIRECTION
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(1u);
+
+    uint32_t roster_off = static_cast<uint32_t>(buf.size());
+    patch_u32(0x18, roster_off);
+    append_u32(24u);
+    append_u32(1u);
+    append_u32(2u);
+    append_u32(roster_off + 24u);
+    append_u32(0u);
+    append_u32(0u);
+
+    append_u32(1u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+
+    uint32_t asm_entry_off = static_cast<uint32_t>(buf.size());
+    append_u32(0u);
+    append_u32(1u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+
+    std::u16string asm_name = to_u16("Microsoft.Windows.Common-Controls");
+    uint32_t asm_name_off = append_utf16(asm_name);
+    patch_u32(asm_entry_off + 8, asm_name_off);
+    patch_u32(asm_entry_off + 12, static_cast<uint32_t>(asm_name.size() * 2));
+
+    align4();
+    uint32_t sec_off = static_cast<uint32_t>(buf.size());
+    patch_u32(toc_entry_off + 4, sec_off);
+    append_u32(0x64487353u); // 'SShD'
+    append_u32(44u);
+    append_u32(1u);
+    append_u32(1u);
+    append_u32(3u); // case insensitive + pseudokey order (for ntdll bsearch)
+    append_u32(kNumClasses);
+    append_u32(44u);
+    append_u32(1u); // X65599
+    append_u32(0u);
+    append_u32(0u);
+    append_u32(0u);
+
+    struct ActClassItem {
+        uint32_t hash;
+        std::u16string key;
+        std::u16string ver_name;
+    };
+    std::vector<ActClassItem> items;
+    items.reserve(kNumClasses);
+    for (uint32_t i = 0; i < kNumClasses; ++i) {
+        std::u16string k = to_u16(kClasses[i]);
+        items.push_back({actctx_hash_x65599_upper(k), k,
+            to_u16(std::string("6.0.26100.1!") + kClasses[i])});
+    }
+    std::sort(items.begin(), items.end(), [](const ActClassItem& a, const ActClassItem& b) {
+        return a.hash < b.hash;
+    });
+
+    uint32_t elem_list_off = static_cast<uint32_t>(buf.size());
+    buf.resize(elem_list_off + kNumClasses * 24u, 0);
+
+    std::u16string dll_name = to_u16("comctl32.dll");
+    uint32_t dll_name_rel = append_utf16(dll_name) - sec_off;
+
+    for (uint32_t i = 0; i < kNumClasses; ++i) {
+        const auto& it = items[i];
+        uint32_t key_rel = append_utf16(it.key) - sec_off;
+
+        align4();
+        uint32_t data_abs = static_cast<uint32_t>(buf.size());
+        uint32_t data_rel = data_abs - sec_off;
+        append_u32(24u);
+        append_u32(0u);
+        append_u32(static_cast<uint32_t>(it.ver_name.size() * 2));
+        append_u32(24u);
+        append_u32(static_cast<uint32_t>(dll_name.size() * 2));
+        append_u32(dll_name_rel);
+        append_utf16(it.ver_name);
+        uint32_t data_len = static_cast<uint32_t>(buf.size()) - data_abs;
+
+        size_t eo = elem_list_off + i * 24u;
+        patch_u32(eo + 0, it.hash);
+        patch_u32(eo + 4, key_rel);
+        patch_u32(eo + 8, static_cast<uint32_t>(it.key.size() * 2));
+        patch_u32(eo + 12, data_rel);
+        patch_u32(eo + 16, data_len);
+        patch_u32(eo + 20, 1u);
+    }
+
+    align4();
+    uint32_t total_sz = static_cast<uint32_t>(buf.size());
+    patch_u32(0x0C, total_sz);
+    patch_u32(toc_entry_off + 8, total_sz - sec_off);
+
+    size_t map_sz = align_up(total_sz, 4096);
+    void* mem = mmap_win_va(map_sz, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+    if (mem == MAP_FAILED) return 0;
+    std::memcpy(mem, buf.data(), total_sz);
+    mprotect(mem, map_sz, PROT_READ);
+    return reinterpret_cast<PVOID>(mem);
+}
+
 bool setup_guest_process_env(GuestProcessContext& ctx,
     const std::string& win_image_path,
     const std::string& win_cmd_line,
@@ -469,6 +657,13 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
                 static_cast<unsigned long long>(cp_data),
                 static_cast<unsigned long long>(oem_data),
                 static_cast<unsigned long long>(case_data));
+        }
+
+        if (PVOID actctx = build_comctl32_actctx(ctx.main_image.path)) {
+            ctx.peb->ActivationContextData = actctx;
+            std::fprintf(stderr,
+                "[ntkernel] Built PEB ActivationContextData for ComCtl32 v6 @ 0x%llx\n",
+                static_cast<unsigned long long>(actctx));
         }
     }
 

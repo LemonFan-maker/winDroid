@@ -11,6 +11,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ntkernel {
@@ -355,7 +356,9 @@ NTSTATUS sys_NtUserRegisterClassExWOW(TrapFrame& tf) {
     cls.hicon_sm = wcx->hIconSm;
     cls.is_ansi = (flags & 0x02u) != 0;
 
-    cls.class_name = read_unicode_string_or_atom(cname_va);
+    std::string base_name = read_unicode_string_or_atom(cname_va);
+    std::string ver_name = read_unicode_string_or_atom(arg_at(tf, 2));
+    cls.class_name = !ver_name.empty() ? ver_name : base_name;
     if (cls.class_name.empty()) {
         if (wcx->lpszClassName <= 0xFFFFULL && wcx->lpszClassName > 0) {
             cls.class_name = resolve_atom_to_name(static_cast<uint32_t>(wcx->lpszClassName));
@@ -568,8 +571,34 @@ NTSTATUS sys_NtUserCreateWindowEx(TrapFrame& tf) {
 
     Win32Window spec{};
     spec.ex_style = static_cast<uint32_t>(arg_at(tf, 0));
-    spec.class_name = read_large_string_or_atom(arg_at(tf, 1));
-    if (spec.class_name.empty()) spec.class_name = read_large_string_or_atom(arg_at(tf, 2));
+    std::string raw_cls = read_large_string_or_atom(arg_at(tf, 1));
+    std::string ver_cls = read_large_string_or_atom(arg_at(tf, 2));
+    std::string lookup_cls = !ver_cls.empty() ? ver_cls : raw_cls;
+    spec.class_name = !raw_cls.empty() ? raw_cls : ver_cls;
+
+    // let user32!CreateWindowExW retry via VersionRegisterClass -> comctl32!RegisterClassNameW
+    if (!lookup_cls.empty() && lookup_cls[0] != '#' &&
+        Win32kState::instance().find_window_class(lookup_cls) == nullptr) {
+        auto* teb = reinterpret_cast<TEB*>(tf.x[18]);
+        auto* peb = (teb && is_mapped_user_va(teb->ProcessEnvironmentBlock))
+            ? reinterpret_cast<PEB*>(teb->ProcessEnvironmentBlock)
+            : nullptr;
+        if (peb && peb->ActivationContextData != 0) {
+            static std::unordered_map<std::string, int> sxs_tries;
+            std::string k = lookup_cls;
+            for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (++sxs_tries[k] <= 2) {
+                teb->LastErrorValue = 1407u; // ERROR_CANNOT_FIND_WND_CLASS
+                tf.x[0] = 0;
+                tf.preserve_x0 = true;
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+    if (!ver_cls.empty() && Win32kState::instance().find_window_class(ver_cls) != nullptr) {
+        spec.class_name = ver_cls;
+    }
+
     spec.title = read_large_string_or_atom(arg_at(tf, 3));
     spec.style = static_cast<uint32_t>(arg_at(tf, 4));
     spec.x = static_cast<int32_t>(arg_at(tf, 5));
@@ -1173,6 +1202,20 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
         }
         uint64_t res = invoke_guest_wndproc(tf, wp, hwnd, msg, wparam, lparam);
         tf.x[0] = res;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+
+    if (msg >= 0x0132u && msg <= 0x0138u) {
+        auto* dc = Win32kState::instance().get_gdi_object(wparam);
+        bool is_window_bg = (msg == 0x0133u || msg == 0x0134u);
+        if (dc) {
+            dc->sync_from_dc_attr();
+            dc->text_color = 0xFF000000u;
+            dc->bk_color = is_window_bg ? 0xFFFFFFFFu : 0xFFF0F0F0u;
+            dc->sync_to_dc_attr();
+        }
+        tf.x[0] = Win32kState::instance().get_sys_color_brush(is_window_bg ? 5 : 15);
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
     }

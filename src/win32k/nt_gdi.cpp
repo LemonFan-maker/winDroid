@@ -22,6 +22,7 @@ struct SurfaceTarget {
 bool resolve_dc_surface(GdiObject* dc, SurfaceTarget& out) {
     out = SurfaceTarget{};
     if (!dc || dc->type != 1) return false;
+    dc->sync_from_dc_attr();
     if (dc->sel_bmp != 0) {
         auto* bmp = Win32kState::instance().get_gdi_object(dc->sel_bmp);
         if (bmp && bmp->type == 5 && bmp->width > 0 && bmp->height > 0) {
@@ -220,8 +221,10 @@ NTSTATUS sys_NtGdiSelectBrush(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t hbr = arg_at(tf, 1);
     if (!dc) return 0;
+    dc->sync_from_dc_attr();
     uint64_t prev = dc->sel_brush ? dc->sel_brush : Win32kState::instance().get_stock_object(0);
     dc->sel_brush = hbr;
+    dc->sync_to_dc_attr();
     tf.x[0] = prev;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
@@ -253,8 +256,10 @@ NTSTATUS sys_NtGdiSetTextColor(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint32_t cr = static_cast<uint32_t>(arg_at(tf, 1));
     if (!dc) return 0;
+    dc->sync_from_dc_attr();
     uint32_t prev_argb = dc->text_color;
     dc->text_color = colorref_to_argb(cr);
+    dc->sync_to_dc_attr();
     return static_cast<NTSTATUS>(((prev_argb >> 16) & 0xFFu) | (prev_argb & 0xFF00u) | ((prev_argb & 0xFFu) << 16));
 }
 
@@ -262,8 +267,10 @@ NTSTATUS sys_NtGdiSetBkColor(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint32_t cr = static_cast<uint32_t>(arg_at(tf, 1));
     if (!dc) return 0;
+    dc->sync_from_dc_attr();
     uint32_t prev_argb = dc->bk_color;
     dc->bk_color = colorref_to_argb(cr);
+    dc->sync_to_dc_attr();
     return static_cast<NTSTATUS>(((prev_argb >> 16) & 0xFFu) | (prev_argb & 0xFF00u) | ((prev_argb & 0xFFu) << 16));
 }
 
@@ -271,8 +278,10 @@ NTSTATUS sys_NtGdiSetBkMode(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     int32_t mode = static_cast<int32_t>(arg_at(tf, 1));
     if (!dc) return 0;
+    dc->sync_from_dc_attr();
     int32_t prev = dc->bk_mode;
     dc->bk_mode = mode;
+    dc->sync_to_dc_attr();
     return prev;
 }
 
@@ -286,6 +295,8 @@ NTSTATUS sys_NtGdiPatBlt(TrapFrame& tf) {
 
     SurfaceTarget dst{};
     if (!resolve_dc_surface(dc, dst)) return 1;
+    rx += dc->vp_org_x - dc->win_org_x;
+    ry += dc->vp_org_y - dc->win_org_y;
 
     uint32_t col = resolve_dc_brush_argb(dc);
     if (rop == 0x00000042u) col = 0xFF000000u;
@@ -358,6 +369,10 @@ NTSTATUS sys_NtGdiBitBlt(TrapFrame& tf) {
     SurfaceTarget dst{}, src{};
     if (!resolve_dc_surface(dc_dst, dst)) return 1;
     if (!resolve_dc_surface(dc_src, src)) return 1;
+    dx += dc_dst->vp_org_x - dc_dst->win_org_x;
+    dy += dc_dst->vp_org_y - dc_dst->win_org_y;
+    sx += dc_src->vp_org_x - dc_src->win_org_x;
+    sy += dc_src->vp_org_y - dc_src->win_org_y;
     uint32_t rop = static_cast<uint32_t>(arg_at(tf, 8));
     if (rop == 0x008800C6u) return 1; // SRCAND icon mask pass; 32bpp alpha handles transparency
     bool alpha = ((rop == 0x00CC0020u || rop == 0x00EE0086u) && src.bmp && src.bmp->dib_bpp == 32);
@@ -380,6 +395,10 @@ NTSTATUS sys_NtGdiStretchBlt(TrapFrame& tf) {
 
     SurfaceTarget dst{}, src{};
     if (!resolve_dc_surface(dc_dst, dst) || !resolve_dc_surface(dc_src, src)) return 1;
+    dx += dc_dst->vp_org_x - dc_dst->win_org_x;
+    dy += dc_dst->vp_org_y - dc_dst->win_org_y;
+    sx += dc_src->vp_org_x - dc_src->win_org_x;
+    sy += dc_src->vp_org_y - dc_src->win_org_y;
     execute_blit(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, false, 0, false);
     return 1;
 }
@@ -399,6 +418,10 @@ NTSTATUS sys_NtGdiTransparentBlt(TrapFrame& tf) {
 
     SurfaceTarget dst{}, src{};
     if (!resolve_dc_surface(dc_dst, dst) || !resolve_dc_surface(dc_src, src)) return 1;
+    dx += dc_dst->vp_org_x - dc_dst->win_org_x;
+    dy += dc_dst->vp_org_y - dc_dst->win_org_y;
+    sx += dc_src->vp_org_x - dc_src->win_org_x;
+    sy += dc_src->vp_org_y - dc_src->win_org_y;
     uint32_t key_rgb = colorref_to_argb(cr_key) & 0x00FFFFFFu;
     execute_blit(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, true, key_rgb, true);
     return 1;
@@ -418,6 +441,10 @@ NTSTATUS sys_NtGdiAlphaBlend(TrapFrame& tf) {
 
     SurfaceTarget dst{}, src{};
     if (!resolve_dc_surface(dc_dst, dst) || !resolve_dc_surface(dc_src, src)) return 1;
+    dx += dc_dst->vp_org_x - dc_dst->win_org_x;
+    dy += dc_dst->vp_org_y - dc_dst->win_org_y;
+    sx += dc_src->vp_org_x - dc_src->win_org_x;
+    sy += dc_src->vp_org_y - dc_src->win_org_y;
     execute_blit(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, false, 0, true);
     return 1;
 }
@@ -433,12 +460,16 @@ NTSTATUS sys_NtGdiExtTextOutW(TrapFrame& tf) {
 
     SurfaceTarget dst{};
     if (!resolve_dc_surface(dc, dst)) return 1;
+    int ox = dc->vp_org_x - dc->win_org_x;
+    int oy = dc->vp_org_y - dc->win_org_y;
+    x += ox;
+    y += oy;
 
     if ((opts & 0x0002u) && rc) {
-        int x0 = std::max(0, rc[0]);
-        int y0 = std::max(0, rc[1]);
-        int x1 = std::min(dst.width, rc[2]);
-        int y1 = std::min(dst.height, rc[3]);
+        int x0 = std::max(0, rc[0] + ox);
+        int y0 = std::max(0, rc[1] + oy);
+        int x1 = std::min(dst.width, rc[2] + ox);
+        int y1 = std::min(dst.height, rc[3] + oy);
         for (int py = y0; py < y1; ++py) {
             uint32_t* row = dst.pixels + static_cast<size_t>(py) * dst.width;
             for (int px = x0; px < x1; ++px) row[px] = dc->bk_color;
@@ -460,8 +491,11 @@ NTSTATUS sys_NtGdiExtTextOutW(TrapFrame& tf) {
                 bold = (fobj->font_weight >= 600);
             }
         }
+        int tw = FontEngine::instance().measure_text_width(txt, fh);
+        uint32_t halign = dc->text_align & 6u;
+        if (halign == 6u) x -= tw / 2;
+        else if (halign == 2u) x -= tw;
         if (dc->bk_mode == 2 && !(opts & 0x0002u)) {
-            int tw = FontEngine::instance().measure_text_width(txt, fh);
             int x0 = std::max(0, x);
             int y0 = std::max(0, y);
             int x1 = std::min(dst.width, x + tw);
@@ -641,6 +675,11 @@ NTSTATUS sys_NtGdiPolyPatBlt(TrapFrame& tf) {
         if (rop == 0x00000042u) col = 0xFF000000u;
         else if (rop == 0x00FF0062u) col = 0xFFFFFFFFu;
         if ((col >> 24) == 0) continue;
+
+        int ox = dc->vp_org_x - dc->win_org_x;
+        int oy = dc->vp_org_y - dc->win_org_y;
+        rx += ox;
+        ry += oy;
 
         int x0 = std::max(0, rx);
         int y0 = std::max(0, ry);
@@ -847,6 +886,12 @@ NTSTATUS sys_NtGdiFlush(TrapFrame& /*tf*/) { return 1; }
 NTSTATUS sys_NtGdiGetCharSet(TrapFrame& /*tf*/) { return 134; }
 NTSTATUS sys_NtGdiComputeXformCoefficients(TrapFrame& /*tf*/) { return 1; }
 NTSTATUS sys_NtGdiEnumFonts(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtGdiRectVisible(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtGdiGetNearestColor(TrapFrame& tf) {
+    tf.x[0] = arg_at(tf, 1) & 0x00FFFFFFULL;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS sys_NtGdiSetDIBitsToDeviceInternal(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
@@ -951,6 +996,51 @@ NTSTATUS sys_NtGdiCreateDIBitmapInternal(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtGdiSetBoundsRect(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    const auto* rc = reinterpret_cast<const int32_t*>(arg_at(tf, 1));
+    uint32_t flags = static_cast<uint32_t>(arg_at(tf, 2));
+    if (!dc || ((flags & 4u) && (flags & 8u))) return 0;
+
+    bool empty = (dc->bounds[0] >= dc->bounds[2] || dc->bounds[1] >= dc->bounds[3]);
+    uint32_t prev = (dc->bounds_enabled ? 4u : 8u) | (empty ? 1u : 3u);
+    if (flags & 1u) {
+        dc->bounds[0] = dc->bounds[1] = dc->bounds[2] = dc->bounds[3] = 0;
+    }
+    if ((flags & 2u) && rc && rc[0] < rc[2] && rc[1] < rc[3]) {
+        if (dc->bounds[0] >= dc->bounds[2] || dc->bounds[1] >= dc->bounds[3]) {
+            std::memcpy(dc->bounds, rc, 16);
+        } else {
+            dc->bounds[0] = std::min(dc->bounds[0], rc[0]);
+            dc->bounds[1] = std::min(dc->bounds[1], rc[1]);
+            dc->bounds[2] = std::max(dc->bounds[2], rc[2]);
+            dc->bounds[3] = std::max(dc->bounds[3], rc[3]);
+        }
+    }
+    if (flags & 4u) dc->bounds_enabled = true;
+    if (flags & 8u) dc->bounds_enabled = false;
+    return static_cast<NTSTATUS>(prev);
+}
+
+NTSTATUS sys_NtGdiGetBoundsRect(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
+    uint32_t flags = static_cast<uint32_t>(arg_at(tf, 2));
+    if (!dc || !rc) return 0;
+
+    bool empty = (dc->bounds[0] >= dc->bounds[2] || dc->bounds[1] >= dc->bounds[3]);
+    uint32_t ret = empty ? 1u : 3u;
+    if (empty) {
+        rc[0] = rc[1] = rc[2] = rc[3] = 0;
+    } else {
+        std::memcpy(rc, dc->bounds, 16);
+    }
+    if (flags & 1u) {
+        dc->bounds[0] = dc->bounds[1] = dc->bounds[2] = dc->bounds[3] = 0;
+    }
+    return static_cast<NTSTATUS>(ret);
+}
+
 REGISTER_NT_SYSCALL(NtGdiGetCharSet, 0x1007, sys_NtGdiGetCharSet);
 REGISTER_NT_SYSCALL(NtGdiFlush, 0x1010, sys_NtGdiFlush);
 REGISTER_NT_SYSCALL(NtGdiCombineRgn, 0x1013, sys_NtGdiCombineRgn);
@@ -958,6 +1048,8 @@ REGISTER_NT_SYSCALL(NtGdiIntersectClipRect, 0x101E, sys_NtGdiIntersectClipRect);
 REGISTER_NT_SYSCALL(NtGdiSetDIBitsToDeviceInternal, 0x1025, sys_NtGdiSetDIBitsToDeviceInternal);
 REGISTER_NT_SYSCALL(NtGdiExtSelectClipRgn, 0x1027, sys_NtGdiExtSelectClipRgn);
 REGISTER_NT_SYSCALL(NtGdiGetDCObject, 0x1030, sys_NtGdiGetDCObject);
+REGISTER_NT_SYSCALL(NtGdiRectVisible, 0x102E, sys_NtGdiRectVisible);
+REGISTER_NT_SYSCALL(NtGdiGetNearestColor, 0x106A, sys_NtGdiGetNearestColor);
 REGISTER_NT_SYSCALL(NtGdiGetClipBox, 0x1039, sys_NtGdiGetClipBox);
 REGISTER_NT_SYSCALL(NtGdiGetAppClipBox, 0x103E, sys_NtGdiGetClipBox);
 REGISTER_NT_SYSCALL(NtGdiGetRandomRgn, 0x1026, sys_NtGdiGetRandomRgn);
@@ -972,7 +1064,9 @@ REGISTER_NT_SYSCALL(NtGdiSetBrushOrg, 0x109F, sys_NtGdiSetBrushOrg);
 REGISTER_NT_SYSCALL(NtGdiCreatePatternBrushInternal, 0x10A3, sys_NtGdiCreatePatternBrushInternal);
 REGISTER_NT_SYSCALL(NtGdiOpenDCW, 0x10C7, sys_NtGdiOpenDCW);
 REGISTER_NT_SYSCALL(NtGdiQueryFontAssocInfo, 0x10E2, sys_NtGdiQueryFontAssocInfo);
+REGISTER_NT_SYSCALL(NtGdiSetBoundsRect, 0x10E8, sys_NtGdiSetBoundsRect);
 REGISTER_NT_SYSCALL(NtGdiEnumFonts, 0x129A, sys_NtGdiEnumFonts);
+REGISTER_NT_SYSCALL(NtGdiGetBoundsRect, 0x12AC, sys_NtGdiGetBoundsRect);
 REGISTER_NT_SYSCALL(NtGdiGetDCDpiScaleValue, 0x12B7, sys_NtGdiGetDCDpiScaleValue);
 REGISTER_NT_SYSCALL(NtGdiInit, 0x1200, sys_NtGdiInit);
 REGISTER_NT_SYSCALL(NtGdiInit2, 0x1201, sys_NtGdiInit2);

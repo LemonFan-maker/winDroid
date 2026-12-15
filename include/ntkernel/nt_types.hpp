@@ -218,7 +218,12 @@ struct PEB {
     ULONG ImageSubsystem;
     ULONG ImageSubsystemMajorVersion;
     ULONG ImageSubsystemMinorVersion;
-    uint8_t Reserved2[0x400 - 0x134];
+    uint8_t Reserved2[0x2F8 - 0x134];
+    PVOID ActivationContextData;
+    PVOID ProcessAssemblyStorageMap;
+    PVOID SystemDefaultActivationContextData;
+    PVOID SystemAssemblyStorageMap;
+    uint8_t Reserved3[0x400 - 0x318];
 };
 static_assert(offsetof(PEB, ImageBaseAddress) == 0x10);
 static_assert(offsetof(PEB, ProcessParameters) == 0x20);
@@ -226,6 +231,7 @@ static_assert(offsetof(PEB, ApiSetMap) == 0x68);
 static_assert(offsetof(PEB, AnsiCodePageData) == 0xA0);
 static_assert(offsetof(PEB, NumberOfProcessors) == 0xB8);
 static_assert(offsetof(PEB, OSMajorVersion) == 0x118);
+static_assert(offsetof(PEB, ActivationContextData) == 0x2F8);
 
 inline constexpr ULONG CONTEXT_ARM64 = 0x00400000u;
 inline constexpr ULONG CONTEXT_CONTROL_ARM64 = CONTEXT_ARM64 | 0x00000001u;

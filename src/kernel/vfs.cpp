@@ -58,6 +58,8 @@ bool NtVfs::resolve_nt_path(const std::string& nt_path, std::string& host_path) 
         rel.erase(0, 4);
     } else if (starts_with_ci(rel, "\\DosDevices\\")) {
         rel.erase(0, 12);
+    } else if (starts_with_ci(rel, "\\Device\\HarddiskVolume1\\")) {
+        rel.erase(0, 24);
     }
 
     if (rel.size() >= 2 && std::isalpha(static_cast<unsigned char>(rel[0])) && rel[1] == ':') {
