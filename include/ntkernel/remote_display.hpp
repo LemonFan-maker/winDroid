@@ -28,6 +28,10 @@ private:
     void handle_client(int client_fd);
     void handle_click(int x, int y);
     void handle_move_window(int x0, int y0, int x1, int y1);
+    void handle_hover(int x, int y);
+    void handle_wheel(int x, int y, int dy);
+    void handle_key(int vk, uint32_t codepoint, const std::string& name);
+    void handle_text_batch(const std::string& utf8_text);
 
     int listen_fd_ = -1;
     int port_ = 0;

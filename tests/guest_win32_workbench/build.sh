@@ -29,7 +29,7 @@ SECTIONS {
 LDS
 
 "${CC_BIN}" -fno-pie -no-pie -ffixed-x18 -fshort-wchar -ffreestanding -fno-stack-protector \
-  -fno-builtin -nostdlib -O2 -Wl,--build-id=none -Wl,-T,link_pe.lds \
+  -fno-builtin -nostdlib -O2 -Wl,--no-warn-rwx-segments -Wl,--build-id=none -Wl,-T,link_pe.lds \
   win32_workbench.c -o win32_workbench.elf
 
 "${OBJCOPY_BIN}" -O binary --only-section=.text win32_workbench.elf win32_text.bin

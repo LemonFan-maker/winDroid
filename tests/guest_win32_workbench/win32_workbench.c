@@ -311,6 +311,27 @@ static UINT cstr_len(const char* s) {
     return n;
 }
 
+static int cmdline_has_interactive(void) {
+    uint64_t teb = 0;
+    __asm__ volatile("mov %0, x18" : "=r"(teb));
+    if (!teb) return 0;
+    uint64_t peb = *(const uint64_t*)(teb + 0x60);
+    if (!peb) return 0;
+    uint64_t params = *(const uint64_t*)(peb + 0x20);
+    if (!params) return 0;
+    uint16_t byte_len = *(const uint16_t*)(params + 0x70);
+    const WCHAR* buf = *(const WCHAR* const*)(params + 0x78);
+    if (!buf || byte_len < 24) return 0;
+    UINT cch = byte_len / 2;
+    const WCHAR pat[] = L"--interactive";
+    for (UINT i = 0; i + 13 <= cch; ++i) {
+        UINT k = 0;
+        while (k < 13 && buf[i + k] == pat[k]) ++k;
+        if (k == 13) return 1;
+    }
+    return 0;
+}
+
 static HANDLE add_tv_node(HWND htv, HANDLE parent, const WCHAR* label) {
     TVINSERTSTRUCTW tvis;
     mem_zero(&tvis, sizeof(tvis));
@@ -392,16 +413,16 @@ static LRESULT WorkbenchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         IMP->SetWindowTextW(
             st->hwnd_edit,
-            L"// winDroid v0.6.0 Classic Win32 Notepad / Registry Workbench\r\n"
+            L"// winDroid v0.7.0 Classic Win32 Notepad / Registry Workbench\r\n"
             L"// Running via Windows 11 24H2 ARM64 user32.dll + win32u.dll + ntdll.dll\r\n"
-            L"[Stage 2 Primitives Verified]\r\n"
+            L"[Stage 2 + Milestone 3B Primitives Verified]\r\n"
             L"  * RegisterClassExW -> CreateWindowExW -> WndProc (WM_NCCREATE / WM_CREATE / WM_PAINT)\r\n"
-            L"  * HMENU Top-Level Menu Bar + Multi-Line Edit + Active Caret + Win32 Clipboard\r\n");
+            L"  * HMENU Floating Dropdown Popup + Multi-Line Edit + Live Caret + Win32 Clipboard\r\n");
 
         IMP->SendMessageW(st->hwnd_edit, EM_SETSEL, 4096, 4096);
         IMP->SendMessageW(
             st->hwnd_edit, EM_REPLACESEL, 1,
-            (LPARAM)L"  * NT WorkerFactory ThreadPool + IoCompletion Queue + Named Events + Timers\r\n"
+            (LPARAM)L"  * Preemptive pthread NtCreateThreadEx + Linux futex + COW Registry Overlay\r\n"
                     L"  * RK3588S Mali-G610 Panthor GEM/DMA-BUF + Interactive Remote HTTP Display");
 
         SCROLLINFO si;
@@ -428,7 +449,7 @@ static LRESULT WorkbenchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         add_lv_row(st->hwnd_listview, 0, L"ProductName", L"REG_SZ", L"Windows 11 Pro ARM64 (24H2)");
         add_lv_row(st->hwnd_listview, 1, L"CurrentBuildNumber", L"REG_SZ", L"26100.1");
         add_lv_row(st->hwnd_listview, 2, L"EditionID", L"REG_SZ", L"Professional");
-        add_lv_row(st->hwnd_listview, 3, L"Win32kSubsystem", L"REG_SZ", L"winDroid v0.6.0 (247 Syscalls)");
+        add_lv_row(st->hwnd_listview, 3, L"Win32kSubsystem", L"REG_SZ", L"winDroid v0.7.0 (262 Syscalls)");
         add_lv_row(st->hwnd_listview, 4, L"HostAccelerator", L"REG_SZ", L"RK3588S Mali-G610 Panthor CSF");
 
         st->hwnd_save_btn = IMP->CreateWindowExW(
@@ -438,7 +459,7 @@ static LRESULT WorkbenchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         st->hwnd_status = IMP->CreateWindowExW(
             0, L"msctls_statusbar32",
-            L" Ready  |  UTF-8 (CRLF)  |  Ln 7, Col 76  |  WorkerFactory: Active  |  Clipboard: CF_UNICODETEXT  |  100%",
+            L" Ready  |  UTF-8 (CRLF)  |  Interactive HMENU + Keyboard + Wheel  |  262 Syscalls  |  100%",
             WS_CHILD | WS_VISIBLE,
             0, 480, 1040, 26, hwnd, (HMENU)206, hinst, NULL);
 
@@ -493,15 +514,19 @@ static LRESULT WorkbenchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 NULL);
             if (hf && hf != (HANDLE)-1LL) {
                 const char* report =
-                    "winDroid v0.6.0 Stage-2 Verification=PASS\n"
+                    "winDroid v0.7.0 Interactive Stage Verification=PASS\n"
                     "WndProc=WM_NCCREATE+WM_CREATE+WM_SIZE+WM_PAINT+WM_COMMAND\n"
-                    "Controls=HMENU+SysTreeView32+ListBox+MultiLineEdit+Caret+SysListView32+StatusBar\n"
+                    "Controls=HMENU_Popup+SysTreeView32+ListBox+MultiLineEdit+Caret+SysListView32+StatusBar\n"
                     "ThreadPool=WorkerFactory+IoCompletion+NamedEvent+Timer\n"
                     "Clipboard=CF_UNICODETEXT\n";
                 DWORD written = 0;
                 IMP->WriteFile(hf, report, cstr_len(report), &written, NULL);
                 IMP->CloseHandle(hf);
             }
+            IMP->PostQuitMessage(0);
+            return 0;
+        }
+        if (cmd_id == 1002u) {
             IMP->PostQuitMessage(0);
             return 0;
         }
@@ -603,9 +628,12 @@ void WorkbenchEntry(void) {
     HMENU hmenu_file = IMP->CreatePopupMenu();
     HMENU hmenu_edit = IMP->CreatePopupMenu();
     HMENU hmenu_reg = IMP->CreatePopupMenu();
+    IMP->AppendMenuW(hmenu_file, 0x0000u, 1003, L"&New Scratchpad\tCtrl+N");
+    IMP->AppendMenuW(hmenu_file, 0x0000u, 1004, L"&Open Hive...\tCtrl+O");
     IMP->AppendMenuW(hmenu_file, 0x0000u, IDM_FILE_SAVE, L"&Save Buffer\tCtrl+S");
+    IMP->AppendMenuW(hmenu_file, 0x0000u, 1005, L"&Export .REG...\tCtrl+E");
     IMP->AppendMenuW(hmenu_file, 0x0800u, 0, NULL);
-    IMP->AppendMenuW(hmenu_file, 0x0000u, 1002, L"E&xit");
+    IMP->AppendMenuW(hmenu_file, 0x0000u, 1002, L"E&xit\tAlt+F4");
     IMP->AppendMenuW(hmenu_edit, 0x0000u, 1010, L"&Copy UTF-16\tCtrl+C");
     IMP->AppendMenuW(hmenu_reg, 0x0000u, 1020, L"&Refresh HKLM Hive\tF5");
 
@@ -619,7 +647,7 @@ void WorkbenchEntry(void) {
     HWND hwnd = IMP->CreateWindowExW(
         0,
         L"WinDroidStudioWndClass",
-        L"winDroid Studio - Notepad / Registry Workbench (Windows 11 ARM64)",
+        L"winDroid Studio v0.7.0 - Notepad / Registry Workbench (Windows 11 ARM64)",
         WS_OVERLAPPEDWINDOW,
         120, 48, 1040, 506,
         0, hmenu_bar, hinst, &g_app);
@@ -659,7 +687,9 @@ void WorkbenchEntry(void) {
     IMP->ShowWindow(hwnd, 5);
     IMP->UpdateWindow(hwnd);
 
-    IMP->PostMessageW(hwnd, WM_COMMAND, IDM_FILE_SAVE, 0);
+    if (!cmdline_has_interactive()) {
+        IMP->PostMessageW(hwnd, WM_COMMAND, IDM_FILE_SAVE, 0);
+    }
 
     MSG msg;
     while (IMP->GetMessageW(&msg, 0, 0, 0) > 0) {

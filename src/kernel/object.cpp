@@ -1,12 +1,25 @@
 #include "ntkernel/object.hpp"
 
 #include <cctype>
+#include <sys/mman.h>
 #include <unistd.h>
 
 namespace ntkernel {
 NtObject::~NtObject() {
     if (close_fd_on_destroy && fd >= 0) {
         ::close(fd);
+    }
+    if (thread_owns_mem && thread_exited) {
+        if (thread_stack_limit != 0 && thread_stack_base > thread_stack_limit) {
+            ::munmap(reinterpret_cast<void*>(thread_stack_limit),
+                static_cast<size_t>(thread_stack_base - thread_stack_limit));
+            thread_stack_limit = 0;
+            thread_stack_base = 0;
+        }
+        if (thread_teb_va != 0) {
+            ::munmap(reinterpret_cast<void*>(thread_teb_va), 8192);
+            thread_teb_va = 0;
+        }
     }
 }
 

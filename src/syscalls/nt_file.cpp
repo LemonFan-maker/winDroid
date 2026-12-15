@@ -138,6 +138,20 @@ NTSTATUS sys_NtCreateFile(TrapFrame& tf) {
     const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
     std::string nt_path = NtVfs::utf16_to_utf8(*ustr);
 
+    if (nt_path == "\\Device\\CNG" || nt_path == "\\Device\\KsecDD") {
+        auto obj = std::make_shared<NtObject>();
+        obj->type = NtObjectType::File;
+        obj->fd = ::open("/dev/urandom", O_RDONLY);
+        obj->name = nt_path;
+        obj->close_fd_on_destroy = (obj->fd >= 0);
+        *handle_out = ObjectManager::instance().insert(std::move(obj));
+        if (iosb) {
+            iosb->Status = STATUS_SUCCESS;
+            iosb->Information = 1;
+        }
+        return STATUS_SUCCESS;
+    }
+
     if (nt_path.find("ConDrv") != std::string::npos ||
         nt_path.find("condrv") != std::string::npos ||
         nt_path == "\\Reference" || nt_path == "\\Connect" ||
@@ -222,6 +236,20 @@ NTSTATUS sys_NtOpenFile(TrapFrame& tf) {
     }
     const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
     std::string nt_path = NtVfs::utf16_to_utf8(*ustr);
+
+    if (nt_path == "\\Device\\CNG" || nt_path == "\\Device\\KsecDD") {
+        auto obj = std::make_shared<NtObject>();
+        obj->type = NtObjectType::File;
+        obj->fd = ::open("/dev/urandom", O_RDONLY);
+        obj->name = nt_path;
+        obj->close_fd_on_destroy = (obj->fd >= 0);
+        *handle_out = ObjectManager::instance().insert(std::move(obj));
+        if (iosb) {
+            iosb->Status = STATUS_SUCCESS;
+            iosb->Information = 1;
+        }
+        return STATUS_SUCCESS;
+    }
 
     if (nt_path.find("ConDrv") != std::string::npos ||
         nt_path.find("condrv") != std::string::npos ||
@@ -461,6 +489,46 @@ NTSTATUS sys_NtQueryInformationFile(TrapFrame& tf) {
         std::memcpy(buf, &p, sizeof(p));
         if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(p); }
         return STATUS_SUCCESS;
+    }
+    if (info_cls == 18) {
+        if (buf_len < 100) return STATUS_INFO_LENGTH_MISMATCH;
+        std::memset(buf, 0, buf_len);
+        struct { uint64_t c, a, w, ch; ULONG attr, pad; } fbi{
+            timespec_to_filetime(st.st_ctim), timespec_to_filetime(st.st_atim),
+            timespec_to_filetime(st.st_mtim), timespec_to_filetime(st.st_mtim),
+            stat_to_file_attrs(st), 0
+        };
+        struct { uint64_t alloc, eof; ULONG links; BOOLEAN del, dir; uint16_t pad; } fsi{
+            (static_cast<uint64_t>(st.st_size) + 4095ULL) & ~4095ULL,
+            static_cast<uint64_t>(st.st_size),
+            static_cast<ULONG>(st.st_nlink),
+            0, static_cast<BOOLEAN>(S_ISDIR(st.st_mode) ? 1 : 0), 0
+        };
+        uint64_t ino = static_cast<uint64_t>(st.st_ino);
+        off_t pos = ::lseek(obj->fd, 0, SEEK_CUR);
+        uint64_t fpos = (pos < 0) ? 0 : static_cast<uint64_t>(pos);
+        std::memcpy(buf + 0, &fbi, 40);
+        std::memcpy(buf + 40, &fsi, 24);
+        std::memcpy(buf + 64, &ino, 8);
+        std::memcpy(buf + 80, &fpos, 8);
+        std::string rel = obj->name;
+        if (rel.rfind("\\??\\", 0) == 0) rel.erase(0, 4);
+        if (rel.size() >= 2 && rel[1] == ':') rel.erase(0, 2);
+        if (rel.empty() || rel[0] != '\\') rel = "\\" + rel;
+        ULONG name_bytes = static_cast<ULONG>(rel.size() * 2);
+        std::memcpy(buf + 96, &name_bytes, 4);
+        size_t fit = (buf_len > 100) ? std::min(rel.size(), static_cast<size_t>((buf_len - 100) / 2)) : 0;
+        for (size_t i = 0; i < fit; ++i) {
+            uint16_t ch = static_cast<uint8_t>(rel[i]);
+            std::memcpy(buf + 100 + i * 2, &ch, 2);
+        }
+        bool overflow = (100 + name_bytes > buf_len);
+        ULONG written = static_cast<ULONG>(100 + fit * 2);
+        if (iosb) {
+            iosb->Status = overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+            iosb->Information = written;
+        }
+        return overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
     return STATUS_INVALID_INFO_CLASS;
 }
@@ -751,6 +819,18 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [IOCTL] handle=0x%llx('%s') code=0x%08x in_len=%u out_len=%u\n",
             static_cast<unsigned long long>(h), obj->name.c_str(), ioctl, in_len, out_len);
+    }
+
+    if (obj->name == "\\Device\\CNG" || obj->name == "\\Device\\KsecDD") {
+        if (out_buf && out_len > 0 && obj->fd >= 0) {
+            ssize_t n = ::read(obj->fd, out_buf, out_len);
+            if (n < 0) n = 0;
+            if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = static_cast<ULONG_PTR>(n); }
+        } else if (iosb) {
+            iosb->Status = STATUS_SUCCESS;
+            iosb->Information = 0;
+        }
+        return STATUS_SUCCESS;
     }
 
     if (ioctl == 0x00500016u && in_buf && in_len >= 16) {

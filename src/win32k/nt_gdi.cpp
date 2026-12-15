@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 #include <sys/mman.h>
 
 namespace ntkernel {
@@ -79,7 +80,7 @@ NTSTATUS sys_NtGdiInit(TrapFrame& tf) {
 
 NTSTATUS sys_NtGdiInit2(TrapFrame& tf) {
     bind_gdi_shared_table_to_peb(tf);
-    return 1;
+    return 0x40; // gCookie; low 6 bits == 0 keeps DC_ATTR decode to pure xor
 }
 
 NTSTATUS sys_NtGdiGetStockObject(TrapFrame& tf) {
@@ -97,6 +98,7 @@ NTSTATUS sys_NtGdiCreateCompatibleDC(TrapFrame& tf) {
     dc.sel_brush = Win32kState::instance().get_stock_object(0);
     dc.sel_pen = Win32kState::instance().get_stock_object(7);
     dc.sel_font = Win32kState::instance().get_stock_object(17);
+    dc.sel_bmp = Win32kState::instance().get_stock_object(21);
     tf.x[0] = Win32kState::instance().create_gdi_object(dc);
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
@@ -356,7 +358,11 @@ NTSTATUS sys_NtGdiBitBlt(TrapFrame& tf) {
     SurfaceTarget dst{}, src{};
     if (!resolve_dc_surface(dc_dst, dst)) return 1;
     if (!resolve_dc_surface(dc_src, src)) return 1;
-    execute_blit(dst, dx, dy, cx, cy, src, sx, sy, cx, cy, false, 0, false);
+    uint32_t rop = static_cast<uint32_t>(arg_at(tf, 8));
+    if (rop == 0x008800C6u) return 1; // SRCAND icon mask pass; 32bpp alpha handles transparency
+    bool alpha = ((rop == 0x00CC0020u || rop == 0x00EE0086u) && src.bmp && src.bmp->dib_bpp == 32);
+    execute_blit(dst, dx, dy, cx, cy, src, sx, sy, cx, cy, false, 0, alpha);
+    if (dst.bmp) dst.bmp->sync_to_dib();
     return 1;
 }
 
@@ -500,12 +506,20 @@ NTSTATUS sys_NtGdiGetEntry(TrapFrame& tf) {
     uint64_t h = arg_at(tf, 0);
     auto* entry = reinterpret_cast<uint8_t*>(arg_at(tf, 1));
     if (entry) {
-        std::memset(entry, 0, 24);
-        uint16_t upper = static_cast<uint16_t>((h >> 16) & 0xFFFFu);
-        uint8_t type = static_cast<uint8_t>((h >> 16) & 0x7Fu);
-        if (type == 0) type = 0x0A;
-        std::memcpy(entry + 0x0C, &upper, 2);
-        entry[0x0E] = type;
+        uint64_t tbl = Win32kState::instance().gdi_shared_table_addr();
+        uint32_t slot = static_cast<uint32_t>(h & 0xFFFFu);
+        if (tbl != 0 && slot < 65536) {
+            std::memcpy(entry, reinterpret_cast<const uint8_t*>(tbl + static_cast<uint64_t>(slot) * 24ULL), 24);
+        } else {
+            std::memset(entry, 0, 24);
+            uint32_t owner_pid = static_cast<uint32_t>(getpid()) & ~3u;
+            uint16_t upper = static_cast<uint16_t>((h >> 16) & 0xFFFFu);
+            uint8_t type = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+            if (type == 0) type = 0x0A;
+            std::memcpy(entry + 0x08, &owner_pid, 4);
+            std::memcpy(entry + 0x0C, &upper, 2);
+            entry[0x0E] = type;
+        }
     }
     return 1;
 }
@@ -651,6 +665,293 @@ NTSTATUS sys_NtGdiGetRealizationInfo(TrapFrame& tf) {
     return 1;
 }
 
+NTSTATUS sys_NtGdiGetDCforBitmap(TrapFrame& /*tf*/) { return 0; }
+NTSTATUS sys_NtGdiGetDCDpiScaleValue(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtGdiIntersectClipRect(TrapFrame& /*tf*/) { return 2; }
+
+NTSTATUS sys_NtGdiGetTextCharsetInfo(TrapFrame& tf) {
+    uint64_t sig_va = arg_at(tf, 1);
+    if (sig_va > 0x10000ULL) std::memset(reinterpret_cast<void*>(sig_va), 0, 24);
+    return 134;
+}
+
+NTSTATUS sys_NtGdiGetDCObject(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    uint32_t obj_type = static_cast<uint32_t>(arg_at(tf, 1));
+    uint64_t out = 0;
+    if (dc) {
+        if (obj_type == 0x000A0000u || obj_type == 6) out = dc->sel_font;
+        else if (obj_type == 0x00100000u || obj_type == 2) out = dc->sel_brush;
+        else if (obj_type == 0x00300000u || obj_type == 1) out = dc->sel_pen;
+        else if (obj_type == 0x00050000u || obj_type == 7) out = dc->sel_bmp;
+    }
+    tf.x[0] = out;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
+    uint64_t hobj = arg_at(tf, 0);
+    ULONG cb = static_cast<ULONG>(arg_at(tf, 1));
+    auto* pv = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    auto* obj = Win32kState::instance().get_gdi_object(hobj);
+    uint8_t type = obj ? obj->type : static_cast<uint8_t>((hobj >> 16) & 0x7Fu);
+
+    if (type == 0x0A) {
+        if (!pv) return 92;
+        if (cb < 92) return 0;
+        std::memset(pv, 0, cb);
+        int32_t h = obj ? -std::max(10, obj->font_height) : -12;
+        int32_t w = obj ? obj->font_weight : 400;
+        std::memcpy(pv + 0, &h, 4);
+        std::memcpy(pv + 16, &w, 4);
+        pv[23] = 1;
+        std::string name = (obj && !obj->font_name.empty()) ? obj->font_name : "Segoe UI";
+        for (size_t i = 0; i < name.size() && i < 31; ++i) {
+            uint16_t ch = static_cast<uint8_t>(name[i]);
+            std::memcpy(pv + 28 + i * 2, &ch, 2);
+        }
+        return 92;
+    }
+    if (type == 0x05) {
+        if (!pv) return 32;
+        if (cb < 32) return 0;
+        std::memset(pv, 0, cb);
+        int32_t bw = obj ? obj->width : 16;
+        int32_t bh = obj ? obj->height : 16;
+        int32_t wb = bw * 4;
+        uint16_t planes = 1, bpp = 32;
+        std::memcpy(pv + 4, &bw, 4);
+        std::memcpy(pv + 8, &bh, 4);
+        std::memcpy(pv + 12, &wb, 4);
+        std::memcpy(pv + 16, &planes, 2);
+        std::memcpy(pv + 18, &bpp, 2);
+        if (obj && obj->dib_bits_va) std::memcpy(pv + 24, &obj->dib_bits_va, 8);
+        return 32;
+    }
+    if (type == 0x10) {
+        if (!pv) return 16;
+        if (cb < 16) return 0;
+        std::memset(pv, 0, cb);
+        if (obj) {
+            uint32_t cr = ((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu);
+            std::memcpy(pv + 4, &cr, 4);
+        }
+        return 16;
+    }
+    return 0;
+}
+
+NTSTATUS sys_NtGdiGetTextFaceW(TrapFrame& tf) {
+    uint32_t count = static_cast<uint32_t>(arg_at(tf, 1));
+    uint64_t buf_va = arg_at(tf, 2);
+    const char16_t face[] = u"Segoe UI";
+    uint32_t need = 9;
+    if (buf_va > 0x10000ULL && count > 0) {
+        uint32_t n = std::min(count - 1, need - 1);
+        std::memcpy(reinterpret_cast<void*>(buf_va), face, n * 2);
+        uint16_t nul = 0;
+        std::memcpy(reinterpret_cast<uint8_t*>(buf_va) + n * 2, &nul, 2);
+        return static_cast<NTSTATUS>(n + 1);
+    }
+    return static_cast<NTSTATUS>(need);
+}
+
+NTSTATUS sys_NtGdiQueryFontAssocInfo(TrapFrame& /*tf*/) { return 0; }
+
+NTSTATUS sys_NtGdiCreatePatternBrushInternal(TrapFrame& tf) {
+    GdiObject br{};
+    br.type = 0x10;
+    br.color = 0xFFE0E0E0u;
+    tf.x[0] = Win32kState::instance().create_gdi_object(br);
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiCreateRectRgn(TrapFrame& tf) {
+    GdiObject rgn{};
+    rgn.type = 0x04;
+    rgn.width = static_cast<int32_t>(arg_at(tf, 2) - arg_at(tf, 0));
+    rgn.height = static_cast<int32_t>(arg_at(tf, 3) - arg_at(tf, 1));
+    tf.x[0] = Win32kState::instance().create_gdi_object(rgn);
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiGetDCDword(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    uint32_t attr = static_cast<uint32_t>(arg_at(tf, 1));
+    auto* out = reinterpret_cast<uint32_t*>(arg_at(tf, 2));
+    if (out) {
+        if (attr == 1 && dc) *out = static_cast<uint32_t>(dc->bk_mode);
+        else *out = 0;
+    }
+    return 1;
+}
+
+NTSTATUS sys_NtGdiOpenDCW(TrapFrame& tf) {
+    GdiObject dc{};
+    dc.type = 1;
+    dc.width = static_cast<int32_t>(Win32kState::instance().width());
+    dc.height = static_cast<int32_t>(Win32kState::instance().height());
+    dc.sel_brush = Win32kState::instance().get_stock_object(0);
+    dc.sel_pen = Win32kState::instance().get_stock_object(7);
+    dc.sel_font = Win32kState::instance().get_stock_object(17);
+    tf.x[0] = Win32kState::instance().create_gdi_object(dc);
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiCombineRgn(TrapFrame& /*tf*/) { return 2; }
+NTSTATUS sys_NtGdiExtSelectClipRgn(TrapFrame& /*tf*/) { return 2; }
+
+NTSTATUS sys_NtGdiGetClipBox(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
+    if (rc) {
+        int w = dc ? dc->width : 640;
+        int h = dc ? dc->height : 480;
+        if (dc && dc->hwnd) {
+            if (auto* win = Win32kState::instance().get_window(dc->hwnd)) {
+                w = win->w;
+                h = win->h;
+            }
+        }
+        rc[0] = 0; rc[1] = 0; rc[2] = w; rc[3] = h;
+    }
+    return 2;
+}
+
+NTSTATUS sys_NtGdiSetBrushOrg(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtGdiFlush(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtGdiGetCharSet(TrapFrame& /*tf*/) { return 134; }
+NTSTATUS sys_NtGdiComputeXformCoefficients(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtGdiEnumFonts(TrapFrame& /*tf*/) { return 1; }
+
+NTSTATUS sys_NtGdiSetDIBitsToDeviceInternal(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    int x_dst = static_cast<int>(arg_at(tf, 1));
+    int y_dst = static_cast<int>(arg_at(tf, 2));
+    int cx = static_cast<int>(arg_at(tf, 3));
+    int cy = static_cast<int>(arg_at(tf, 4));
+    int x_src = static_cast<int>(arg_at(tf, 5));
+    int y_src = static_cast<int>(arg_at(tf, 6));
+    uint32_t num_scans = static_cast<uint32_t>(arg_at(tf, 8));
+    uint64_t bits_va = arg_at(tf, 9);
+    uint64_t bmi_va = arg_at(tf, 10);
+
+    SurfaceTarget dst{};
+    if (!resolve_dc_surface(dc, dst) || bits_va <= 0x10000ULL || bmi_va <= 0x10000ULL) {
+        return static_cast<NTSTATUS>(num_scans ? num_scans : static_cast<uint32_t>(std::max(0, cy)));
+    }
+    const auto* bmi = reinterpret_cast<const uint8_t*>(bmi_va);
+    const auto* bits = reinterpret_cast<const uint8_t*>(bits_va);
+    int32_t bw = 0, bh_raw = 0;
+    uint16_t bpp = 0;
+    std::memcpy(&bw, bmi + 4, 4);
+    std::memcpy(&bh_raw, bmi + 8, 4);
+    std::memcpy(&bpp, bmi + 14, 2);
+    bool top_down = (bh_raw < 0);
+    int bh = top_down ? -bh_raw : bh_raw;
+    if (bw <= 0 || bh <= 0 || bw > 4096 || bh > 4096) return 0;
+
+    size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+    for (int py = 0; py < cy; ++py) {
+        int ty = y_dst + py;
+        int sy = y_src + py;
+        if (ty < 0 || ty >= dst.height || sy < 0 || sy >= bh) continue;
+        int src_row_idx = top_down ? sy : (bh - 1 - sy);
+        const uint8_t* srow = bits + static_cast<size_t>(src_row_idx) * stride;
+        uint32_t* drow = dst.pixels + static_cast<size_t>(ty) * dst.width;
+        for (int px = 0; px < cx; ++px) {
+            int tx = x_dst + px;
+            int sx = x_src + px;
+            if (tx < 0 || tx >= dst.width || sx < 0 || sx >= bw) continue;
+            if (bpp == 32) {
+                uint32_t bgra = 0;
+                std::memcpy(&bgra, srow + sx * 4, 4);
+                drow[tx] = bgra;
+            } else if (bpp == 24) {
+                drow[tx] = 0xFF000000u | (static_cast<uint32_t>(srow[sx * 3 + 2]) << 16) |
+                    (static_cast<uint32_t>(srow[sx * 3 + 1]) << 8) | srow[sx * 3 + 0];
+            } else if (bpp == 1) {
+                bool bit = ((srow[sx >> 3] >> (7 - (sx & 7))) & 1u) != 0;
+                drow[tx] = bit ? 0xFFFFFFFFu : 0xFF000000u;
+            }
+        }
+    }
+    if (dst.bmp) dst.bmp->sync_to_dib();
+    return static_cast<NTSTATUS>(cy);
+}
+
+NTSTATUS sys_NtGdiCreateDIBitmapInternal(TrapFrame& tf) {
+    int32_t w = std::clamp(static_cast<int32_t>(arg_at(tf, 1)), 1, 4096);
+    int32_t h = std::clamp(static_cast<int32_t>(arg_at(tf, 2)), 1, 4096);
+    uint32_t finit = static_cast<uint32_t>(arg_at(tf, 3));
+    uint64_t bits_va = arg_at(tf, 4);
+    uint64_t bmi_va = arg_at(tf, 5);
+
+    GdiObject bmp{};
+    bmp.type = 0x05;
+    bmp.width = w;
+    bmp.height = h;
+    bmp.pixels.assign(static_cast<size_t>(w) * h, 0x00000000u);
+
+    if ((finit & 4u) && bits_va > 0x10000ULL && bmi_va > 0x10000ULL) {
+        const auto* bmi = reinterpret_cast<const uint8_t*>(bmi_va);
+        const auto* bits = reinterpret_cast<const uint8_t*>(bits_va);
+        int32_t bw = 0, bh_raw = 0;
+        uint16_t bpp = 0;
+        std::memcpy(&bw, bmi + 4, 4);
+        std::memcpy(&bh_raw, bmi + 8, 4);
+        std::memcpy(&bpp, bmi + 14, 2);
+        bool top_down = (bh_raw < 0);
+        int bh = top_down ? -bh_raw : bh_raw;
+        if (bw > 0 && bh > 0 && bw <= 4096 && bh <= 4096) {
+            size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+            int cw = std::min(w, bw), ch = std::min(h, bh);
+            for (int y = 0; y < ch; ++y) {
+                int sy = top_down ? y : (bh - 1 - y);
+                const uint8_t* srow = bits + static_cast<size_t>(sy) * stride;
+                uint32_t* drow = bmp.pixels.data() + static_cast<size_t>(y) * w;
+                for (int x = 0; x < cw; ++x) {
+                    if (bpp == 32) {
+                        std::memcpy(&drow[x], srow + x * 4, 4);
+                    } else if (bpp == 24) {
+                        drow[x] = 0xFF000000u | (static_cast<uint32_t>(srow[x * 3 + 2]) << 16) |
+                            (static_cast<uint32_t>(srow[x * 3 + 1]) << 8) | srow[x * 3 + 0];
+                    }
+                }
+            }
+            bmp.dib_bpp = bpp;
+        }
+    }
+    tf.x[0] = Win32kState::instance().create_gdi_object(bmp);
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtGdiGetCharSet, 0x1007, sys_NtGdiGetCharSet);
+REGISTER_NT_SYSCALL(NtGdiFlush, 0x1010, sys_NtGdiFlush);
+REGISTER_NT_SYSCALL(NtGdiCombineRgn, 0x1013, sys_NtGdiCombineRgn);
+REGISTER_NT_SYSCALL(NtGdiIntersectClipRect, 0x101E, sys_NtGdiIntersectClipRect);
+REGISTER_NT_SYSCALL(NtGdiSetDIBitsToDeviceInternal, 0x1025, sys_NtGdiSetDIBitsToDeviceInternal);
+REGISTER_NT_SYSCALL(NtGdiExtSelectClipRgn, 0x1027, sys_NtGdiExtSelectClipRgn);
+REGISTER_NT_SYSCALL(NtGdiGetDCObject, 0x1030, sys_NtGdiGetDCObject);
+REGISTER_NT_SYSCALL(NtGdiGetClipBox, 0x1039, sys_NtGdiGetClipBox);
+REGISTER_NT_SYSCALL(NtGdiGetDCDword, 0x103A, sys_NtGdiGetDCDword);
+REGISTER_NT_SYSCALL(NtGdiGetTextCharsetInfo, 0x1048, sys_NtGdiGetTextCharsetInfo);
+REGISTER_NT_SYSCALL(NtGdiExtGetObjectW, 0x104D, sys_NtGdiExtGetObjectW);
+REGISTER_NT_SYSCALL(NtGdiGetTextFaceW, 0x1078, sys_NtGdiGetTextFaceW);
+REGISTER_NT_SYSCALL(NtGdiCreateRectRgn, 0x107C, sys_NtGdiCreateRectRgn);
+REGISTER_NT_SYSCALL(NtGdiComputeXformCoefficients, 0x1083, sys_NtGdiComputeXformCoefficients);
+REGISTER_NT_SYSCALL(NtGdiGetDCforBitmap, 0x1093, sys_NtGdiGetDCforBitmap);
+REGISTER_NT_SYSCALL(NtGdiSetBrushOrg, 0x109F, sys_NtGdiSetBrushOrg);
+REGISTER_NT_SYSCALL(NtGdiCreatePatternBrushInternal, 0x10A3, sys_NtGdiCreatePatternBrushInternal);
+REGISTER_NT_SYSCALL(NtGdiOpenDCW, 0x10C7, sys_NtGdiOpenDCW);
+REGISTER_NT_SYSCALL(NtGdiQueryFontAssocInfo, 0x10E2, sys_NtGdiQueryFontAssocInfo);
+REGISTER_NT_SYSCALL(NtGdiEnumFonts, 0x129A, sys_NtGdiEnumFonts);
+REGISTER_NT_SYSCALL(NtGdiGetDCDpiScaleValue, 0x12B7, sys_NtGdiGetDCDpiScaleValue);
 REGISTER_NT_SYSCALL(NtGdiInit, 0x1200, sys_NtGdiInit);
 REGISTER_NT_SYSCALL(NtGdiInit2, 0x1201, sys_NtGdiInit2);
 REGISTER_NT_SYSCALL(NtGdiGetDeviceCaps, 0x1202, sys_NtGdiGetDeviceCaps);
@@ -665,6 +966,7 @@ REGISTER_NT_SYSCALL(NtGdiGetStockObject, 0x120A, sys_NtGdiGetStockObject);
 REGISTER_NT_SYSCALL(NtGdiCreateSolidBrush, 0x120B, sys_NtGdiCreateSolidBrush);
 REGISTER_NT_SYSCALL(NtGdiCreatePen, 0x120C, sys_NtGdiCreatePen);
 REGISTER_NT_SYSCALL(NtGdiCreateCompatibleBitmap, 0x120D, sys_NtGdiCreateCompatibleBitmap);
+REGISTER_NT_SYSCALL(NtGdiCreateDIBitmapInternal, 0x1096, sys_NtGdiCreateDIBitmapInternal);
 REGISTER_NT_SYSCALL(NtGdiCreateBitmap, 0x120E, sys_NtGdiCreateBitmap);
 REGISTER_NT_SYSCALL(NtGdiCreateDIBSection, 0x120F, sys_NtGdiCreateDIBSection);
 REGISTER_NT_SYSCALL(NtGdiSelectBitmap, 0x1210, sys_NtGdiSelectBitmap);

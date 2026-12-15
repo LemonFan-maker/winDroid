@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr,
-        "[ntkernel] winDroid v0.6.0 (%zu built-in NT & Win32k syscalls registered)\n",
+        "[ntkernel] winDroid v0.7.0 (%zu built-in NT & Win32k syscalls registered)\n",
         SyscallTable::instance().implemented_count());
 
     GuestProcessContext ctx{};
@@ -217,6 +217,21 @@ int main(int argc, char** argv) {
     }
 
     std::string win_path = "C:\\Windows\\System32\\" + fs::path(target_exe).filename().string();
+    {
+        std::error_code ec;
+        fs::path abs_root = fs::weakly_canonical(root_dir, ec);
+        fs::path abs_exe = fs::weakly_canonical(target_exe, ec);
+        if (!ec) {
+            fs::path rel = fs::relative(abs_exe, abs_root, ec);
+            if (!ec && !rel.empty()) {
+                std::string rs = rel.generic_string();
+                if (rs.rfind("..", 0) != 0) {
+                    for (char& c : rs) if (c == '/') c = '\\';
+                    win_path = "C:\\" + rs;
+                }
+            }
+        }
+    }
     std::string win_cmd = explicit_cmdline.empty() ? (win_path + extra_args) : explicit_cmdline;
     if (!setup_guest_process_env(ctx, win_path, win_cmd, root_dir, err)) {
         std::fprintf(stderr, "[ntkernel][ERROR] %s\n", err.c_str());

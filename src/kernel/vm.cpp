@@ -22,10 +22,12 @@ inline uint64_t align_down(uint64_t v, size_t a) {
     return v & ~(static_cast<uint64_t>(a) - 1);
 }
 
+std::mutex g_win_va_mu;
 std::atomic<uint64_t> g_win_va_cursor{0x00006F0000000000ULL};
 }
 
 void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t alignment) {
+    std::lock_guard<std::mutex> lk(g_win_va_mu);
     const size_t ps = page_size();
     const size_t gran = std::max<size_t>({ps, 65536u, alignment});
     const size_t map_size = align_up(size, ps);

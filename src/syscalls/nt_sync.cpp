@@ -2,18 +2,44 @@
 #include "ntkernel/syscall.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <linux/futex.h>
+#include <mutex>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace ntkernel {
 namespace {
 constexpr NTSTATUS kStatusObjectNameExists = 0x40000000u;
 constexpr NTSTATUS kStatusObjectNameCollision = 0xC0000035u;
+constexpr NTSTATUS kStatusAlerted = 0x00000101u;
 constexpr ULONG kObjOpenIf = 0x00000080u;
+
+std::mutex g_sync_mu;
+std::condition_variable g_sync_cv;
+std::atomic<uint32_t> g_spawned_threads{0};
+std::atomic<uint32_t> g_active_threads{0};
+
+std::mutex g_alert_mu;
+std::unordered_map<uint32_t, std::unique_ptr<uint32_t>> g_thread_alerts;
+
+uint32_t* get_thread_alert_word(uint32_t tid) {
+    std::lock_guard<std::mutex> lk(g_alert_mu);
+    auto& ptr = g_thread_alerts[tid];
+    if (!ptr) {
+        ptr = std::make_unique<uint32_t>(0);
+    }
+    return ptr.get();
+}
 
 struct ExtractedObjAttr {
     std::string full_name;
@@ -47,7 +73,7 @@ ExtractedObjAttr parse_sync_obj_attr(uint64_t oa_va) {
     return res;
 }
 
-void refresh_timer_state(const std::shared_ptr<NtObject>& obj) {
+void refresh_timer_state_unlocked(const std::shared_ptr<NtObject>& obj) {
     if (!obj || obj->type != NtObjectType::Timer || !obj->timer_armed) return;
     auto now = std::chrono::steady_clock::now();
     if (now >= obj->timer_deadline) {
@@ -92,13 +118,122 @@ std::chrono::nanoseconds clamp_rel_100ns(int64_t due, uint64_t max_100ns) {
     return std::chrono::nanoseconds(mag * 100ULL);
 }
 
+std::chrono::nanoseconds compute_wait_budget(const int64_t* timeout_ptr, bool has_timer_or_threads) {
+    if (timeout_ptr && *timeout_ptr == 0) {
+        return std::chrono::nanoseconds(0);
+    }
+    if (!has_timer_or_threads) {
+        return std::chrono::nanoseconds(0);
+    }
+    if (!timeout_ptr) {
+        return std::chrono::seconds(10);
+    }
+    int64_t raw = *timeout_ptr;
+    if (raw < 0) {
+        return clamp_rel_100ns(raw, 10ULL * 10000000ULL);
+    }
+    auto now_sys = std::chrono::system_clock::now().time_since_epoch();
+    uint64_t now_100ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now_sys).count() / 100ULL) +
+        116444736000000000ULL;
+    uint64_t target = static_cast<uint64_t>(raw);
+    if (target <= now_100ns) return std::chrono::nanoseconds(0);
+    uint64_t diff = std::min<uint64_t>(target - now_100ns, 10ULL * 10000000ULL);
+    return std::chrono::nanoseconds(diff * 100ULL);
+}
+
+bool try_consume_object_unlocked(const std::shared_ptr<NtObject>& obj) {
+    if (!obj) return true;
+    if (obj->type == NtObjectType::Timer) {
+        refresh_timer_state_unlocked(obj);
+        if (obj->signaled) {
+            if (!obj->manual_reset) obj->signaled = false;
+            return true;
+        }
+        return false;
+    }
+    if (obj->type == NtObjectType::Thread && obj->thread_is_local) {
+        return obj->thread_exited;
+    }
+    if (obj->type == NtObjectType::Event) {
+        if (obj->signaled) {
+            if (!obj->manual_reset) obj->signaled = false;
+            return true;
+        }
+        return false;
+    }
+    if (obj->type == NtObjectType::IoCompletion) {
+        return obj->signaled || !obj->iocp_queue.empty();
+    }
+    if (obj->type == NtObjectType::Mutant) {
+        obj->signaled = false;
+        return true;
+    }
+    if (obj->type == NtObjectType::Semaphore) {
+        if (obj->sem_count > 0) {
+            --obj->sem_count;
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+NTSTATUS sys_NtAlertThreadByThreadId(TrapFrame& tf) {
+    uint32_t tid = static_cast<uint32_t>(arg_at(tf, 0));
+    if (tid == 0) return STATUS_INVALID_CID;
+    alert_thread_by_tid(tid);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtWaitForAlertByThreadId(TrapFrame& tf) {
+    auto* timeout_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 1));
+    uint32_t tid = static_cast<uint32_t>(::gettid());
+    uint32_t* word = get_thread_alert_word(tid);
+
+    if (__atomic_exchange_n(word, 0u, __ATOMIC_SEQ_CST) != 0u) {
+        return kStatusAlerted;
+    }
+    if (timeout_ptr && *timeout_ptr == 0) {
+        return STATUS_TIMEOUT;
+    }
+
+    auto budget = compute_wait_budget(timeout_ptr, true);
+    auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return (__atomic_exchange_n(word, 0u, __ATOMIC_SEQ_CST) != 0u)
+                ? kStatusAlerted
+                : STATUS_TIMEOUT;
+        }
+        auto rem = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+        struct timespec ts{};
+        auto secs = std::chrono::duration_cast<std::chrono::seconds>(rem);
+        auto nsecs = rem - secs;
+        ts.tv_sec = static_cast<time_t>(secs.count());
+        ts.tv_nsec = static_cast<long>(nsecs.count());
+
+        long rc = ::syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, 0u, &ts, nullptr, 0);
+        if (__atomic_exchange_n(word, 0u, __ATOMIC_SEQ_CST) != 0u) {
+            return kStatusAlerted;
+        }
+        if (rc < 0 && errno == ETIMEDOUT) {
+            return STATUS_TIMEOUT;
+        }
+    }
+}
+
 NTSTATUS sys_NtDelayExecution(TrapFrame& tf) {
     auto* interval_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 1));
     if (!interval_ptr) return STATUS_INVALID_PARAMETER;
     int64_t interval = *interval_ptr;
     if (interval < 0) {
-        auto ns = clamp_rel_100ns(interval, 200ULL * 10000ULL); // cap single-threaded sleep at 200ms
+        auto ns = clamp_rel_100ns(interval, 200ULL * 10000ULL); // cap sleep at 200ms
         std::this_thread::sleep_for(ns);
+    } else if (interval == 0) {
+        std::this_thread::yield();
     }
     return STATUS_SUCCESS;
 }
@@ -170,8 +305,12 @@ NTSTATUS sys_NtSetEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
-    if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
-    obj->signaled = true;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
+        obj->signaled = true;
+    }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -180,6 +319,7 @@ NTSTATUS sys_NtResetEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
+    std::lock_guard<std::mutex> lk(g_sync_mu);
     if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
     obj->signaled = false;
     return STATUS_SUCCESS;
@@ -189,6 +329,7 @@ NTSTATUS sys_NtClearEvent(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
+    std::lock_guard<std::mutex> lk(g_sync_mu);
     obj->signaled = false;
     return STATUS_SUCCESS;
 }
@@ -198,8 +339,12 @@ NTSTATUS sys_NtPulseEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
-    if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
-    obj->signaled = false;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
+        obj->signaled = false;
+    }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -212,8 +357,13 @@ NTSTATUS sys_NtQueryEvent(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
     if (cls != 0 || !buf || len < 8) return STATUS_INVALID_PARAMETER;
-    uint32_t ev_type = obj->manual_reset ? 0u : 1u;
-    int32_t ev_state = obj->signaled ? 1 : 0;
+    uint32_t ev_type = 0;
+    int32_t ev_state = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        ev_type = obj->manual_reset ? 0u : 1u;
+        ev_state = obj->signaled ? 1 : 0;
+    }
     std::memcpy(buf, &ev_type, 4);
     std::memcpy(buf + 4, &ev_state, 4);
     if (ret_len) *ret_len = 8;
@@ -262,8 +412,12 @@ NTSTATUS sys_NtReleaseMutant(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Mutant) return STATUS_INVALID_HANDLE;
-    if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
-    obj->signaled = true;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
+        obj->signaled = true;
+    }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -314,9 +468,13 @@ NTSTATUS sys_NtReleaseSemaphore(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 2));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Semaphore) return STATUS_INVALID_HANDLE;
-    if (prev_ptr) *prev_ptr = obj->sem_count;
-    obj->sem_count += rel_count;
-    if (obj->sem_count > obj->sem_max) obj->sem_count = obj->sem_max;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (prev_ptr) *prev_ptr = obj->sem_count;
+        obj->sem_count += rel_count;
+        if (obj->sem_count > obj->sem_max) obj->sem_count = obj->sem_max;
+    }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -378,26 +536,30 @@ NTSTATUS sys_NtSetTimer(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Timer || !due_ptr) return STATUS_INVALID_HANDLE;
 
-    refresh_timer_state(obj);
-    if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        refresh_timer_state_unlocked(obj);
+        if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
 
-    int64_t due = *due_ptr;
-    obj->timer_period_ms = std::max(0, period);
-    if (due == 0) {
-        obj->signaled = true;
-        obj->timer_armed = (obj->timer_period_ms > 0);
-        obj->timer_deadline = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(obj->timer_period_ms);
-    } else if (due < 0) {
-        auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
-        obj->signaled = false;
-        obj->timer_armed = true;
-        obj->timer_deadline = std::chrono::steady_clock::now() +
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
-    } else {
-        obj->signaled = true;
-        obj->timer_armed = false;
+        int64_t due = *due_ptr;
+        obj->timer_period_ms = std::max(0, period);
+        if (due == 0) {
+            obj->signaled = true;
+            obj->timer_armed = (obj->timer_period_ms > 0);
+            obj->timer_deadline = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(obj->timer_period_ms);
+        } else if (due < 0) {
+            auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
+            obj->signaled = false;
+            obj->timer_armed = true;
+            obj->timer_deadline = std::chrono::steady_clock::now() +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
+        } else {
+            obj->signaled = true;
+            obj->timer_armed = false;
+        }
     }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -408,19 +570,23 @@ NTSTATUS sys_NtSetTimer2(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Timer || !due_ptr) return STATUS_INVALID_HANDLE;
 
-    int64_t due = *due_ptr;
-    int64_t per = per_ptr ? *per_ptr : 0;
-    obj->timer_period_ms = (per > 0) ? static_cast<int32_t>(per / 10000LL) : 0;
-    if (due <= 0) {
-        auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
-        obj->signaled = (due == 0);
-        obj->timer_armed = (due < 0 || obj->timer_period_ms > 0);
-        obj->timer_deadline = std::chrono::steady_clock::now() +
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
-    } else {
-        obj->signaled = true;
-        obj->timer_armed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        int64_t due = *due_ptr;
+        int64_t per = per_ptr ? *per_ptr : 0;
+        obj->timer_period_ms = (per > 0) ? static_cast<int32_t>(per / 10000LL) : 0;
+        if (due <= 0) {
+            auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
+            obj->signaled = (due == 0);
+            obj->timer_armed = (due < 0 || obj->timer_period_ms > 0);
+            obj->timer_deadline = std::chrono::steady_clock::now() +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
+        } else {
+            obj->signaled = true;
+            obj->timer_armed = false;
+        }
     }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -432,15 +598,17 @@ NTSTATUS sys_NtSetTimerEx(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
     if (cls == 0 && info && len >= 8) {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
         int64_t due = info[0];
         if (due <= 0) {
-            auto ns = std::chrono::nanoseconds((-due) * 100LL);
+            auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
             obj->signaled = (due == 0);
             obj->timer_armed = (due < 0);
             obj->timer_deadline = std::chrono::steady_clock::now() +
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
         }
     }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -449,6 +617,7 @@ NTSTATUS sys_NtCancelTimer(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<BOOLEAN*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
+    std::lock_guard<std::mutex> lk(g_sync_mu);
     if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
     obj->timer_armed = false;
     return STATUS_SUCCESS;
@@ -458,6 +627,7 @@ NTSTATUS sys_NtCancelTimer2(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
+    std::lock_guard<std::mutex> lk(g_sync_mu);
     obj->timer_armed = false;
     return STATUS_SUCCESS;
 }
@@ -466,11 +636,11 @@ NTSTATUS sys_NtSetTimerResolution(TrapFrame& tf) {
     ULONG desired = static_cast<ULONG>(arg_at(tf, 0));
     BOOLEAN set_res = static_cast<BOOLEAN>(arg_at(tf, 1));
     auto* current = reinterpret_cast<ULONG*>(arg_at(tf, 2));
-    static ULONG s_resolution = 156250u;
+    static std::atomic<ULONG> s_resolution{156250u};
     if (set_res && desired >= 5000u && desired <= 156250u) {
-        s_resolution = desired;
+        s_resolution.store(desired, std::memory_order_relaxed);
     }
-    if (current) *current = s_resolution;
+    if (current) *current = s_resolution.load(std::memory_order_relaxed);
     return STATUS_SUCCESS;
 }
 
@@ -486,75 +656,105 @@ NTSTATUS sys_NtWaitForSingleObject(TrapFrame& tf) {
     if (obj->type == NtObjectType::Thread && obj->owner_process) {
         return wait_on_child_process(obj->owner_process, timeout_ptr);
     }
-    if (obj->type == NtObjectType::Timer) {
-        refresh_timer_state(obj);
-        if (!obj->signaled && obj->timer_armed) {
-            auto now = std::chrono::steady_clock::now();
-            auto rem = obj->timer_deadline - now;
-            if ((!timeout_ptr || *timeout_ptr != 0) &&
-                rem > std::chrono::nanoseconds(0) &&
-                rem <= std::chrono::milliseconds(50)) {
-                std::this_thread::sleep_for(rem);
-                refresh_timer_state(obj);
-            }
-        }
-        if (obj->signaled) {
-            if (!obj->manual_reset) obj->signaled = false;
-            return STATUS_WAIT_0;
-        }
-        return STATUS_TIMEOUT;
-    }
-    if (obj->type == NtObjectType::Event || obj->type == NtObjectType::IoCompletion) {
-        if (obj->signaled) {
-            if (obj->type == NtObjectType::Event && !obj->manual_reset) obj->signaled = false;
-            return STATUS_WAIT_0;
-        }
-        return STATUS_TIMEOUT;
-    }
-    if (obj->type == NtObjectType::Mutant) {
-        obj->signaled = false;
+
+    std::unique_lock<std::mutex> lk(g_sync_mu);
+    if (try_consume_object_unlocked(obj)) {
         return STATUS_WAIT_0;
     }
-    if (obj->type == NtObjectType::Semaphore) {
-        if (obj->sem_count > 0) {
-            --obj->sem_count;
-            return STATUS_WAIT_0;
-        }
+
+    bool can_block = (g_spawned_threads.load(std::memory_order_acquire) > 0) ||
+        (obj->type == NtObjectType::Timer && obj->timer_armed) ||
+        (obj->type == NtObjectType::Thread && obj->thread_is_local);
+    auto budget = compute_wait_budget(timeout_ptr, can_block);
+    if (budget <= std::chrono::nanoseconds(0)) {
         return STATUS_TIMEOUT;
     }
-    return STATUS_WAIT_0;
+    if (obj->type == NtObjectType::Timer && g_spawned_threads.load(std::memory_order_acquire) == 0) {
+        budget = std::min<std::chrono::nanoseconds>(budget, std::chrono::milliseconds(50));
+    }
+
+    auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto wake_at = deadline;
+        if (obj->type == NtObjectType::Timer && obj->timer_armed && obj->timer_deadline < wake_at) {
+            wake_at = obj->timer_deadline;
+        }
+        g_sync_cv.wait_until(lk, wake_at);
+        if (try_consume_object_unlocked(obj)) {
+            return STATUS_WAIT_0;
+        }
+    }
+    return try_consume_object_unlocked(obj) ? STATUS_WAIT_0 : STATUS_TIMEOUT;
 }
 
 NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
     ULONG count = static_cast<ULONG>(arg_at(tf, 0));
     auto* handles = reinterpret_cast<const HANDLE*>(arg_at(tf, 1));
+    ULONG wait_type = static_cast<ULONG>(arg_at(tf, 2));
     auto* timeout_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 4));
-    if (count == 0 || !handles) return STATUS_INVALID_PARAMETER;
+    if (count == 0 || count > 64 || !handles) return STATUS_INVALID_PARAMETER;
+
+    std::vector<std::shared_ptr<NtObject>> objs(count);
+    bool any_timer = false;
     for (ULONG i = 0; i < count; ++i) {
-        auto obj = ObjectManager::instance().get(handles[i]);
-        if (!obj) continue;
-        if (obj->type == NtObjectType::Process) {
-            NTSTATUS st = wait_on_child_process(obj, timeout_ptr);
-            if (st == STATUS_WAIT_0) return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
-            return st;
-        }
-        if (obj->type == NtObjectType::Thread && obj->owner_process) {
-            NTSTATUS st = wait_on_child_process(obj->owner_process, timeout_ptr);
-            if (st == STATUS_WAIT_0) return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
-            return st;
-        }
-        if (obj->type == NtObjectType::Timer) {
-            refresh_timer_state(obj);
-        }
-        if (obj->signaled) {
-            if ((obj->type == NtObjectType::Event || obj->type == NtObjectType::Timer) &&
-                !obj->manual_reset) {
-                obj->signaled = false;
-            }
-            return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
+        objs[i] = ObjectManager::instance().get(handles[i]);
+        if (!objs[i]) return STATUS_INVALID_HANDLE;
+        if (objs[i]->type == NtObjectType::Process) {
+            NTSTATUS st = wait_on_child_process(objs[i], timeout_ptr);
+            if (st != STATUS_WAIT_0) return st;
+            if (wait_type != 0) return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
+        } else if (objs[i]->type == NtObjectType::Thread && objs[i]->owner_process) {
+            NTSTATUS st = wait_on_child_process(objs[i]->owner_process, timeout_ptr);
+            if (st != STATUS_WAIT_0) return st;
+            if (wait_type != 0) return static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
+        } else if (objs[i]->type == NtObjectType::Timer) {
+            any_timer = true;
         }
     }
-    return STATUS_WAIT_0;
+
+    auto check_ready = [&](NTSTATUS& out_status) -> bool {
+        if (wait_type == 0) {
+            for (ULONG i = 0; i < count; ++i) {
+                auto& o = objs[i];
+                if (o->type == NtObjectType::Timer) refresh_timer_state_unlocked(o);
+                if (o->type == NtObjectType::Thread && o->thread_is_local && !o->thread_exited) return false;
+                if ((o->type == NtObjectType::Event || o->type == NtObjectType::Timer) && !o->signaled) return false;
+                if (o->type == NtObjectType::Semaphore && o->sem_count <= 0) return false;
+                if (o->type == NtObjectType::IoCompletion && !o->signaled && o->iocp_queue.empty()) return false;
+            }
+            for (ULONG i = 0; i < count; ++i) {
+                try_consume_object_unlocked(objs[i]);
+            }
+            out_status = STATUS_WAIT_0;
+            return true;
+        }
+        for (ULONG i = 0; i < count; ++i) {
+            if (try_consume_object_unlocked(objs[i])) {
+                out_status = static_cast<NTSTATUS>(STATUS_WAIT_0 + i);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::unique_lock<std::mutex> lk(g_sync_mu);
+    NTSTATUS ready_status = STATUS_WAIT_0;
+    if (check_ready(ready_status)) return ready_status;
+
+    bool can_block = (g_spawned_threads.load(std::memory_order_acquire) > 0) || any_timer;
+    auto budget = compute_wait_budget(timeout_ptr, can_block);
+    if (budget <= std::chrono::nanoseconds(0)) {
+        return (g_spawned_threads.load(std::memory_order_acquire) > 0) ? STATUS_TIMEOUT : STATUS_WAIT_0;
+    }
+
+    auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
+    while (std::chrono::steady_clock::now() < deadline) {
+        g_sync_cv.wait_for(lk, std::chrono::milliseconds(10));
+        if (check_ready(ready_status)) return ready_status;
+    }
+    return check_ready(ready_status) ? ready_status : STATUS_TIMEOUT;
 }
 
 NTSTATUS sys_NtCreateIoCompletion(TrapFrame& tf) {
@@ -602,8 +802,12 @@ NTSTATUS sys_NtSetIoCompletion(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
 
-    obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
-    obj->signaled = true;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
+        obj->signaled = true;
+    }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -616,8 +820,12 @@ NTSTATUS sys_NtSetIoCompletionEx(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
 
-    obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
-    obj->signaled = true;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
+        obj->signaled = true;
+    }
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -626,17 +834,27 @@ NTSTATUS sys_NtRemoveIoCompletion(TrapFrame& tf) {
     auto* out_key = reinterpret_cast<uint64_t*>(arg_at(tf, 1));
     auto* out_apc = reinterpret_cast<uint64_t*>(arg_at(tf, 2));
     auto* out_ios = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 3));
+    auto* timeout_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 4));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
 
+    std::unique_lock<std::mutex> lk(g_sync_mu);
     if (obj->iocp_queue.empty()) {
-        obj->signaled = false;
-        return STATUS_TIMEOUT;
+        bool can_block = g_spawned_threads.load(std::memory_order_acquire) > 0;
+        auto budget = compute_wait_budget(timeout_ptr, can_block);
+        if (budget > std::chrono::nanoseconds(0)) {
+            g_sync_cv.wait_for(lk, budget, [&]() { return !obj->iocp_queue.empty(); });
+        }
+        if (obj->iocp_queue.empty()) {
+            obj->signaled = false;
+            return STATUS_TIMEOUT;
+        }
     }
 
     IoCompletionPacket pkt = obj->iocp_queue.front();
     obj->iocp_queue.pop_front();
     obj->signaled = !obj->iocp_queue.empty();
+    lk.unlock();
 
     if (out_key) *out_key = pkt.key_context;
     if (out_apc) *out_apc = pkt.apc_context;
@@ -657,15 +875,24 @@ NTSTATUS sys_NtRemoveIoCompletionEx(TrapFrame& tf) {
     auto* entries = reinterpret_cast<GuestFileIoCompletionInfo*>(arg_at(tf, 1));
     ULONG max_count = static_cast<ULONG>(arg_at(tf, 2));
     auto* num_removed = reinterpret_cast<ULONG*>(arg_at(tf, 3));
+    auto* timeout_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 4));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion || !entries || !num_removed || max_count == 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
+    std::unique_lock<std::mutex> lk(g_sync_mu);
     if (obj->iocp_queue.empty()) {
-        *num_removed = 0;
-        obj->signaled = false;
-        return STATUS_TIMEOUT;
+        bool can_block = g_spawned_threads.load(std::memory_order_acquire) > 0;
+        auto budget = compute_wait_budget(timeout_ptr, can_block);
+        if (budget > std::chrono::nanoseconds(0)) {
+            g_sync_cv.wait_for(lk, budget, [&]() { return !obj->iocp_queue.empty(); });
+        }
+        if (obj->iocp_queue.empty()) {
+            *num_removed = 0;
+            obj->signaled = false;
+            return STATUS_TIMEOUT;
+        }
     }
 
     ULONG removed = 0;
@@ -692,7 +919,10 @@ NTSTATUS sys_NtQueryIoCompletion(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
     if (cls != 0 || !buf || len < 4) return STATUS_INVALID_PARAMETER;
-    *buf = static_cast<uint32_t>(obj->iocp_queue.size());
+    {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        *buf = static_cast<uint32_t>(obj->iocp_queue.size());
+    }
     if (ret_len) *ret_len = 4;
     return STATUS_SUCCESS;
 }
@@ -809,6 +1039,7 @@ NTSTATUS sys_NtShutdownWorkerFactory(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(arg_at(tf, 0));
     if (!obj || obj->type != NtObjectType::WorkerFactory) return STATUS_INVALID_HANDLE;
     obj->wf_shutdown = true;
+    g_sync_cv.notify_all();
     return STATUS_SUCCESS;
 }
 
@@ -834,6 +1065,8 @@ REGISTER_NT_SYSCALL(NtQuerySystemTime, 0x005A, sys_NtQuerySystemTime);
 REGISTER_NT_SYSCALL(NtWaitForMultipleObjects, 0x005B, sys_NtWaitForMultipleObjects);
 REGISTER_NT_SYSCALL(NtCancelTimer, 0x0061, sys_NtCancelTimer);
 REGISTER_NT_SYSCALL(NtSetTimer, 0x0062, sys_NtSetTimer);
+REGISTER_NT_SYSCALL(NtAlertThreadByThreadId, 0x0071, sys_NtAlertThreadByThreadId);
+REGISTER_NT_SYSCALL(NtAlertThreadByThreadIdEx, 0x0072, sys_NtAlertThreadByThreadId);
 REGISTER_NT_SYSCALL(NtAssociateWaitCompletionPacket, 0x0078, sys_NtAssociateWaitCompletionPacket);
 REGISTER_NT_SYSCALL(NtCancelTimer2, 0x0085, sys_NtCancelTimer2);
 REGISTER_NT_SYSCALL(NtCancelWaitCompletionPacket, 0x0086, sys_NtCancelWaitCompletionPacket);
@@ -861,7 +1094,44 @@ REGISTER_NT_SYSCALL(NtSetTimer2, 0x01C0, sys_NtSetTimer2);
 REGISTER_NT_SYSCALL(NtSetTimerEx, 0x01C1, sys_NtSetTimerEx);
 REGISTER_NT_SYSCALL(NtSetTimerResolution, 0x01C2, sys_NtSetTimerResolution);
 REGISTER_NT_SYSCALL(NtShutdownWorkerFactory, 0x01C7, sys_NtShutdownWorkerFactory);
+REGISTER_NT_SYSCALL(NtWaitForAlertByThreadId, 0x01E3, sys_NtWaitForAlertByThreadId);
 REGISTER_NT_SYSCALL(NtWaitForWorkViaWorkerFactory, 0x01E6, sys_NtWaitForWorkViaWorkerFactory);
+}
+
+std::mutex& global_sync_mutex() {
+    return g_sync_mu;
+}
+
+std::condition_variable& global_sync_cv() {
+    return g_sync_cv;
+}
+
+void notify_all_sync_waiters() {
+    g_sync_cv.notify_all();
+}
+
+void on_guest_thread_started() {
+    g_spawned_threads.fetch_add(1, std::memory_order_acq_rel);
+    g_active_threads.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void on_guest_thread_exited() {
+    g_active_threads.fetch_sub(1, std::memory_order_acq_rel);
+    g_sync_cv.notify_all();
+}
+
+uint32_t spawned_guest_thread_count() {
+    return g_spawned_threads.load(std::memory_order_acquire);
+}
+
+uint32_t active_guest_thread_count() {
+    return g_active_threads.load(std::memory_order_acquire);
+}
+
+void alert_thread_by_tid(uint32_t tid) {
+    uint32_t* word = get_thread_alert_word(tid);
+    __atomic_store_n(word, 1u, __ATOMIC_SEQ_CST);
+    ::syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
 
 void link_syscalls_sync() {}

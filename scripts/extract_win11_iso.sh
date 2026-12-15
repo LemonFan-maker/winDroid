@@ -67,6 +67,13 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/dwmapi.dll \
     /Windows/System32/ole32.dll \
     /Windows/System32/oleaut32.dll \
+    /Windows/System32/ntmarta.dll \
+    /Windows/System32/authz.dll \
+    /Windows/System32/windows.storage.dll \
+    /Windows/System32/ulib.dll \
+    /Windows/System32/kernel.appcore.dll \
+    /Windows/System32/propsys.dll \
+    /Windows/System32/aclui.dll \
     /Windows/System32/cmd.exe \
     /Windows/System32/winver.exe \
     /Windows/System32/notepad.exe \
@@ -103,6 +110,7 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/zh-CN/notepad.exe.mui \
     /Windows/System32/zh-CN/shell32.dll.mui \
     /Windows/System32/zh-CN/user32.dll.mui \
+    /Windows/System32/zh-CN/comctl32.dll.mui \
     /Windows/System32/zh-CN/comdlg32.dll.mui \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/zh-CN" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
@@ -111,8 +119,15 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/System32/en-US/notepad.exe.mui \
     /Windows/System32/en-US/shell32.dll.mui \
     /Windows/System32/en-US/user32.dll.mui \
+    /Windows/System32/en-US/comctl32.dll.mui \
     /Windows/System32/en-US/comdlg32.dll.mui \
     --nullglob --dest-dir="${OUT_DIR}/Windows/System32/en-US" --no-acls
+  COMCTL_V6="$(wimdir "${WIM_FILE}" "${WIM_INDEX}" --path=/Windows/WinSxS 2>/dev/null \
+    | grep -E 'arm64_microsoft\.windows\.common-controls_.*_6\..*/comctl32\.dll$' | head -n 1 || true)"
+  if [[ -n "${COMCTL_V6}" ]]; then
+    wimextract "${WIM_FILE}" "${WIM_INDEX}" "${COMCTL_V6}" \
+      --dest-dir="${OUT_DIR}/Windows/System32" --no-acls
+  fi
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/zh-CN/regedit.exe.mui \
     /Windows/zh-CN/notepad.exe.mui \

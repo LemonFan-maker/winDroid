@@ -2,7 +2,9 @@
 
 #include "ntkernel/nt_types.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -31,21 +33,20 @@ public:
     static SyscallTable& instance();
 
     void register_handler(const char* name, uint16_t default_ssn, SyscallHandler fn);
-
     void bind_dynamic_ssns(const std::unordered_map<uint16_t, std::string>& ssn_to_name);
-
     NTSTATUS dispatch(TrapFrame& tf);
 
     void set_trace(bool enabled) { trace_enabled_ = enabled; }
     bool trace_enabled() const { return trace_enabled_; }
-
-    size_t implemented_count() const { return name_to_handler_.size(); }
+    size_t implemented_count() const;
 
 private:
-    SyscallTable() = default;
+    SyscallTable();
 
+    mutable std::mutex mu_;
     std::unordered_map<std::string, SyscallHandler> name_to_handler_;
     std::unordered_map<uint16_t, std::string> ssn_to_name_;
+    std::atomic<SyscallHandler> fast_handlers_[65536];
     bool trace_enabled_ = false;
 };
 
@@ -64,6 +65,10 @@ struct KernelLaunchConfig {
     std::string ntdll_path;
     std::string trap_arg;
     bool trace = false;
+    uint64_t peb_addr = 0;
+    uint64_t ntdll_base = 0;
+    uint64_t ldr_initialize_thunk = 0;
+    uint64_t rtl_user_thread_start = 0;
 };
 
 KernelLaunchConfig& kernel_launch_config();

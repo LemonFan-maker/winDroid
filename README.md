@@ -1,19 +1,25 @@
-winDroid (v0.6.0)
+winDroid (v0.7.0)
 
 User-mode Windows NT and Win32k kernel (ntkernel) for ARM64 Linux and
 unrooted Android. Runs unmodified Windows on ARM64 CLI and GUI binaries
 directly on AArch64 silicon with no VM, no hypervisor, no CPU emulator,
 and no Wine DLL rewrites.
 
-Unmodified Microsoft Windows 11 24H2 (26100.1) ARM64 winver.exe, cmd.exe,
-and classic Win32 GUI workloads load ntdll.dll, kernel32.dll,
-KernelBase.dll, user32.dll, win32u.dll, gdi32.dll, gdi32full.dll,
-shell32.dll, comctl32.dll, SHCore.dll, combase.dll, and winbrand.dll,
-dispatch guest WndProc and DlgProc callbacks, run NT ThreadPool worker
-factories, and render a 1280x720 desktop over HTTP remote display,
-PPM/BMP, or /dev/fb0.
+Unmodified Microsoft Windows 11 24H2 (26100.1) ARM64 regedit.exe,
+notepad.exe, winver.exe, and cmd.exe load ntdll.dll, kernel32.dll,
+KernelBase.dll, advapi32.dll, sechost.dll, rpcrt4.dll, user32.dll,
+win32u.dll, gdi32.dll, gdi32full.dll, shell32.dll, windows.storage.dll,
+comctl32.dll v6, uxtheme.dll, SHCore.dll, combase.dll, and winbrand.dll,
+spawn preemptive pthread guest threads with per-thread x18 TEB and Linux
+futex address waits, mutate a copy-on-write registry overlay, and render
+an interactive 1280x720 desktop over HTTP remote display, PPM/BMP, or
+/dev/fb0.
 
 SCREENSHOTS (RK3588S, --trap=seccomp, Panthor Mali-G610)
+
+![regedit on RK3588S](docs/screenshots/rk3588s_regedit.png)
+
+![notepad on RK3588S](docs/screenshots/rk3588s_notepad.png)
 
 ![winver on RK3588S](docs/screenshots/rk3588s_winver.png)
 
@@ -25,10 +31,11 @@ ntkernel replaces only the NT and Win32k kernel boundary:
 
 1. PE32+ loader maps guest executables and DLLs into 47-bit user VA and
 harvests SSNs dynamically from ntdll.dll (489) and win32u.dll (1474)
-exports.
+exports into a lock-free dispatch table.
 
-2. KUSER_SHARED_DATA sits at 0x7FFE0000. Guest TEB stays in x18; ntkernel
-builds with -ffixed-x18 (-fno-sanitize=shadow-call-stack on Clang).
+2. KUSER_SHARED_DATA sits at 0x7FFE0000. Guest TEB stays in x18 (8 KB per
+thread); ntkernel builds with -ffixed-x18 (-fno-sanitize=shadow-call-stack
+on Clang) and boots worker threads via ntdll!LdrInitializeThunk.
 
 3. Trap engine runs zero-patch inverted seccomp SIGSYS on native ARM64
 (--trap=seccomp) or load-time svc->brk SIGTRAP under qemu-user
@@ -37,9 +44,10 @@ builds with -ffixed-x18 (-fno-sanitize=shadow-call-stack on Clang).
 4. User-mode Win32k maintains shared SERVERINFO, HANDLEENTRY (TYPE_WINDOW,
 TYPE_MENU, TYPE_CURSOR), DISPLAYINFO, WND, and PEB->GdiSharedHandleTable,
 dispatches guest WndProc and DlgProc callbacks via windroid_call_guest4,
-and composites menus, multi-line Edit, Caret, Clipboard, ListBox,
-SysTreeView32, SysListView32, StatusBar, and GDI surfaces with TrueType,
-PNG/PE .rsrc, Panthor DRM GEM/DMA-BUF, fbdev, and HTTP remote display.
+and composites floating HMENU dropdown popups, multi-line Edit with live
+keyboard input and Caret, Clipboard, ListBox, SysTreeView32,
+SysListView32, StatusBar, and GDI surfaces with TrueType, PNG/PE .rsrc,
+Panthor DRM GEM/DMA-BUF, fbdev, and HTTP remote display.
 
 BUILDING
 
@@ -52,6 +60,7 @@ TESTING
     ./tests/guest_native_hello/build.sh
     ./tests/guest_win32k_gui/build.sh
     ./tests/guest_win32_workbench/build.sh
+    ./tests/guest_win32_mt_regedit/build.sh
     ./tests/run_tests.sh
 
 With an extracted Windows 11 ARM64 rootfs:
@@ -68,18 +77,28 @@ Probe mainline Linux Panthor DRM GPU (e.g. RK3588S Mali-G610):
 
     ./build-arm64/ntkernel --drm-info
 
-Run winver.exe or classic Win32 GUI binaries with interactive headless
-HTTP display (forward port 8080 over ssh -L 8080:127.0.0.1:8080):
+Run unmodified Windows 11 regedit.exe or notepad.exe:
 
     ./build-arm64/ntkernel --trap=seccomp --root ./rootfs \
         --ntdll ./rootfs/Windows/System32/ntdll.dll --boot-ntdll \
-        --listen 8080 ./rootfs/Windows/System32/winver.exe
+        --listen 8080 ./rootfs/Windows/regedit.exe
 
-Or dump a 32-bit BMP (or pass --fbdev /dev/fb0):
-
-    ./build-arm64/ntkernel --root ./rootfs \
+    ./build-arm64/ntkernel --trap=seccomp --root ./rootfs \
         --ntdll ./rootfs/Windows/System32/ntdll.dll --boot-ntdll \
-        --dump-bmp winver.bmp ./rootfs/Windows/System32/winver.exe
+        --listen 8080 ./rootfs/Windows/System32/notepad.exe
+
+Run winver.exe or interactive Win32 GUI workloads over headless HTTP
+display (forward port 8080 over ssh -L 8080:127.0.0.1:8080):
+
+    ./build-arm64/ntkernel --trap=seccomp --root ./rootfs \
+        --boot-ntdll --listen 8080 \
+        ./tests/guest_win32_workbench/win32_workbench.exe --interactive
+
+Run the preemptive multi-threaded COW Registry Editor test:
+
+    ./build-arm64/ntkernel --trap=seccomp --root ./rootfs \
+        --boot-ntdll --dump-bmp mt_regedit.bmp \
+        ./tests/guest_win32_mt_regedit/win32_mt_regedit.exe
 
 Run cmd.exe:
 
@@ -102,15 +121,24 @@ trampoline, zero-dep TrueType/PNG/PE .rsrc renderer, mainline Panthor
 GEM/DMA-BUF backend, HTTP remote display, verified with unmodified Win11
 24H2 winver.exe on RK3588S.
 
-Milestone 3A (done, v0.6.0): 247 built-in syscalls (128 NT, 88 NtUser,
-31 NtGdi), NT ThreadPool WorkerFactory and IoCompletion FIFO queue,
-case-insensitive named sync objects and kernel timers, Win32 window class
-registration and general WndProc lifecycle (WM_NCCREATE, WM_CREATE,
-WM_SIZE, WM_PAINT, WM_COMMAND), HMENU menu bars, Caret, CF_UNICODETEXT
-Clipboard, ScrollBars, multi-line Edit, ListBox, SysTreeView32,
-SysListView32, StatusBar, and interactive HTTP hit-test routing.
+Milestone 3A (done, v0.6.0): 247 built-in syscalls, NT ThreadPool
+WorkerFactory and IoCompletion FIFO queue, case-insensitive named sync
+objects and kernel timers, Win32 window class registration and WndProc
+lifecycle, HMENU menu bars, Caret, CF_UNICODETEXT Clipboard, ScrollBars,
+multi-line Edit, ListBox, SysTreeView32, SysListView32, and StatusBar.
 
-Milestone 3B (todo): Wayland and Android ANativeWindow input/presentation,
+Milestone 3B (done, v0.7.0): 319 built-in syscalls, preemptive
+NtCreateThreadEx pthread engine with per-thread 8 KB x18 TEB and Ldr TLS
+init, Linux SYS_futex NtWaitForAlertByThreadId and
+NtAlertThreadByThreadIdEx for RtlWaitOnAddress and SRWLOCK, mutable HKCU
+and HKLM copy-on-write registry overlay (NtCreateKey, NtSetValueKey,
+NtDeleteKey, NtDeleteValueKey), interactive HTTP floating HMENU dropdown
+popups, gSharedInfo DefWindowMsgs, gpsi DPI metrics and system colors,
+GDI DC_ATTR/gCookie, RT_MENU resource loader, 32bpp RGBA icon blitting,
+and \Device\CNG. Verified with unmodified Win11 24H2 regedit.exe,
+notepad.exe, winver.exe, and cmd.exe natively on RK3588S --trap=seccomp.
+
+Milestone 3C (todo): Wayland and Android ANativeWindow presentation,
 D3DKMT/DXGI to Vulkan acceleration.
 
 CLEAN-ROOM NOTICE

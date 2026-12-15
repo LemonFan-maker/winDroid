@@ -1,22 +1,41 @@
-#include "ntkernel/vm.hpp"
 #include "ntkernel/object.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/trap.hpp"
+#include "ntkernel/vm.hpp"
 #include "ntkernel/win32k.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <string>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace ntkernel {
 namespace {
+thread_local NtObject* g_tls_thread_obj = nullptr;
+thread_local uint64_t g_tls_saved_host_sp = 0;
+
+std::mutex g_thread_map_mu;
+std::unordered_map<int, std::weak_ptr<NtObject>> g_threads_by_tid;
+
+struct GuestThreadBootArg {
+    std::shared_ptr<NtObject> th;
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    bool started = false;
+};
+
 bool is_mapped_va(uint64_t addr) {
     if (addr < 0x10000ULL || addr >= 0x00007FFFFFFF0000ULL) return false;
     unsigned char vec = 0;
@@ -134,6 +153,336 @@ void poll_child_exit(const std::shared_ptr<NtObject>& proc) {
     }
 }
 
+void* guest_pthread_entry(void* raw_arg) {
+    std::unique_ptr<std::shared_ptr<GuestThreadBootArg>> boot_holder(
+        static_cast<std::shared_ptr<GuestThreadBootArg>*>(raw_arg));
+    std::shared_ptr<GuestThreadBootArg> boot = *boot_holder;
+    std::shared_ptr<NtObject> th = boot->th;
+
+    sigset_t unblock_mask;
+    sigemptyset(&unblock_mask);
+    sigaddset(&unblock_mask, SIGTRAP);
+    sigaddset(&unblock_mask, SIGSYS);
+    sigaddset(&unblock_mask, SIGILL);
+    ::pthread_sigmask(SIG_UNBLOCK, &unblock_mask, nullptr);
+
+    int tid = static_cast<int>(::gettid());
+    th->thread_tid = tid;
+    auto* teb = reinterpret_cast<TEB*>(th->thread_teb_va);
+    teb->ClientId.UniqueThread = static_cast<HANDLE>(tid);
+
+    {
+        std::lock_guard<std::mutex> lk(g_thread_map_mu);
+        g_threads_by_tid[tid] = th;
+    }
+
+    g_tls_thread_obj = th.get();
+    on_guest_thread_started();
+
+    {
+        std::lock_guard<std::mutex> lk(boot->start_mu);
+        boot->started = true;
+    }
+    boot->start_cv.notify_one();
+
+    {
+        std::unique_lock<std::mutex> lk(global_sync_mutex());
+        global_sync_cv().wait(lk, [&]() {
+            return !th->thread_suspended || th->thread_exited;
+        });
+        if (th->thread_exited) {
+            lk.unlock();
+            {
+                std::lock_guard<std::mutex> tlk(g_thread_map_mu);
+                g_threads_by_tid.erase(tid);
+            }
+            on_guest_thread_exited();
+            g_tls_thread_obj = nullptr;
+            return nullptr;
+        }
+    }
+
+    const auto& cfg = kernel_launch_config();
+    uint64_t guest_sp = (th->thread_stack_base - 64) & ~0xFULL;
+    uint64_t entry_pc = th->thread_start_routine;
+    uint64_t arg0 = th->thread_start_param;
+    uint64_t arg1 = 0;
+
+    if (cfg.ldr_initialize_thunk != 0) {
+        uint64_t ctx_sp = (th->thread_stack_base - sizeof(ARM64_CONTEXT) - 128) & ~0xFULL;
+        auto* init_ctx = reinterpret_cast<ARM64_CONTEXT*>(ctx_sp);
+        std::memset(init_ctx, 0, sizeof(ARM64_CONTEXT));
+        init_ctx->ContextFlags = CONTEXT_FULL_ARM64;
+        init_ctx->X[18] = th->thread_teb_va;
+        init_ctx->Sp = (ctx_sp - 64) & ~0xFULL;
+        if (cfg.rtl_user_thread_start != 0) {
+            init_ctx->Pc = cfg.rtl_user_thread_start;
+            init_ctx->X[0] = th->thread_start_routine;
+            init_ctx->X[1] = th->thread_start_param;
+        } else {
+            init_ctx->Pc = th->thread_start_routine;
+            init_ctx->X[0] = th->thread_start_param;
+        }
+        entry_pc = cfg.ldr_initialize_thunk;
+        arg0 = ctx_sp;
+        arg1 = cfg.ntdll_base;
+        guest_sp = (ctx_sp - 64) & ~0xFULL;
+    } else if (cfg.rtl_user_thread_start != 0) {
+        entry_pc = cfg.rtl_user_thread_start;
+        arg0 = th->thread_start_routine;
+        arg1 = th->thread_start_param;
+    }
+
+    uint64_t ret = windroid_enter_guest(
+        entry_pc, guest_sp, th->thread_teb_va, arg0, arg1, &g_tls_saved_host_sp);
+
+    uint64_t stack_to_unmap = 0;
+    size_t stack_len = 0;
+    {
+        std::lock_guard<std::mutex> lk(global_sync_mutex());
+        if (!th->thread_exited) {
+            th->thread_exit_status = static_cast<NTSTATUS>(ret);
+            th->thread_exited = true;
+            th->signaled = true;
+        }
+        if (th->thread_owns_mem && th->thread_stack_limit != 0 &&
+            th->thread_stack_base > th->thread_stack_limit) {
+            stack_to_unmap = th->thread_stack_limit;
+            stack_len = static_cast<size_t>(th->thread_stack_base - th->thread_stack_limit);
+            th->thread_stack_limit = 0;
+            th->thread_stack_base = 0;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> tlk(g_thread_map_mu);
+        g_threads_by_tid.erase(tid);
+    }
+    if (stack_to_unmap != 0 && stack_len > 0) {
+        ::munmap(reinterpret_cast<void*>(stack_to_unmap), stack_len);
+    }
+    on_guest_thread_exited();
+    g_tls_thread_obj = nullptr;
+    return nullptr;
+}
+
+NTSTATUS sys_NtCreateThreadEx(TrapFrame& tf) {
+    auto* out_th_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    HANDLE proc_h = arg_at(tf, 3);
+    uint64_t start_routine = arg_at(tf, 4);
+    uint64_t start_param = arg_at(tf, 5);
+    ULONG create_flags = static_cast<ULONG>(arg_at(tf, 6));
+    SIZE_T stack_commit = static_cast<SIZE_T>(arg_at(tf, 8));
+    SIZE_T stack_reserve = static_cast<SIZE_T>(arg_at(tf, 9));
+    auto* attr_list = reinterpret_cast<uint8_t*>(arg_at(tf, 10));
+
+    if (!out_th_h || start_routine < 0x10000ULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (proc_h != 0 && proc_h != NT_CURRENT_PROCESS) {
+        auto pobj = ObjectManager::instance().get(proc_h);
+        if (!pobj || pobj->type != NtObjectType::Process || pobj->child_pid > 0) {
+            return STATUS_NOT_IMPLEMENTED;
+        }
+    }
+
+    size_t stack_sz = std::max<size_t>({stack_reserve, stack_commit, 1024u * 1024u});
+    stack_sz = std::min<size_t>((stack_sz + 0xFFFFULL) & ~0xFFFFULL, 8u * 1024u * 1024u);
+
+    void* stack_mem = mmap_win_va(stack_sz, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+    if (stack_mem == MAP_FAILED) {
+        return STATUS_NO_MEMORY;
+    }
+
+    // Win11 TEB accesses fields at +0x1720 (SubProcessTag), so map 2 pages
+    void* teb_mem = mmap_win_va(8192, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+    if (teb_mem == MAP_FAILED) {
+        ::munmap(stack_mem, stack_sz);
+        return STATUS_NO_MEMORY;
+    }
+    std::memset(teb_mem, 0, 8192);
+
+    uint64_t stack_limit = reinterpret_cast<uint64_t>(stack_mem);
+    uint64_t stack_base = stack_limit + stack_sz;
+    uint64_t teb_va = reinterpret_cast<uint64_t>(teb_mem);
+
+    auto* caller_teb = reinterpret_cast<const TEB*>(tf.x[18]);
+    uint64_t peb_va = (caller_teb && caller_teb->ProcessEnvironmentBlock)
+        ? caller_teb->ProcessEnvironmentBlock
+        : kernel_launch_config().peb_addr;
+
+    auto* teb = reinterpret_cast<TEB*>(teb_mem);
+    teb->NtTib.StackBase = stack_base;
+    teb->NtTib.StackLimit = stack_limit;
+    teb->NtTib.Self = teb_va;
+    teb->ClientId.UniqueProcess = static_cast<HANDLE>(::getpid());
+    teb->ProcessEnvironmentBlock = peb_va;
+
+    auto* teb_bytes = reinterpret_cast<uint8_t*>(teb_mem);
+    uint64_t actctx_base = reinterpret_cast<uint64_t>(teb_bytes + 0x290);
+    uint64_t list_head = reinterpret_cast<uint64_t>(teb_bytes + 0x298);
+    uint32_t actctx_flags = 2;
+    uint32_t next_cookie = 1;
+    std::memcpy(teb_bytes + 0x298, &list_head, 8);
+    std::memcpy(teb_bytes + 0x2A0, &list_head, 8);
+    std::memcpy(teb_bytes + 0x2A8, &actctx_flags, 4);
+    std::memcpy(teb_bytes + 0x2AC, &next_cookie, 4);
+    std::memcpy(teb_bytes + 0x2C8, &actctx_base, 8);
+    if (caller_teb) {
+        const auto* cbytes = reinterpret_cast<const uint8_t*>(caller_teb);
+        std::memcpy(teb_bytes + 0x58, cbytes + 0x58, 8);
+        std::memcpy(teb_bytes + 0x78, cbytes + 0x78, 8);
+        std::memcpy(teb_bytes + 0x800, cbytes + 0x800, 0x60);
+    }
+
+    bool suspended = (create_flags & 0x1u) != 0;
+    bool skip_attach = (create_flags & 0x2u) != 0;
+    if (skip_attach) {
+        uint16_t stf = 0x0020u; // SameTebFlags.SkipThreadAttach
+        std::memcpy(teb_bytes + 0x17EE, &stf, 2);
+    }
+
+    auto th = std::make_shared<NtObject>();
+    th->type = NtObjectType::Thread;
+    th->name = "\\Thread\\Local";
+    th->thread_is_local = true;
+    th->thread_owns_mem = true;
+    th->thread_suspended = suspended;
+    th->thread_skip_attach = skip_attach;
+    th->thread_suspend_count = suspended ? 1u : 0u;
+    th->thread_teb_va = teb_va;
+    th->thread_stack_base = stack_base;
+    th->thread_stack_limit = stack_limit;
+    th->thread_start_routine = start_routine;
+    th->thread_start_param = start_param;
+
+    auto boot = std::make_shared<GuestThreadBootArg>();
+    boot->th = th;
+    auto* boot_arg = new std::shared_ptr<GuestThreadBootArg>(boot);
+
+    pthread_attr_t pattr;
+    ::pthread_attr_init(&pattr);
+    ::pthread_attr_setdetachstate(&pattr, PTHREAD_CREATE_DETACHED);
+    pthread_t pt{};
+    int rc = ::pthread_create(&pt, &pattr, guest_pthread_entry, boot_arg);
+    ::pthread_attr_destroy(&pattr);
+    if (rc != 0) {
+        delete boot_arg;
+        ::munmap(teb_mem, 8192);
+        ::munmap(stack_mem, stack_sz);
+        return STATUS_NO_MEMORY;
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(boot->start_mu);
+        boot->start_cv.wait(lk, [&]() { return boot->started; });
+    }
+
+    struct PS_ATTRIBUTE {
+        ULONG_PTR Attribute;
+        SIZE_T Size;
+        ULONG_PTR Value;
+        SIZE_T* ReturnLength;
+    };
+
+    if (attr_list && is_mapped_va(reinterpret_cast<uint64_t>(attr_list))) {
+        SIZE_T total_len = 0;
+        std::memcpy(&total_len, attr_list, sizeof(total_len));
+        if (total_len >= sizeof(SIZE_T) + sizeof(PS_ATTRIBUTE)) {
+            size_t count = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
+            auto* attrs = reinterpret_cast<PS_ATTRIBUTE*>(attr_list + sizeof(SIZE_T));
+            for (size_t i = 0; i < count && i < 16; ++i) {
+                uint32_t prop = static_cast<uint32_t>(attrs[i].Attribute & 0xFFFFu);
+                if (prop == 3 && attrs[i].Value && attrs[i].Size >= sizeof(CLIENT_ID)) {
+                    auto* cid = reinterpret_cast<CLIENT_ID*>(attrs[i].Value);
+                    cid->UniqueProcess = static_cast<HANDLE>(::getpid());
+                    cid->UniqueThread = static_cast<HANDLE>(th->thread_tid);
+                    if (attrs[i].ReturnLength) *attrs[i].ReturnLength = sizeof(CLIENT_ID);
+                } else if (prop == 4 && attrs[i].Value && attrs[i].Size >= sizeof(uint64_t)) {
+                    *reinterpret_cast<uint64_t*>(attrs[i].Value) = teb_va;
+                    if (attrs[i].ReturnLength) *attrs[i].ReturnLength = sizeof(uint64_t);
+                }
+            }
+        }
+    }
+
+    HANDLE th_h = ObjectManager::instance().insert(th);
+    *out_th_h = th_h;
+
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr,
+            "[ntkernel][THREAD] NtCreateThreadEx start=0x%llx arg=0x%llx flags=0x%x -> h=0x%llx tid=%d teb=0x%llx\n",
+            static_cast<unsigned long long>(start_routine),
+            static_cast<unsigned long long>(start_param),
+            create_flags,
+            static_cast<unsigned long long>(th_h),
+            th->thread_tid,
+            static_cast<unsigned long long>(teb_va));
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtOpenThread(TrapFrame& tf) {
+    auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    const auto* cid = reinterpret_cast<const CLIENT_ID*>(arg_at(tf, 3));
+    if (!out_h || !cid) return STATUS_INVALID_PARAMETER;
+
+    int target_tid = static_cast<int>(cid->UniqueThread);
+    if (target_tid == static_cast<int>(::gettid())) {
+        auto self = std::make_shared<NtObject>();
+        self->type = NtObjectType::Thread;
+        self->name = "\\Thread\\Self";
+        self->thread_is_local = true;
+        self->thread_tid = target_tid;
+        self->thread_teb_va = tf.x[18];
+        *out_h = ObjectManager::instance().insert(std::move(self));
+        return STATUS_SUCCESS;
+    }
+
+    std::shared_ptr<NtObject> found;
+    {
+        std::lock_guard<std::mutex> lk(g_thread_map_mu);
+        auto it = g_threads_by_tid.find(target_tid);
+        if (it != g_threads_by_tid.end()) {
+            found = it->second.lock();
+        }
+    }
+    if (!found) return STATUS_INVALID_CID;
+    *out_h = ObjectManager::instance().insert(found);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtSuspendThread(TrapFrame& tf) {
+    HANDLE th_h = arg_at(tf, 0);
+    auto* prev_cnt = reinterpret_cast<ULONG*>(arg_at(tf, 1));
+    auto th = ObjectManager::instance().get(th_h);
+    if (!th || th->type != NtObjectType::Thread) return STATUS_INVALID_HANDLE;
+    std::lock_guard<std::mutex> lk(global_sync_mutex());
+    if (prev_cnt) *prev_cnt = th->thread_suspend_count;
+    ++th->thread_suspend_count;
+    th->thread_suspended = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtAlertThread(TrapFrame& tf) {
+    HANDLE th_h = arg_at(tf, 0);
+    if (th_h == 0 || th_h == NT_CURRENT_THREAD) {
+        alert_thread_by_tid(static_cast<uint32_t>(::gettid()));
+        return STATUS_SUCCESS;
+    }
+    auto th = ObjectManager::instance().get(th_h);
+    if (!th || th->type != NtObjectType::Thread) return STATUS_INVALID_HANDLE;
+    if (th->thread_tid > 0) {
+        alert_thread_by_tid(static_cast<uint32_t>(th->thread_tid));
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtTestAlert(TrapFrame& /*tf*/) {
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS sys_NtTerminateProcess(TrapFrame& tf) {
     HANDLE proc_handle = arg_at(tf, 0);
     NTSTATUS exit_status = static_cast<NTSTATUS>(arg_at(tf, 1));
@@ -167,11 +516,52 @@ NTSTATUS sys_NtTerminateProcess(TrapFrame& tf) {
 NTSTATUS sys_NtTerminateThread(TrapFrame& tf) {
     HANDLE th_handle = arg_at(tf, 0);
     NTSTATUS exit_status = static_cast<NTSTATUS>(arg_at(tf, 1));
+
     if (th_handle == 0 || th_handle == NT_CURRENT_THREAD) {
+        if (g_tls_thread_obj != nullptr && g_tls_saved_host_sp != 0) {
+            {
+                std::lock_guard<std::mutex> lk(global_sync_mutex());
+                g_tls_thread_obj->thread_exit_status = exit_status;
+                g_tls_thread_obj->thread_exited = true;
+                g_tls_thread_obj->signaled = true;
+            }
+            notify_all_sync_waiters();
+            tf.x[0] = g_tls_saved_host_sp;
+            tf.x[1] = static_cast<uint64_t>(static_cast<uint32_t>(exit_status));
+            tf.pc = reinterpret_cast<uint64_t>(&windroid_guest_exit_from_saved_sp);
+            tf.preserve_x0 = true;
+            return STATUS_SUCCESS;
+        }
         Win32kState::instance().present_outputs();
         std::fflush(stdout);
         std::fflush(stderr);
         _exit(static_cast<int>(exit_status & 0xFF));
+    }
+
+    auto th = ObjectManager::instance().get(th_handle);
+    if (th && th->type == NtObjectType::Thread && th->thread_is_local) {
+        if (th.get() == g_tls_thread_obj && g_tls_saved_host_sp != 0) {
+            {
+                std::lock_guard<std::mutex> lk(global_sync_mutex());
+                th->thread_exit_status = exit_status;
+                th->thread_exited = true;
+                th->signaled = true;
+            }
+            notify_all_sync_waiters();
+            tf.x[0] = g_tls_saved_host_sp;
+            tf.x[1] = static_cast<uint64_t>(static_cast<uint32_t>(exit_status));
+            tf.pc = reinterpret_cast<uint64_t>(&windroid_guest_exit_from_saved_sp);
+            tf.preserve_x0 = true;
+            return STATUS_SUCCESS;
+        }
+        {
+            std::lock_guard<std::mutex> lk(global_sync_mutex());
+            th->thread_exit_status = exit_status;
+            th->thread_exited = true;
+            th->thread_suspended = false;
+            th->signaled = true;
+        }
+        notify_all_sync_waiters();
     }
     return STATUS_SUCCESS;
 }
@@ -272,7 +662,7 @@ NTSTATUS sys_NtCreateUserProcess(TrapFrame& tf) {
 
     uint64_t synthetic_pid = (proc->child_pid > 0)
         ? static_cast<uint64_t>(proc->child_pid)
-            : (static_cast<uint64_t>(getpid()) * 100ULL + (proc_h & 0xFFFF));
+        : (static_cast<uint64_t>(getpid()) * 100ULL + (proc_h & 0xFFFF));
 
     if (out_client_id) {
         out_client_id->UniqueProcess = synthetic_pid;
@@ -317,9 +707,24 @@ NTSTATUS sys_NtCreateUserProcess(TrapFrame& tf) {
 NTSTATUS sys_NtResumeThread(TrapFrame& tf) {
     HANDLE th_h = arg_at(tf, 0);
     auto* prev_cnt = reinterpret_cast<ULONG*>(arg_at(tf, 1));
-    if (prev_cnt) *prev_cnt = 1;
 
     auto th = ObjectManager::instance().get(th_h);
+    if (th && th->type == NtObjectType::Thread && th->thread_is_local) {
+        {
+            std::lock_guard<std::mutex> lk(global_sync_mutex());
+            if (prev_cnt) *prev_cnt = th->thread_suspend_count;
+            if (th->thread_suspend_count > 0) {
+                --th->thread_suspend_count;
+            }
+            if (th->thread_suspend_count == 0) {
+                th->thread_suspended = false;
+            }
+        }
+        notify_all_sync_waiters();
+        return STATUS_SUCCESS;
+    }
+
+    if (prev_cnt) *prev_cnt = 1;
     if (th && th->type == NtObjectType::Thread && th->owner_process) {
         auto& proc = th->owner_process;
         if (!proc->child_started) {
@@ -448,43 +853,57 @@ NTSTATUS sys_NtSetInformationProcess(TrapFrame& tf) {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
         auto* info = reinterpret_cast<PROCESS_TLS_INFORMATION*>(buf);
-        auto* teb = reinterpret_cast<TEB*>(tf.x[18]);
-        if (!teb || info->ThreadDataCount == 0) {
+        auto* caller_teb = reinterpret_cast<TEB*>(tf.x[18]);
+        if (!caller_teb || info->ThreadDataCount == 0) {
             return STATUS_SUCCESS;
         }
 
-        uint64_t sentinel = reinterpret_cast<uint64_t>(&teb->ThreadLocalStoragePointer);
-        if (info->OperationType == 1) {
-            PVOID old_vec = teb->ThreadLocalStoragePointer;
-            PVOID new_vec = info->ThreadData[0].TlsData;
-            if (old_vec != 0 && old_vec != sentinel && new_vec != 0 && info->TlsIndex > 0) {
-                std::memcpy(reinterpret_cast<void*>(new_vec),
-                    reinterpret_cast<const void*>(old_vec),
-                    static_cast<size_t>(info->TlsIndex) * sizeof(PVOID));
+        size_t max_entries = (buf_len - 16) / sizeof(THREAD_TLS_INFORMATION);
+        size_t cnt = std::min<size_t>(info->ThreadDataCount, max_entries);
+
+        for (size_t idx = 0; idx < cnt; ++idx) {
+            TEB* teb = (idx == 0) ? caller_teb : nullptr;
+            if (!teb && info->ThreadData[idx].ThreadId != 0) {
+                std::lock_guard<std::mutex> lk(g_thread_map_mu);
+                auto it = g_threads_by_tid.find(static_cast<int>(info->ThreadData[idx].ThreadId));
+                if (it != g_threads_by_tid.end()) {
+                    if (auto sp = it->second.lock()) {
+                        teb = reinterpret_cast<TEB*>(sp->thread_teb_va);
+                    }
+                }
             }
-            teb->ThreadLocalStoragePointer = new_vec;
-            info->ThreadData[0].Flags = 0x2;
-            info->ThreadData[0].TlsData = (old_vec == sentinel) ? 0 : old_vec; // never hand sentinel to RtlFreeHeap
-            info->ThreadData[0].ThreadId = teb->ClientId.UniqueThread;
-        } else if (info->OperationType == 0) {
-            PVOID vec_addr = teb->ThreadLocalStoragePointer;
-            if (vec_addr != 0 && vec_addr != sentinel) {
-                auto* vec = reinterpret_cast<PVOID*>(vec_addr);
-                PVOID old_slot = vec[info->TlsIndex];
-                vec[info->TlsIndex] = info->ThreadData[0].TlsData;
-                info->ThreadData[0].Flags = 0x2;
-                info->ThreadData[0].TlsData = old_slot;
-            } else {
-                info->ThreadData[0].Flags = 0x1;
-                info->ThreadData[0].TlsData = 0;
+            if (!teb) {
+                info->ThreadData[idx].Flags = 0x1;
+                info->ThreadData[idx].TlsData = 0;
+                continue;
             }
-            info->ThreadData[0].ThreadId = teb->ClientId.UniqueThread;
-        }
-        if (SyscallTable::instance().trace_enabled()) {
-            std::fprintf(stderr,
-                "    [TLS] ProcessTlsInformation op=%u idx=%u -> TEB->TlsPtr=0x%llx\n",
-                info->OperationType, info->TlsIndex,
-                static_cast<unsigned long long>(teb->ThreadLocalStoragePointer));
+            uint64_t sentinel = reinterpret_cast<uint64_t>(&teb->ThreadLocalStoragePointer);
+            if (info->OperationType == 1) {
+                PVOID old_vec = teb->ThreadLocalStoragePointer;
+                PVOID new_vec = info->ThreadData[idx].TlsData;
+                if (old_vec != 0 && old_vec != sentinel && new_vec != 0 && info->TlsIndex > 0) {
+                    std::memcpy(reinterpret_cast<void*>(new_vec),
+                        reinterpret_cast<const void*>(old_vec),
+                        static_cast<size_t>(info->TlsIndex) * sizeof(PVOID));
+                }
+                teb->ThreadLocalStoragePointer = new_vec;
+                info->ThreadData[idx].Flags = 0x2;
+                info->ThreadData[idx].TlsData = (old_vec == sentinel) ? 0 : old_vec; // never hand sentinel to RtlFreeHeap
+                info->ThreadData[idx].ThreadId = teb->ClientId.UniqueThread;
+            } else if (info->OperationType == 0) {
+                PVOID vec_addr = teb->ThreadLocalStoragePointer;
+                if (vec_addr != 0 && vec_addr != sentinel) {
+                    auto* vec = reinterpret_cast<PVOID*>(vec_addr);
+                    PVOID old_slot = vec[info->TlsIndex];
+                    vec[info->TlsIndex] = info->ThreadData[idx].TlsData;
+                    info->ThreadData[idx].Flags = 0x2;
+                    info->ThreadData[idx].TlsData = old_slot;
+                } else {
+                    info->ThreadData[idx].Flags = 0x1;
+                    info->ThreadData[idx].TlsData = 0;
+                }
+                info->ThreadData[idx].ThreadId = teb->ClientId.UniqueThread;
+            }
         }
         return STATUS_SUCCESS;
     }
@@ -493,10 +912,19 @@ NTSTATUS sys_NtSetInformationProcess(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtQueryInformationThread(TrapFrame& tf) {
+    HANDLE th_h = arg_at(tf, 0);
     ULONG info_class = static_cast<ULONG>(arg_at(tf, 1));
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
     ULONG buf_len = static_cast<ULONG>(arg_at(tf, 3));
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 4));
+
+    std::shared_ptr<NtObject> th_obj;
+    if (th_h != 0 && th_h != NT_CURRENT_THREAD) {
+        th_obj = ObjectManager::instance().get(th_h);
+        if (!th_obj || th_obj->type != NtObjectType::Thread) {
+            return STATUS_INVALID_HANDLE;
+        }
+    }
 
     if (info_class == 0) {
         struct THREAD_BASIC_INFORMATION {
@@ -511,14 +939,37 @@ NTSTATUS sys_NtQueryInformationThread(TrapFrame& tf) {
         if (ret_len) *ret_len = sizeof(THREAD_BASIC_INFORMATION);
         if (!buf || buf_len < sizeof(THREAD_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
         THREAD_BASIC_INFORMATION tbi{};
-        tbi.ExitStatus = STATUS_PENDING;
-        tbi.TebBaseAddress = tf.x[18];
-        tbi.ClientId.UniqueProcess = static_cast<HANDLE>(getpid());
-        tbi.ClientId.UniqueThread = static_cast<HANDLE>(gettid());
+        if (th_obj && th_obj->thread_is_local) {
+            std::lock_guard<std::mutex> lk(global_sync_mutex());
+            tbi.ExitStatus = th_obj->thread_exited ? th_obj->thread_exit_status : STATUS_PENDING;
+            tbi.TebBaseAddress = th_obj->thread_teb_va;
+            tbi.ClientId.UniqueProcess = static_cast<HANDLE>(getpid());
+            tbi.ClientId.UniqueThread = static_cast<HANDLE>(th_obj->thread_tid);
+        } else {
+            tbi.ExitStatus = STATUS_PENDING;
+            tbi.TebBaseAddress = tf.x[18];
+            tbi.ClientId.UniqueProcess = static_cast<HANDLE>(getpid());
+            tbi.ClientId.UniqueThread = static_cast<HANDLE>(gettid());
+        }
         tbi.AffinityMask = 1;
         tbi.Priority = 8;
         tbi.BasePriority = 8;
         std::memcpy(buf, &tbi, sizeof(tbi));
+        return STATUS_SUCCESS;
+    }
+
+    if (info_class == 1) {
+        if (ret_len) *ret_len = 32;
+        if (!buf || buf_len < 32) return STATUS_INFO_LENGTH_MISMATCH;
+        std::memset(buf, 0, 32);
+        return STATUS_SUCCESS;
+    }
+
+    if (info_class == 9) {
+        if (ret_len) *ret_len = 8;
+        if (!buf || buf_len < 8) return STATUS_INFO_LENGTH_MISMATCH;
+        uint64_t start = (th_obj && th_obj->thread_is_local) ? th_obj->thread_start_routine : 0;
+        std::memcpy(buf, &start, 8);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_INFO_CLASS;
@@ -617,9 +1068,14 @@ REGISTER_NT_SYSCALL(NtYieldExecution, 0x0046, sys_NtYieldExecution);
 REGISTER_NT_SYSCALL(NtResumeThread, 0x0052, sys_NtResumeThread);
 REGISTER_NT_SYSCALL(NtTerminateThread, 0x0053, sys_NtTerminateThread);
 REGISTER_NT_SYSCALL(NtSetInformationObject, 0x005C, sys_NtSetInformationObject);
+REGISTER_NT_SYSCALL(NtAlertThread, 0x0070, sys_NtAlertThread);
+REGISTER_NT_SYSCALL(NtCreateThreadEx, 0x00C9, sys_NtCreateThreadEx);
 REGISTER_NT_SYSCALL(NtCreateUserProcess, 0x00CE, sys_NtCreateUserProcess);
-REGISTER_NT_SYSCALL(NtFlushInstructionCache, 0x00DF, sys_NtFlushInstructionCache);
+REGISTER_NT_SYSCALL(NtFlushInstructionCache, 0x00F1, sys_NtFlushInstructionCache);
+REGISTER_NT_SYSCALL(NtOpenThread, 0x0139, sys_NtOpenThread);
 REGISTER_NT_SYSCALL(NtRaiseHardError, 0x0169, sys_NtRaiseHardError);
+REGISTER_NT_SYSCALL(NtSuspendThread, 0x01CF, sys_NtSuspendThread);
+REGISTER_NT_SYSCALL(NtTestAlert, 0x01D3, sys_NtTestAlert);
 }
 
 void link_syscalls_process() {}

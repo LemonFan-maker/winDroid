@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -23,6 +24,7 @@ struct Win32WindowClass {
     uint64_t hbr_background = 0;
     uint64_t hicon_sm = 0;
     bool is_ansi = false;
+    uint16_t menu_res_id = 0;
     std::string class_name;
     std::string menu_name;
 };
@@ -41,6 +43,17 @@ struct Win32Menu {
     uint64_t menu_struct = 0;
     bool is_popup = false;
     std::vector<Win32MenuItem> items;
+};
+
+struct Win32MenuPopupState {
+    uint64_t owner_hwnd = 0;
+    uint64_t sub_hmenu = 0;
+    int32_t top_index = -1;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t w = 0;
+    int32_t h = 0;
+    int32_t hover_index = 0;
 };
 
 struct Win32CaretState {
@@ -143,6 +156,7 @@ struct GdiObject {
     bool dib_top_down = false;
 
     void sync_from_dib();
+    void sync_to_dib() const;
 };
 
 inline uint32_t colorref_to_argb(uint32_t cr) {
@@ -183,6 +197,13 @@ public:
     Win32CaretState& caret() { return caret_; }
     const Win32CaretState& caret() const { return caret_; }
 
+    uint64_t focused_hwnd() const { return focused_hwnd_; }
+    void set_focus(uint64_t hwnd) { focused_hwnd_ = hwnd; }
+
+    Win32MenuPopupState& menu_popup() { return menu_popup_; }
+    const Win32MenuPopupState& menu_popup() const { return menu_popup_; }
+    void close_menu_popup() { menu_popup_ = Win32MenuPopupState{}; }
+
     bool open_clipboard(uint64_t hwnd);
     bool close_clipboard();
     bool empty_clipboard();
@@ -195,7 +216,7 @@ public:
     void post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam);
     void post_quit(uint64_t exit_code);
     bool pop_message(Win32Msg& out_msg, bool remove);
-    bool has_queued_messages() const { return !msg_queue_.empty(); }
+    bool has_queued_messages() const;
     bool quit_posted() const { return quit_posted_; }
     uint64_t quit_code() const { return quit_code_; }
 
@@ -264,12 +285,15 @@ private:
     std::unordered_map<uint64_t, GdiObject> gdi_objects_;
     uint64_t stock_objects_[32] = {0};
 
+    uint64_t focused_hwnd_ = 0;
+    Win32MenuPopupState menu_popup_{};
     Win32CaretState caret_{};
     bool clipboard_open_ = false;
     uint64_t clipboard_owner_ = 0;
     std::unordered_map<uint32_t, uint64_t> clipboard_data_;
     std::unordered_map<uint64_t, std::vector<uint8_t>> clipboard_blobs_;
 
+    mutable std::mutex msg_mu_;
     std::deque<Win32Msg> msg_queue_;
     bool quit_posted_ = false;
     uint64_t quit_code_ = 0;

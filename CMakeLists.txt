@@ -7,6 +7,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(WINDROID_STATIC "Build statically linked ntkernel binary (recommended for Android/RK3588S)" ON)
 
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+
 add_executable(ntkernel
     src/main.cpp
     src/trap/trap_arm64.cpp
@@ -39,6 +42,8 @@ add_executable(ntkernel
 target_include_directories(ntkernel PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+target_link_libraries(ntkernel PRIVATE Threads::Threads)
 
 target_compile_options(ntkernel PRIVATE
     -Wall

@@ -6,6 +6,24 @@ typedef uint16_t USHORT;
 typedef uint64_t HANDLE;
 
 typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    uint32_t Pad;
+    uint64_t Buffer;
+} UNICODE_STRING;
+
+typedef struct {
+    ULONG Length;
+    uint32_t Pad0;
+    HANDLE RootDirectory;
+    uint64_t ObjectName;
+    ULONG Attributes;
+    uint32_t Pad1;
+    uint64_t SecurityDescriptor;
+    uint64_t SecurityQualityOfService;
+} OBJECT_ATTRIBUTES;
+
+typedef struct {
     ULONG Length;
     ULONG MaximumLength;
     uint64_t Buffer;
@@ -43,14 +61,21 @@ typedef struct {
     "ret\n" \
     );
 
+DEFINE_NT_SYSCALL(NtWaitForSingleObject_raw, 0x0004)
 DEFINE_NT_SYSCALL(NtWriteFile_raw, 0x0008)
 DEFINE_NT_SYSCALL(NtRemoveIoCompletion_raw, 0x0009)
 DEFINE_NT_SYSCALL(NtClose_raw, 0x000F)
+DEFINE_NT_SYSCALL(NtQueryValueKey_raw, 0x0017)
+DEFINE_NT_SYSCALL(NtCreateKey_raw, 0x001D)
 DEFINE_NT_SYSCALL(NtTerminateProcess_raw, 0x002C)
+DEFINE_NT_SYSCALL(NtTerminateThread_raw, 0x0053)
+DEFINE_NT_SYSCALL(NtSetValueKey_raw, 0x0060)
 DEFINE_NT_SYSCALL(NtSetTimer_raw, 0x0062)
 DEFINE_NT_SYSCALL(NtCreateIoCompletion_raw, 0x00B2)
+DEFINE_NT_SYSCALL(NtCreateThreadEx_raw, 0x00C9)
 DEFINE_NT_SYSCALL(NtCreateTimer_raw, 0x00CB)
 DEFINE_NT_SYSCALL(NtCreateWorkerFactory_raw, 0x00D5)
+DEFINE_NT_SYSCALL(NtDeleteValueKey_raw, 0x00DF)
 DEFINE_NT_SYSCALL(NtQueryInformationWorkerFactory_raw, 0x015B)
 DEFINE_NT_SYSCALL(NtSetIoCompletion_raw, 0x01B3)
 DEFINE_NT_SYSCALL(NtShutdownWorkerFactory_raw, 0x01C7)
@@ -102,6 +127,16 @@ static void fail_test(HANDLE h_out, const char* msg, uint64_t code) {
     for (;;) {}
 }
 
+static void raw_worker_entry(void* arg) {
+    uint8_t* teb = 0;
+    __asm__ volatile("mov %0, x18" : "=r"(teb));
+    if (teb && *(uint8_t**)(teb + 0x30) == teb) {
+        *(volatile uint32_t*)arg = 0x6570u;
+    }
+    NtTerminateThread_raw((uint64_t)-2LL, 0x77u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
 __attribute__((section(".text.entry")))
 void GuiTestEntry(void* peb_arg) {
     uint8_t* teb = 0;
@@ -113,6 +148,51 @@ void GuiTestEntry(void* peb_arg) {
     if (peb != (uint8_t*)peb_arg) {
         fail_test(h_out, "TEB->PEB mismatch in GUI test", 1);
     }
+
+    volatile uint32_t worker_cookie = 0;
+    HANDLE h_worker = 0;
+    if ((NTSTATUS)NtCreateThreadEx_raw((uint64_t)&h_worker, 0x1FFFFFu, 0, (uint64_t)-1LL,
+        (uint64_t)raw_worker_entry, (uint64_t)&worker_cookie, 0, 0, 0, 0, 0, 0) != 0 || !h_worker) {
+        fail_test(h_out, "NtCreateThreadEx failed", 18);
+    }
+    if ((NTSTATUS)NtWaitForSingleObject_raw(h_worker, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        worker_cookie != 0x6570u) {
+        fail_test(h_out, "NtCreateThreadEx worker sync mismatch", 19);
+    }
+    NtClose_raw(h_worker, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    uint16_t key_path[] = {
+        '\\','R','e','g','i','s','t','r','y','\\','U','s','e','r','\\',
+        'S','-','1','-','5','-','1','8','\\','S','o','f','t','w','a','r','e','\\',
+        'w','i','n','D','r','o','i','d', 0
+    };
+    UNICODE_STRING us_key = { 41 * 2, 42 * 2, 0, (uint64_t)key_path };
+    OBJECT_ATTRIBUTES oa_key = { sizeof(OBJECT_ATTRIBUTES), 0, 0, (uint64_t)&us_key, 0x40u, 0, 0, 0 };
+    HANDLE h_reg = 0;
+    ULONG disp = 0;
+    if ((NTSTATUS)NtCreateKey_raw((uint64_t)&h_reg, 0xF003Fu, (uint64_t)&oa_key, 0, 0, 0,
+        (uint64_t)&disp, 0, 0, 0, 0, 0) != 0 || !h_reg) {
+        fail_test(h_out, "NtCreateKey HKCU overlay failed", 30);
+    }
+    uint16_t val_name[] = { 'B','u','i','l','d', 0 };
+    UNICODE_STRING us_val = { 5 * 2, 6 * 2, 0, (uint64_t)val_name };
+    uint32_t reg_dw = 0x20260700u;
+    if ((NTSTATUS)NtSetValueKey_raw(h_reg, (uint64_t)&us_val, 0, 4u,
+        (uint64_t)&reg_dw, sizeof(reg_dw), 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "NtSetValueKey failed", 31);
+    }
+    uint8_t kv_buf[32];
+    for (int i = 0; i < 32; ++i) kv_buf[i] = 0;
+    ULONG kv_ret = 0;
+    if ((NTSTATUS)NtQueryValueKey_raw(h_reg, (uint64_t)&us_val, 2u,
+        (uint64_t)kv_buf, sizeof(kv_buf), (uint64_t)&kv_ret, 0, 0, 0, 0, 0, 0) != 0 ||
+        *(uint32_t*)(kv_buf + 12) != 0x20260700u) {
+        fail_test(h_out, "NtQueryValueKey COW round-trip mismatch", 32);
+    }
+    if ((NTSTATUS)NtDeleteValueKey_raw(h_reg, (uint64_t)&us_val, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "NtDeleteValueKey failed", 33);
+    }
+    NtClose_raw(h_reg, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     HANDLE hiocp = 0;
     if ((NTSTATUS)NtCreateIoCompletion_raw((uint64_t)&hiocp, 0x1F0003u, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0) != 0 || !hiocp) {
@@ -255,7 +335,7 @@ void GuiTestEntry(void* peb_arg) {
 
     NtUserEndPaint_raw(hwnd, (uint64_t)ps, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
-    write_msg(h_out, "[PASS] Milestone-2 and 3A Win32k/GDI/ThreadPool raw primitives verified\n");
+    write_msg(h_out, "[PASS] Milestone-2, 3A, and 3B Win32k/GDI/Thread/Registry raw primitives verified\n");
     NtTerminateProcess_raw((uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     for (;;) {}
 }

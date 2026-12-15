@@ -298,6 +298,8 @@ bool RegfHive::query_value(uint32_t key_cell, const std::string& value_name, Reg
     return false;
 }
 
+RegistryManager::RegistryManager() = default;
+
 RegistryManager& RegistryManager::instance() {
     static RegistryManager mgr;
     return mgr;
@@ -307,16 +309,163 @@ std::string RegistryManager::to_lower(std::string s) {
     return lower_ascii(std::move(s));
 }
 
+std::string RegistryManager::normalize_reg_path(const std::string& parent_path,
+    const std::string& sub_path,
+    std::string* out_display_tail) {
+    std::string combined;
+    if (!parent_path.empty()) {
+        combined = parent_path;
+        if (!sub_path.empty()) {
+            if (combined.back() != '\\') combined.push_back('\\');
+            combined += sub_path;
+        }
+    } else {
+        combined = sub_path;
+    }
+
+    for (char& ch : combined) {
+        if (ch == '/') ch = '\\';
+    }
+    while (!combined.empty() && combined.back() == '\0') combined.pop_back();
+
+    std::vector<std::string> raw_parts;
+    size_t i = 0;
+    while (i < combined.size()) {
+        while (i < combined.size() && combined[i] == '\\') ++i;
+        if (i >= combined.size()) break;
+        size_t j = i;
+        while (j < combined.size() && combined[j] != '\\') ++j;
+        raw_parts.push_back(combined.substr(i, j - i));
+        i = j;
+    }
+
+    if (out_display_tail) {
+        *out_display_tail = raw_parts.empty() ? std::string() : raw_parts.back();
+    }
+
+    std::string norm;
+    for (const auto& p : raw_parts) {
+        norm.push_back('\\');
+        norm += lower_ascii(p);
+    }
+    return norm;
+}
+
+void RegistryManager::ensure_overlay_chain_unlocked(const std::string& raw_full_path,
+    const std::string& norm_full_path) {
+    if (norm_full_path.empty()) return;
+
+    std::vector<std::string> raw_parts;
+    std::string clean_raw = raw_full_path;
+    for (char& ch : clean_raw) {
+        if (ch == '/') ch = '\\';
+    }
+    size_t i = 0;
+    while (i < clean_raw.size()) {
+        while (i < clean_raw.size() && clean_raw[i] == '\\') ++i;
+        if (i >= clean_raw.size()) break;
+        size_t j = i;
+        while (j < clean_raw.size() && clean_raw[j] != '\\') ++j;
+        raw_parts.push_back(clean_raw.substr(i, j - i));
+        i = j;
+    }
+
+    std::string cur_path;
+    for (size_t idx = 0; idx < raw_parts.size(); ++idx) {
+        std::string parent = cur_path;
+        std::string seg_low = lower_ascii(raw_parts[idx]);
+        cur_path.push_back('\\');
+        cur_path += seg_low;
+
+        auto& node = overlay_[cur_path];
+        node.exists = true;
+        node.deleted = false;
+        if (node.display_name.empty()) {
+            node.display_name = raw_parts[idx];
+        }
+        if (!parent.empty()) {
+            auto& pnode = overlay_[parent];
+            pnode.exists = true;
+            pnode.deleted = false;
+            if (pnode.child_set.insert(seg_low).second) {
+                pnode.child_order.push_back(raw_parts[idx]);
+            }
+        }
+    }
+}
+
+void RegistryManager::ensure_seed_unlocked() {
+    if (seeded_) return;
+    seeded_ = true;
+    const char* seeds[] = {
+        "\\Registry",
+        "\\Registry\\Machine",
+        "\\Registry\\Machine\\System",
+        "\\Registry\\Machine\\Software",
+        "\\Registry\\Machine\\Software\\Classes",
+        "\\Registry\\User",
+        "\\Registry\\User\\.Default",
+        "\\Registry\\User\\.Default\\Software",
+        "\\Registry\\User\\S-1-5-18",
+        "\\Registry\\User\\S-1-5-18\\Software",
+        "\\Registry\\User\\S-1-5-18\\Software\\Classes",
+        "\\Registry\\User\\S-1-5-18\\Software\\Classes\\Local Settings",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion",
+        "\\Registry\\User\\S-1-5-18\\Control Panel",
+        "\\Registry\\User\\S-1-5-18\\Control Panel\\Desktop",
+        "\\Registry\\User\\S-1-5-18\\Environment",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Notepad",
+    };
+    for (const char* s : seeds) {
+        std::string norm = normalize_reg_path("", s);
+        ensure_overlay_chain_unlocked(s, norm);
+    }
+    {
+        std::string np_norm = normalize_reg_path("", "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Notepad");
+        auto& np = overlay_[np_norm];
+        RegistryValue rv{};
+        rv.name = "ShowStoreBanner";
+        rv.type = 4;
+        rv.data.assign(4, 0);
+        np.value_order.push_back("showstorebanner");
+        np.values["showstorebanner"] = std::move(rv);
+    }
+}
+
+bool RegistryManager::resolve_backing_hive_unlocked(const std::string& norm_path,
+    uint32_t& out_hive_id,
+    uint32_t& out_cell) const {
+    out_hive_id = 0;
+    out_cell = 0;
+    for (const auto& mh : hives_) {
+        if (norm_path == mh.mount_prefix ||
+            (norm_path.size() > mh.mount_prefix.size() &&
+            norm_path.compare(0, mh.mount_prefix.size(), mh.mount_prefix) == 0 &&
+            norm_path[mh.mount_prefix.size()] == '\\')) {
+            std::string rel = (norm_path.size() > mh.mount_prefix.size())
+                ? norm_path.substr(mh.mount_prefix.size() + 1)
+                : "";
+            if (mh.hive.find_key(mh.hive.root_cell(), rel, out_cell)) {
+                out_hive_id = mh.id;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool RegistryManager::mount_hive(const std::string& nt_prefix, const std::string& host_file_path) {
     MountedHive mh{};
     if (!mh.hive.load(host_file_path)) {
         return false;
     }
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
     mh.id = static_cast<uint32_t>(hives_.size() + 1);
-    mh.mount_prefix = to_lower(nt_prefix);
-    while (!mh.mount_prefix.empty() && mh.mount_prefix.back() == '\\') {
-        mh.mount_prefix.pop_back();
-    }
+    mh.mount_prefix = normalize_reg_path("", nt_prefix);
+    ensure_overlay_chain_unlocked(nt_prefix, mh.mount_prefix);
     std::fprintf(stderr, "[ntkernel] Mounted regf hive '%s' -> %s\n",
         host_file_path.c_str(), nt_prefix.c_str());
     hives_.push_back(std::move(mh));
@@ -324,6 +473,10 @@ bool RegistryManager::mount_hive(const std::string& nt_prefix, const std::string
 }
 
 void RegistryManager::mount_standard_hives(const std::string& sandbox_root) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_seed_unlocked();
+    }
     if (sandbox_root.empty()) return;
     struct Candidate { const char* nt_prefix; const char* rel1; const char* rel2; };
     const Candidate cands[] = {
@@ -337,89 +490,223 @@ void RegistryManager::mount_standard_hives(const std::string& sandbox_root) {
     }
 }
 
+bool RegistryManager::open_key_ex(const std::string& parent_path,
+    uint32_t parent_hive_id,
+    uint32_t parent_cell,
+    const std::string& sub_path,
+    std::string& out_full_path,
+    uint32_t& out_hive_id,
+    uint32_t& out_cell) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+
+    std::string norm = normalize_reg_path(parent_path, sub_path);
+    if (!norm.empty()) {
+        auto it = overlay_.find(norm);
+        if (it != overlay_.end() && it->second.deleted) {
+            return false;
+        }
+        uint32_t hid = 0, cell = 0;
+        bool in_hive = resolve_backing_hive_unlocked(norm, hid, cell);
+        bool in_overlay = (it != overlay_.end() && it->second.exists);
+        if (in_hive || in_overlay) {
+            out_full_path = norm;
+            out_hive_id = in_hive ? hid : 0xFFF0u;
+            out_cell = in_hive ? cell : 0;
+            return true;
+        }
+    }
+
+    if (parent_hive_id != 0 && parent_hive_id < 0xFFF0u) {
+        for (const auto& mh : hives_) {
+            if (mh.id == parent_hive_id) {
+                if (mh.hive.find_key(parent_cell, sub_path, out_cell)) {
+                    out_hive_id = mh.id;
+                    out_full_path = normalize_reg_path(mh.mount_prefix, sub_path);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool RegistryManager::create_key_ex(const std::string& parent_path,
+    uint32_t parent_hive_id,
+    uint32_t parent_cell,
+    const std::string& sub_path,
+    std::string& out_full_path,
+    uint32_t& out_hive_id,
+    uint32_t& out_cell,
+    uint32_t& out_disposition) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+
+    std::string base_raw = parent_path;
+    if (base_raw.empty() && parent_hive_id != 0 && parent_hive_id < 0xFFF0u) {
+        for (const auto& mh : hives_) {
+            if (mh.id == parent_hive_id) {
+                base_raw = mh.mount_prefix;
+                break;
+            }
+        }
+    }
+    std::string raw_combined = base_raw;
+    if (!sub_path.empty()) {
+        if (!raw_combined.empty() && raw_combined.back() != '\\') raw_combined.push_back('\\');
+        raw_combined += sub_path;
+    }
+
+    std::string norm = normalize_reg_path(base_raw, sub_path);
+    if (norm.empty()) return false;
+
+    uint32_t hid = 0, cell = 0;
+    bool in_hive = resolve_backing_hive_unlocked(norm, hid, cell);
+    auto it = overlay_.find(norm);
+    bool existed = (it != overlay_.end() && it->second.exists && !it->second.deleted) ||
+        (in_hive && (it == overlay_.end() || !it->second.deleted));
+
+    ensure_overlay_chain_unlocked(raw_combined, norm);
+    out_full_path = norm;
+    out_hive_id = in_hive ? hid : 0xFFF0u;
+    out_cell = in_hive ? cell : 0;
+    out_disposition = existed ? 2u : 1u;
+    return true;
+}
+
+bool RegistryManager::delete_key(const std::string& full_path) {
+    if (full_path.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    std::string norm = normalize_reg_path("", full_path);
+
+    auto& node = overlay_[norm];
+    node.exists = false;
+    node.deleted = true;
+    node.values.clear();
+    node.value_order.clear();
+
+    auto slash = norm.find_last_of('\\');
+    if (slash != std::string::npos && slash > 0) {
+        std::string parent = norm.substr(0, slash);
+        std::string leaf = norm.substr(slash + 1);
+        auto pit = overlay_.find(parent);
+        if (pit != overlay_.end()) {
+            pit->second.child_set.erase(leaf);
+            pit->second.child_order.erase(
+                std::remove_if(pit->second.child_order.begin(), pit->second.child_order.end(),
+                    [&](const std::string& c) { return lower_ascii(c) == leaf; }),
+                pit->second.child_order.end());
+        }
+    }
+    return true;
+}
+
+bool RegistryManager::set_value(const std::string& full_path,
+    const std::string& value_name,
+    uint32_t type,
+    const uint8_t* data,
+    size_t data_len) {
+    if (full_path.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    std::string norm = normalize_reg_path("", full_path);
+    ensure_overlay_chain_unlocked(full_path, norm);
+
+    auto& node = overlay_[norm];
+    std::string vlow = lower_ascii(value_name);
+    node.deleted_values.erase(vlow);
+    if (node.values.find(vlow) == node.values.end()) {
+        node.value_order.push_back(vlow);
+    }
+    RegistryValue rv{};
+    rv.name = value_name;
+    rv.type = type;
+    if (data && data_len > 0) {
+        rv.data.assign(data, data + data_len);
+    }
+    node.values[vlow] = std::move(rv);
+    return true;
+}
+
+bool RegistryManager::delete_value(const std::string& full_path,
+    uint32_t hive_id,
+    uint32_t key_cell,
+    const std::string& value_name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    std::string norm = normalize_reg_path("", full_path);
+    std::string vlow = lower_ascii(value_name);
+
+    bool had_overlay = false;
+    if (!norm.empty()) {
+        auto it = overlay_.find(norm);
+        if (it != overlay_.end()) {
+            auto vit = it->second.values.find(vlow);
+            if (vit != it->second.values.end()) {
+                it->second.values.erase(vit);
+                it->second.value_order.erase(
+                    std::remove(it->second.value_order.begin(), it->second.value_order.end(), vlow),
+                    it->second.value_order.end());
+                had_overlay = true;
+            }
+            it->second.deleted_values.insert(vlow);
+        } else {
+            ensure_overlay_chain_unlocked(full_path, norm);
+            overlay_[norm].deleted_values.insert(vlow);
+        }
+    }
+
+    bool had_hive = false;
+    if (hive_id != 0 && hive_id < 0xFFF0u) {
+        RegistryValue dummy{};
+        for (const auto& mh : hives_) {
+            if (mh.id == hive_id && mh.hive.query_value(key_cell, value_name, dummy)) {
+                had_hive = true;
+                break;
+            }
+        }
+    }
+    return had_overlay || had_hive;
+}
+
 bool RegistryManager::open_key(uint32_t parent_hive_id,
     uint32_t parent_cell,
     const std::string& sub_path,
     uint32_t& out_hive_id,
     uint32_t& out_cell) const {
-    constexpr uint32_t kVirtualRegistryRoot = 0xFFFDu;
-    constexpr uint32_t kVirtualMachineRoot = 0xFFFEu;
+    std::string dummy_path;
+    return const_cast<RegistryManager*>(this)->open_key_ex(
+        "", parent_hive_id, parent_cell, sub_path, dummy_path, out_hive_id, out_cell);
+}
 
-    if (parent_hive_id == kVirtualMachineRoot) {
-        std::string full = "\\registry\\machine";
-        if (!sub_path.empty()) {
-            if (sub_path[0] != '\\') full += '\\';
-            full += sub_path;
-        }
-        return open_key(0, 0, full, out_hive_id, out_cell);
-    }
-    if (parent_hive_id == kVirtualRegistryRoot) {
-        std::string full = "\\registry";
-        if (!sub_path.empty()) {
-            if (sub_path[0] != '\\') full += '\\';
-            full += sub_path;
-        }
-        return open_key(0, 0, full, out_hive_id, out_cell);
-    }
+bool RegistryManager::query_value_ex(const std::string& full_path,
+    uint32_t hive_id,
+    uint32_t key_cell,
+    const std::string& value_name,
+    RegistryValue& out_val) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    std::string norm = normalize_reg_path("", full_path);
+    std::string vlow = lower_ascii(value_name);
 
-    if (parent_hive_id == 0xFFFCu) {
-        std::string sub_low = to_lower(sub_path);
-        if (sub_low.empty() ||
-            sub_low == "software\\classes\\local settings" ||
-            sub_low == "software\\classes" ||
-            sub_low == "software") {
-            out_hive_id = 0xFFFCu; // fake hkcu
-            out_cell = 0;
-            return true;
-        }
-        return false;
-    }
-
-    if (parent_hive_id != 0) {
-        for (const auto& mh : hives_) {
-            if (mh.id == parent_hive_id) {
-                if (mh.hive.find_key(parent_cell, sub_path, out_cell)) {
-                    out_hive_id = mh.id;
-                    return true;
-                }
-                return false;
+    if (!norm.empty()) {
+        auto it = overlay_.find(norm);
+        if (it != overlay_.end()) {
+            if (it->second.deleted) return false;
+            if (it->second.deleted_values.count(vlow)) return false;
+            auto vit = it->second.values.find(vlow);
+            if (vit != it->second.values.end()) {
+                out_val = vit->second;
+                return true;
             }
         }
-        return false;
     }
 
-    std::string norm = to_lower(sub_path);
-    std::replace(norm.begin(), norm.end(), '/', '\\');
-    while (!norm.empty() && norm.back() == '\\') norm.pop_back();
-
-    if (norm == "\\registry\\machine") {
-        out_hive_id = kVirtualMachineRoot;
-        out_cell = 0;
-        return true;
-    }
-    if (norm == "\\registry") {
-        out_hive_id = kVirtualRegistryRoot;
-        out_cell = 0;
-        return true;
-    }
-    if (norm == "\\registry\\user" || norm == "\\registry\\user\\s-1-5-18" ||
-        norm == "\\registry\\user\\.default") {
-        out_hive_id = 0xFFFCu;
-        out_cell = 0;
-        return true;
-    }
-
-    for (const auto& mh : hives_) {
-        if (norm == mh.mount_prefix ||
-            (norm.size() > mh.mount_prefix.size() &&
-            norm.compare(0, mh.mount_prefix.size(), mh.mount_prefix) == 0 &&
-            norm[mh.mount_prefix.size()] == '\\')) {
-            std::string rel = (norm.size() > mh.mount_prefix.size())
-                ? norm.substr(mh.mount_prefix.size() + 1)
-                    : "";
-            if (mh.hive.find_key(mh.hive.root_cell(), rel, out_cell)) {
-                out_hive_id = mh.id;
-                return true;
+    if (hive_id != 0 && hive_id < 0xFFF0u) {
+        for (const auto& mh : hives_) {
+            if (mh.id == hive_id) {
+                return mh.hive.query_value(key_cell, value_name, out_val);
             }
         }
     }
@@ -430,33 +717,116 @@ bool RegistryManager::query_value(uint32_t hive_id,
     uint32_t key_cell,
     const std::string& value_name,
     RegistryValue& out_val) const {
-    for (const auto& mh : hives_) {
-        if (mh.id == hive_id) {
-            return mh.hive.query_value(key_cell, value_name, out_val);
+    return const_cast<RegistryManager*>(this)->query_value_ex("", hive_id, key_cell, value_name, out_val);
+}
+
+bool RegistryManager::list_subkeys_ex(const std::string& full_path,
+    uint32_t hive_id,
+    uint32_t key_cell,
+    std::vector<std::string>& out_names) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    out_names.clear();
+    std::unordered_set<std::string> seen;
+    std::string norm = normalize_reg_path("", full_path);
+
+    if (hive_id != 0 && hive_id < 0xFFF0u) {
+        std::vector<std::string> hive_subs;
+        for (const auto& mh : hives_) {
+            if (mh.id == hive_id) {
+                mh.hive.list_subkeys(key_cell, hive_subs);
+                break;
+            }
+        }
+        for (const auto& s : hive_subs) {
+            std::string slow = lower_ascii(s);
+            if (!norm.empty()) {
+                auto cit = overlay_.find(norm + "\\" + slow);
+                if (cit != overlay_.end() && cit->second.deleted) continue;
+            }
+            if (seen.insert(slow).second) {
+                out_names.push_back(s);
+            }
         }
     }
-    return false;
+
+    if (!norm.empty()) {
+        auto it = overlay_.find(norm);
+        if (it != overlay_.end() && !it->second.deleted) {
+            for (const auto& s : it->second.child_order) {
+                std::string slow = lower_ascii(s);
+                auto cit = overlay_.find(norm + "\\" + slow);
+                if (cit != overlay_.end() && cit->second.deleted) continue;
+                if (seen.insert(slow).second) {
+                    out_names.push_back(s);
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool RegistryManager::list_subkeys(uint32_t hive_id,
     uint32_t key_cell,
     std::vector<std::string>& out_names) const {
-    for (const auto& mh : hives_) {
-        if (mh.id == hive_id) {
-            return mh.hive.list_subkeys(key_cell, out_names);
+    return const_cast<RegistryManager*>(this)->list_subkeys_ex("", hive_id, key_cell, out_names);
+}
+
+bool RegistryManager::list_values_ex(const std::string& full_path,
+    uint32_t hive_id,
+    uint32_t key_cell,
+    std::vector<RegistryValue>& out_vals) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    out_vals.clear();
+    std::string norm = normalize_reg_path("", full_path);
+    const OverlayKeyNode* ov = nullptr;
+    if (!norm.empty()) {
+        auto it = overlay_.find(norm);
+        if (it != overlay_.end()) {
+            if (it->second.deleted) return false;
+            ov = &it->second;
         }
     }
-    return false;
+
+    std::unordered_set<std::string> emitted;
+    if (hive_id != 0 && hive_id < 0xFFF0u) {
+        std::vector<RegistryValue> hvals;
+        for (const auto& mh : hives_) {
+            if (mh.id == hive_id) {
+                mh.hive.list_values(key_cell, hvals);
+                break;
+            }
+        }
+        for (auto& hv : hvals) {
+            std::string vlow = lower_ascii(hv.name);
+            if (ov && ov->deleted_values.count(vlow)) continue;
+            if (ov) {
+                auto vit = ov->values.find(vlow);
+                if (vit != ov->values.end()) {
+                    if (emitted.insert(vlow).second) out_vals.push_back(vit->second);
+                    continue;
+                }
+            }
+            if (emitted.insert(vlow).second) out_vals.push_back(std::move(hv));
+        }
+    }
+
+    if (ov) {
+        for (const auto& vlow : ov->value_order) {
+            if (ov->deleted_values.count(vlow)) continue;
+            auto vit = ov->values.find(vlow);
+            if (vit != ov->values.end() && emitted.insert(vlow).second) {
+                out_vals.push_back(vit->second);
+            }
+        }
+    }
+    return true;
 }
 
 bool RegistryManager::list_values(uint32_t hive_id,
     uint32_t key_cell,
     std::vector<RegistryValue>& out_vals) const {
-    for (const auto& mh : hives_) {
-        if (mh.id == hive_id) {
-            return mh.hive.list_values(key_cell, out_vals);
-        }
-    }
-    return false;
+    return const_cast<RegistryManager*>(this)->list_values_ex("", hive_id, key_cell, out_vals);
 }
 }

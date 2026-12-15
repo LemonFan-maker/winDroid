@@ -242,14 +242,20 @@ void GdiObject::sync_from_dib() {
 
     const auto* src_bytes = reinterpret_cast<const uint8_t*>(dib_bits_va);
     if (dib_bpp == 32) {
+        bool has_alpha = false;
+        for (int y = 0; y < height && !has_alpha; ++y) {
+            const auto* srow = reinterpret_cast<const uint32_t*>(src_bytes + static_cast<size_t>(y) * width * 4);
+            for (int x = 0; x < width; ++x) {
+                if ((srow[x] >> 24) != 0) { has_alpha = true; break; }
+            }
+        }
         for (int y = 0; y < height; ++y) {
             int sy = dib_top_down ? y : (height - 1 - y);
             const auto* srow = reinterpret_cast<const uint32_t*>(src_bytes + static_cast<size_t>(sy) * width * 4);
             uint32_t* drow = pixels.data() + static_cast<size_t>(y) * width;
             for (int x = 0; x < width; ++x) {
                 uint32_t v = srow[x];
-                uint32_t a = (v >> 24) & 0xFFu;
-                drow[x] = (a != 0) ? v : (0xFF000000u | (v & 0x00FFFFFFu));
+                drow[x] = has_alpha ? v : (0xFF000000u | (v & 0x00FFFFFFu));
             }
         }
     } else if (dib_bpp == 24) {
@@ -264,6 +270,32 @@ void GdiObject::sync_from_dib() {
                 uint8_t r = srow[x * 3 + 2];
                 drow[x] = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
                     (static_cast<uint32_t>(g) << 8) | b;
+            }
+        }
+    }
+}
+
+void GdiObject::sync_to_dib() const {
+    if (dib_bits_va <= 0x10000ULL || width <= 0 || height <= 0) return;
+    if (pixels.size() != static_cast<size_t>(width) * height) return;
+    auto* dst_bytes = reinterpret_cast<uint8_t*>(dib_bits_va);
+    if (dib_bpp == 32) {
+        for (int y = 0; y < height; ++y) {
+            int dy = dib_top_down ? y : (height - 1 - y);
+            auto* drow = reinterpret_cast<uint32_t*>(dst_bytes + static_cast<size_t>(dy) * width * 4);
+            const uint32_t* srow = pixels.data() + static_cast<size_t>(y) * width;
+            std::memcpy(drow, srow, static_cast<size_t>(width) * 4);
+        }
+    } else if (dib_bpp == 24) {
+        size_t stride = ((static_cast<size_t>(width) * 3 + 3) & ~3ULL);
+        for (int y = 0; y < height; ++y) {
+            int dy = dib_top_down ? y : (height - 1 - y);
+            uint8_t* drow = dst_bytes + static_cast<size_t>(dy) * stride;
+            const uint32_t* srow = pixels.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) {
+                drow[x * 3 + 0] = static_cast<uint8_t>(srow[x] & 0xFFu);
+                drow[x * 3 + 1] = static_cast<uint8_t>((srow[x] >> 8) & 0xFFu);
+                drow[x * 3 + 2] = static_cast<uint8_t>((srow[x] >> 16) & 0xFFu);
             }
         }
     }
@@ -309,6 +341,35 @@ void Win32kState::ensure_initialized() {
     std::memcpy(si + 0x1450 + 0x20, &cx_char, 4);
     std::memcpy(si + 0x1450 + 0x24, &cy_char, 4);
 
+    // gpsi aiSysMet (+0x768) and DPI-bucketed metrics (+0x8EC, 30 slots/bucket)
+    int32_t sm[96] = {};
+    sm[0] = static_cast<int32_t>(fb_width_);
+    sm[1] = static_cast<int32_t>(fb_height_);
+    sm[2] = 17; sm[3] = 17; sm[4] = 23; sm[5] = 1; sm[6] = 1;
+    sm[7] = 3; sm[8] = 3; sm[9] = 17; sm[10] = 17;
+    sm[11] = 32; sm[12] = 32; sm[13] = 32; sm[14] = 32; sm[15] = 20;
+    sm[16] = static_cast<int32_t>(fb_width_);
+    sm[17] = static_cast<int32_t>(fb_height_ - 40);
+    sm[20] = 17; sm[21] = 17; sm[28] = 136; sm[29] = 39;
+    sm[30] = 36; sm[31] = 22; sm[32] = 4; sm[33] = 4;
+    sm[34] = 136; sm[35] = 39; sm[36] = 4; sm[37] = 4;
+    sm[38] = 75; sm[39] = 75; sm[45] = 2; sm[46] = 2;
+    sm[49] = 16; sm[50] = 16; sm[51] = 22; sm[52] = 22;
+    sm[53] = 22; sm[54] = 20; sm[55] = 20; sm[71] = 15; sm[72] = 15;
+    sm[78] = static_cast<int32_t>(fb_width_);
+    sm[79] = static_cast<int32_t>(fb_height_);
+    sm[80] = 1; sm[92] = 4;
+    std::memcpy(si + 0x768, sm, sizeof(sm));
+
+    static const int32_t kDpiSlots[30] = {
+        17, 17, 23, 17, 17, 32, 32, 32, 32, 20,
+        17, 17, 36, 22, 4, 4, 136, 39, 75, 75,
+        16, 16, 22, 22, 22, 20, 20, 15, 15, 4,
+    };
+    for (int b = 0; b < 12; ++b) {
+        std::memcpy(si + 0x8EC + b * 30 * 4, kDpiSlots, sizeof(kDpiSlots));
+    }
+
     auto* di = reinterpret_cast<uint8_t*>(disp_info_addr_);
     uint64_t primary_mon_addr = disp_info_addr_ + 0x200;
     std::memcpy(di + 0x08, &primary_mon_addr, 8);
@@ -329,6 +390,31 @@ void Win32kState::ensure_initialized() {
 
     auto* desk_info = reinterpret_cast<uint8_t*>(disp_info_addr_ + 0x1800);
     std::memcpy(desk_info + 0x00, &desktop_heap_addr_, 8);
+
+    // slot 0 on desktop heap is pwndDesktop (FNID_DESKTOP + WS_VISIBLE) so IsWindowVisible terminates
+    {
+        auto* dw = reinterpret_cast<uint8_t*>(desktop_heap_addr_);
+        uint64_t desk_hwnd = 0x10000ULL;
+        uint32_t desk_style = 0x10000000u;
+        uint16_t fnid_desk = 0x029Du;
+        int32_t drc[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_)};
+        std::memcpy(dw + 0x00, &desk_hwnd, 8);
+        std::memcpy(dw + 0x08, &desktop_heap_addr_, 8);
+        std::memcpy(dw + 0x1C, &desk_style, 4);
+        std::memcpy(dw + 0x2A, &fnid_desk, 2);
+        std::memcpy(dw + 0x58, drc, 16);
+        std::memcpy(dw + 0x68, drc, 16);
+    }
+
+    // DefWindowMsgs bitmap for user32!RealDefWindowProcWorker -> NtUserMessageCall
+    auto* def_bits = reinterpret_cast<uint8_t*>(disp_info_addr_ + 0x2000);
+    auto set_def_bit = [&](uint32_t m) {
+        if (m < 0x400u) def_bits[m >> 3] |= static_cast<uint8_t>(1u << (m & 7u));
+    };
+    for (uint32_t m : {0x000Cu, 0x000Du, 0x000Eu, 0x000Fu, 0x0010u, 0x0014u,
+        0x0081u, 0x0082u, 0x0083u, 0x0084u, 0x0085u, 0x0086u, 0x0112u}) {
+        set_def_bit(m);
+    }
 
     {
         uint32_t cur_slot = 1;
@@ -390,6 +476,37 @@ void Win32kState::ensure_initialized() {
         fn.font_name = "Segoe UI";
         fn.font_height = 14;
         stock_objects_[fi] = create_gdi_object(fn);
+    }
+
+    {
+        GdiObject bm{};
+        bm.type = 0x05;
+        bm.width = 1;
+        bm.height = 1;
+        bm.pixels.assign(1, 0xFF000000u);
+        stock_objects_[21] = create_gdi_object(bm);
+    }
+
+    // gpsi argbSystem (+0x11D8) and ahbrSystem (+0x1258) for GetSysColor/GetSysColorBrush
+    static const uint32_t kSysColorRef[31] = {
+        0xC8C8C8u, 0x000000u, 0xD1B499u, 0xDBCDBFu, 0xF0F0F0u,
+        0xFFFFFFu, 0x646464u, 0x000000u, 0x000000u, 0x000000u,
+        0xB4B4B4u, 0xFCF7F4u, 0xABABABu, 0xD77800u, 0xFFFFFFu,
+        0xF0F0F0u, 0xA0A0A0u, 0x6D6D6Du, 0x000000u, 0x000000u,
+        0xFFFFFFu, 0x696969u, 0xE3E3E3u, 0x000000u, 0xE1FFFFu,
+        0xB4B4B4u, 0xCC6600u, 0xEAD1B9u, 0xF2E4D7u, 0xFF9933u,
+        0xF0F0F0u,
+    };
+    std::memcpy(si + 0x11D8, kSysColorRef, sizeof(kSysColorRef));
+    for (int i = 0; i < 31; ++i) {
+        uint32_t cr = kSysColorRef[i];
+        uint32_t argb = 0xFF000000u |
+            ((cr & 0xFFu) << 16) | (cr & 0xFF00u) | ((cr >> 16) & 0xFFu);
+        GdiObject sb{};
+        sb.type = 0x10;
+        sb.color = argb;
+        uint64_t hbr = create_gdi_object(sb);
+        std::memcpy(si + 0x1258 + i * 8, &hbr, 8);
     }
 
     if (gdi_shared_table_addr_ != 0) {
@@ -500,6 +617,12 @@ void Win32kState::fill_shared_info(void* shared_info_buf, size_t len) {
     std::memcpy(out + 0x10, &he_entry_size, 8);
     std::memcpy(out + 0x18, &disp_info_addr_, 8);
     std::memcpy(out + 0x20, &zero, 8);
+    if (len >= 0x228) {
+        uint32_t max_msgs = 0x3FFu;
+        uint64_t def_bits_va = disp_info_addr_ + 0x2000;
+        std::memcpy(out + 0x218, &max_msgs, 4);
+        std::memcpy(out + 0x220, &def_bits_va, 8);
+    }
 }
 
 void Win32kState::fill_user_connect_info(void* user_connect_buf, size_t len) {
@@ -657,24 +780,38 @@ const std::vector<uint8_t>* Win32kState::find_clipboard_mem(uint64_t handle) con
 }
 
 void Win32kState::post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam) {
-    if (msg == 0x0012u) {
-        quit_posted_ = true;
-        quit_code_ = wparam;
+    {
+        std::lock_guard<std::mutex> lk(msg_mu_);
+        if (msg == 0x0012u) {
+            quit_posted_ = true;
+            quit_code_ = wparam;
+        }
+        msg_queue_.push_back(Win32Msg{hwnd, msg, wparam, lparam});
     }
-    msg_queue_.push_back(Win32Msg{hwnd, msg, wparam, lparam});
+    notify_all_sync_waiters();
 }
 
 void Win32kState::post_quit(uint64_t exit_code) {
-    quit_posted_ = true;
-    quit_code_ = exit_code;
-    msg_queue_.push_back(Win32Msg{0, 0x0012u, exit_code, 0});
+    {
+        std::lock_guard<std::mutex> lk(msg_mu_);
+        quit_posted_ = true;
+        quit_code_ = exit_code;
+        msg_queue_.push_back(Win32Msg{0, 0x0012u, exit_code, 0});
+    }
+    notify_all_sync_waiters();
 }
 
 bool Win32kState::pop_message(Win32Msg& out_msg, bool remove) {
+    std::lock_guard<std::mutex> lk(msg_mu_);
     if (msg_queue_.empty()) return false;
     out_msg = msg_queue_.front();
     if (remove) msg_queue_.pop_front();
     return true;
+}
+
+bool Win32kState::has_queued_messages() const {
+    std::lock_guard<std::mutex> lk(msg_mu_);
+    return !msg_queue_.empty();
 }
 
 uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
@@ -731,7 +868,12 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         uint64_t cls_ptr = w.wnd_struct + 0x1E0;
         uint64_t extra_ptr = w.wnd_struct + 0x160;
         uint64_t dlg_ptr = w.wnd_struct + 0x1A0;
+        uint16_t dpi = 96;
+        uint32_t dpi_ctx = (96u << 8) | 0x11u;
         std::memcpy(ws + 0x080, &cls_ptr, 8);
+        std::memcpy(ws + 0x11C, &dpi, 2);
+        std::memcpy(ws + 0x11E, &dpi, 2);
+        std::memcpy(ws + 0x120, &dpi_ctx, 4);
         std::memcpy(ws + 0x128, &extra_ptr, 8);
         std::memcpy(ws + 0x168, &dlg_ptr, 8);
         std::memcpy(ws + 0x140, &w.menu_or_id, 8);
@@ -744,7 +886,9 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         std::memcpy(cls_mem + 0x06, &atom_val, 2);
         std::memcpy(cls_mem + 0x08, &w.class_style, 4);
 
-        if (w.parent != 0) {
+        if (w.parent == 0) {
+            std::memcpy(ws + 0x30, &desktop_heap_addr_, 8);
+        } else {
             auto pit = windows_.find(w.parent);
             if (pit != windows_.end() && pit->second.wnd_struct != 0) {
                 uint64_t parent_wnd = pit->second.wnd_struct;
@@ -822,11 +966,18 @@ uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
     if (gdi_shared_table_addr_ != 0 && slot < 65536) {
         auto* ent = reinterpret_cast<uint8_t*>(gdi_shared_table_addr_ + static_cast<uint64_t>(slot) * 24ULL);
         std::memset(ent, 0, 24);
-        uint16_t pid = 1;
+        uint32_t owner_pid = static_cast<uint32_t>(getpid()) & ~3u;
         uint16_t upper = static_cast<uint16_t>((handle >> 16) & 0xFFFFu);
-        std::memcpy(ent + 0x08, &pid, 2);
+        std::memcpy(ent + 0x08, &owner_pid, 4);
         std::memcpy(ent + 0x0C, &upper, 2);
         ent[0x0E] = static_cast<uint8_t>(spec.type);
+        if (spec.type == 1) {
+            uint64_t dc_attr_va = gdi_shared_table_addr_ + 0x190000ULL +
+                static_cast<uint64_t>(slot & 0xFFu) * 0x400ULL;
+            std::memset(reinterpret_cast<void*>(dc_attr_va), 0, 0x400);
+            uint64_t encoded = dc_attr_va ^ 0x40ULL;
+            std::memcpy(ent + 0x10, &encoded, 8);
+        }
     }
     return handle;
 }
@@ -982,7 +1133,13 @@ void Win32kState::composite_desktop() {
                 int tw = FontEngine::instance().measure_text_width(label, 13);
                 int item_w = tw + 18;
                 if (mx + item_w > outer_x + outer_w - 8) break;
-                if (mi == 0) {
+                bool is_open_tab = (menu_popup_.sub_hmenu != 0 &&
+                    menu_popup_.owner_hwnd == win.hwnd &&
+                    menu_popup_.top_index == static_cast<int32_t>(mi));
+                if (is_open_tab) {
+                    fill_round_rect_aa(fb, fw, fh, mx, my + 3, item_w, menu_h - 6, 4.0f,
+                        0xFFDCEBFAu, 0xFF99C8F2u, 1.0f);
+                } else if (mi == 0 && menu_popup_.sub_hmenu == 0) {
                     fill_round_rect_aa(fb, fw, fh, mx, my + 3, item_w, menu_h - 7, 4.0f,
                         0xFFEFF4F9u, 0x00000000u, 0.0f);
                 }
@@ -1022,26 +1179,38 @@ void Win32kState::composite_desktop() {
             fill_rect_alpha(fb, fw, fh, sep_x, sep_y + 1, sep_w, 1, 0xFFFFFFFFu);
         }
 
-        for (uint64_t ch_hwnd : window_order_) {
-            const auto* ch = get_window(ch_hwnd);
-            if (!ch || ch->parent != win.hwnd || !ch->visible) continue;
+        auto draw_children = [&](auto&& self, uint64_t parent_hwnd, int ox, int oy, int pad, int depth) -> void {
+            if (depth > 8) return;
+            for (uint64_t ch_hwnd : window_order_) {
+                const auto* ch = get_window(ch_hwnd);
+                if (!ch || ch->parent != parent_hwnd || !ch->visible) continue;
 
-            int cx = client_x + ch->x;
-            int cy = client_y + ch->y + banner_pad;
-            int cw = ch->w;
-            int ch_h = ch->h;
-            std::string cls_lo = lower_ascii(ch->class_name);
+                int cx = ox + ch->x;
+                int cy = oy + ch->y + pad;
+                int cw = ch->w;
+                int ch_h = ch->h;
+                if (ch->x + cw <= 0 || ch->y + ch_h <= 0 || cw <= 0 || ch_h <= 0) continue;
+                std::string cls_lo = lower_ascii(ch->class_name);
 
-            if (!ch->client_canvas.empty() && cw > 0 && ch_h > 0) {
-                for (int py = 0; py < ch_h; ++py) {
-                    const uint32_t* srow = ch->client_canvas.data() + static_cast<size_t>(py) * cw;
-                    for (int px = 0; px < cw; ++px) {
-                        if ((srow[px] >> 24) != 0) {
-                            blend_px(fb, fw, fh, cx + px, cy + py, srow[px]);
+                bool has_painted = false;
+                if (cw > 0 && ch_h > 0 && ch->client_canvas.size() == static_cast<size_t>(cw) * ch_h) {
+                    int max_py = std::min(ch_h, std::max(0, client_y + client_h - cy));
+                    int max_px = std::min(cw, std::max(0, client_x + client_w - cx));
+                    for (int py = 0; py < max_py; ++py) {
+                        const uint32_t* srow = ch->client_canvas.data() + static_cast<size_t>(py) * cw;
+                        for (int px = 0; px < max_px; ++px) {
+                            if ((srow[px] >> 24) != 0) {
+                                has_painted = true;
+                                blend_px(fb, fw, fh, cx + px, cy + py, srow[px]);
+                            }
                         }
                     }
                 }
-            }
+
+                if (has_painted && ch->wnd_proc > 0x10000ULL) {
+                    self(self, ch->hwnd, cx, cy, 0, depth + 1);
+                    continue;
+                }
 
             if (cls_lo == "static") {
                 uint32_t st_type = ch->style & 0x1Fu;
@@ -1085,8 +1254,9 @@ void Win32kState::composite_desktop() {
                 }
             } else if (cls_lo == "edit") {
                 bool is_multiline = ((ch->style & 0x0004u) != 0) || (ch_h > 44);
+                bool has_foc = (focused_hwnd_ == ch->hwnd) || (caret_.hwnd == ch->hwnd && caret_.visible);
                 fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
-                    0xFFFFFFFFu, 0xFFD0D5DDu, 1.0f);
+                    0xFFFFFFFFu, has_foc ? 0xFF0067C0u : 0xFFD0D5DDu, 1.0f);
                 if (!is_multiline) {
                     fill_rect_alpha(fb, fw, fh, cx + 2, cy + ch_h - 2, cw - 4, 2, 0xFF0067C0u);
                     if (!ch->title.empty()) {
@@ -1095,18 +1265,24 @@ void Win32kState::composite_desktop() {
                             ch->title, 14, 0xFF141414u);
                     }
                 } else {
-                    int sb_w = ch->vscroll.visible ? 14 : 0;
+                    auto lines = split_text_lines(ch->title);
+                    const int line_h = 20;
+                    int vis_lines = std::max(1, (ch_h - 16) / line_h);
+                    int max_scroll = std::max(0, static_cast<int>(lines.size()) - vis_lines);
+                    int scroll_line = std::clamp<int>(ch->vscroll.pos, 0, max_scroll);
+
+                    int sb_w = (ch->vscroll.visible || (ch->style & 0x00200000u) != 0) ? 14 : 0;
                     if (sb_w > 0 && cw > 32) {
                         int sx = cx + cw - sb_w - 1;
                         fill_rect_alpha(fb, fw, fh, sx, cy + 1, sb_w, ch_h - 2, 0xFFF8F9FAu);
                         fill_rect_alpha(fb, fw, fh, sx, cy + 1, 1, ch_h - 2, 0xFFE5E7EBu);
-                        int thumb_h = std::clamp(ch_h / 3, 24, std::max(24, ch_h - 12));
-                        fill_round_rect_aa(fb, fw, fh, sx + 4, cy + 6, 6, thumb_h, 3.0f,
-                            0xFFC0C6CFu, 0, 0.0f);
+                        int track_h = std::max(24, ch_h - 12);
+                        int thumb_h = std::clamp(track_h * vis_lines / std::max(vis_lines, static_cast<int>(lines.size())), 22, track_h);
+                        int thumb_y = cy + 6 + ((max_scroll > 0) ? ((track_h - thumb_h) * scroll_line / max_scroll) : 0);
+                        fill_round_rect_aa(fb, fw, fh, sx + 4, thumb_y, 6, thumb_h, 3.0f,
+                            0xFFB4BCC8u, 0, 0.0f);
                     }
 
-                    auto lines = split_text_lines(ch->title);
-                    const int line_h = 20;
                     int pad_x = 12;
                     int pad_y = 10;
 
@@ -1117,7 +1293,7 @@ void Win32kState::composite_desktop() {
                     }
 
                     int cur_y = cy + pad_y;
-                    for (size_t li = 0; li < lines.size(); ++li) {
+                    for (size_t li = static_cast<size_t>(scroll_line); li < lines.size(); ++li) {
                         if (cur_y + 15 > cy + ch_h - 4) break;
                         if (!lines[li].empty()) {
                             FontEngine::instance().draw_text_line(
@@ -1186,8 +1362,21 @@ void Win32kState::composite_desktop() {
                     ry += row_h;
                 }
             } else if (cls_lo == "syslistview32") {
-                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, 4.0f,
+                bool has_header_child = false;
+                for (uint64_t sub_h : window_order_) {
+                    const auto* sub = get_window(sub_h);
+                    if (sub && sub->parent == ch->hwnd && sub->visible &&
+                        lower_ascii(sub->class_name) == "sysheader32") {
+                        has_header_child = true;
+                        break;
+                    }
+                }
+                fill_round_rect_aa(fb, fw, fh, cx, cy, cw, ch_h, has_header_child ? 0.0f : 4.0f,
                     0xFFFFFFFFu, 0xFFD0D5DDu, 1.0f);
+                if (has_header_child) {
+                    self(self, ch->hwnd, cx, cy, 0, depth + 1);
+                    continue;
+                }
                 const int hdr_h = 26;
                 fill_rect_alpha(fb, fw, fh, cx + 1, cy + 1, cw - 2, hdr_h, 0xFFF3F4F6u);
                 fill_rect_alpha(fb, fw, fh, cx + 1, cy + hdr_h, cw - 2, 1, 0xFFE2E8F0u);
@@ -1236,7 +1425,10 @@ void Win32kState::composite_desktop() {
                         ch->title, 12, 0xFF475569u);
                 }
             }
-        }
+                self(self, ch->hwnd, cx, cy, 0, depth + 1);
+            }
+        };
+        draw_children(draw_children, win.hwnd, client_x, client_y, banner_pad, 0);
 
         if (caret_.hwnd == win.hwnd && caret_.visible) {
             int car_x = client_x + caret_.x;
@@ -1245,6 +1437,52 @@ void Win32kState::composite_desktop() {
                 std::clamp(caret_.width, 2, 8),
                 std::clamp(caret_.height, 12, 24),
                 0xFF0067C0u);
+        }
+    }
+
+    if (menu_popup_.sub_hmenu != 0) {
+        if (const auto* pop = get_menu(menu_popup_.sub_hmenu)) {
+            int px = menu_popup_.x;
+            int py = menu_popup_.y;
+            int pw = menu_popup_.w;
+            int ph = menu_popup_.h;
+            for (int s = 6; s >= 1; --s) {
+                uint32_t sa = static_cast<uint32_t>(11 * (7 - s));
+                fill_round_rect_aa(fb, fw, fh, px - s + 2, py - s + 4, pw + s * 2, ph + s * 2,
+                    6.0f + static_cast<float>(s), sa << 24, 0, 0.0f);
+            }
+            fill_round_rect_aa(fb, fw, fh, px, py, pw, ph, 6.0f, 0xFFFFFFFFu, 0xFFCBD5E1u, 1.0f);
+
+            int iy = py + 5;
+            for (size_t i = 0; i < pop->items.size(); ++i) {
+                const auto& it = pop->items[i];
+                if ((it.f_type & 0x0800u) != 0) {
+                    fill_rect_alpha(fb, fw, fh, px + 10, iy + 4, pw - 20, 1, 0xFFE2E8F0u);
+                    iy += 9;
+                    continue;
+                }
+                bool hov = (static_cast<int32_t>(i) == menu_popup_.hover_index);
+                if (hov) {
+                    fill_round_rect_aa(fb, fw, fh, px + 5, iy, pw - 10, 26, 4.0f, 0xFFE5F1FBu, 0, 0.0f);
+                    fill_round_rect_aa(fb, fw, fh, px + 5, iy + 5, 3, 16, 1.5f, 0xFF0067C0u, 0, 0.0f);
+                }
+                std::string clean = strip_menu_mnemonic(it.text);
+                std::string left_lbl = clean;
+                std::string right_accel;
+                auto tab = clean.find('\t');
+                if (tab != std::string::npos) {
+                    left_lbl = clean.substr(0, tab);
+                    right_accel = clean.substr(tab + 1);
+                }
+                uint32_t tc = ((it.f_state & 0x3u) != 0) ? 0xFF94A3B8u : 0xFF0F172Au;
+                FontEngine::instance().draw_text_line(fb, fw, fh, px + 16, iy + 5, left_lbl, 13, tc);
+                if (!right_accel.empty()) {
+                    int aw = FontEngine::instance().measure_text_width(right_accel, 12);
+                    FontEngine::instance().draw_text_line(
+                        fb, fw, fh, px + pw - aw - 14, iy + 6, right_accel, 12, 0xFF64748Bu);
+                }
+                iy += 28;
+            }
         }
     }
 

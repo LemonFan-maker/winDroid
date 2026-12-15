@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ntkernel {
@@ -15,17 +18,12 @@ class RegfHive {
 public:
     bool load(const std::string& file_path);
     bool is_loaded() const { return !buf_.empty(); }
-
     uint32_t root_cell() const { return root_cell_; }
 
     bool find_key(uint32_t start_cell, const std::string& subkey_path, uint32_t& out_cell) const;
-
     bool query_value(uint32_t key_cell, const std::string& value_name, RegistryValue& out_val) const;
-
     bool list_subkeys(uint32_t key_cell, std::vector<std::string>& out_names) const;
-
     bool list_values(uint32_t key_cell, std::vector<RegistryValue>& out_vals) const;
-
     std::string key_name(uint32_t key_cell) const;
 
 private:
@@ -46,12 +44,22 @@ struct MountedHive {
     RegfHive hive;
 };
 
+struct OverlayKeyNode {
+    bool exists = false;
+    bool deleted = false;
+    std::string display_name;
+    std::vector<std::string> child_order;
+    std::unordered_set<std::string> child_set;
+    std::vector<std::string> value_order;
+    std::unordered_map<std::string, RegistryValue> values;
+    std::unordered_set<std::string> deleted_values;
+};
+
 class RegistryManager {
 public:
     static RegistryManager& instance();
 
     void mount_standard_hives(const std::string& sandbox_root);
-
     bool mount_hive(const std::string& nt_prefix, const std::string& host_file_path);
 
     bool open_key(uint32_t parent_hive_id,
@@ -60,23 +68,76 @@ public:
         uint32_t& out_hive_id,
         uint32_t& out_cell) const;
 
+    bool open_key_ex(const std::string& parent_path,
+        uint32_t parent_hive_id,
+        uint32_t parent_cell,
+        const std::string& sub_path,
+        std::string& out_full_path,
+        uint32_t& out_hive_id,
+        uint32_t& out_cell);
+
+    bool create_key_ex(const std::string& parent_path,
+        uint32_t parent_hive_id,
+        uint32_t parent_cell,
+        const std::string& sub_path,
+        std::string& out_full_path,
+        uint32_t& out_hive_id,
+        uint32_t& out_cell,
+        uint32_t& out_disposition);
+
+    bool delete_key(const std::string& full_path);
+
+    bool set_value(const std::string& full_path,
+        const std::string& value_name,
+        uint32_t type,
+        const uint8_t* data,
+        size_t data_len);
+
+    bool delete_value(const std::string& full_path,
+        uint32_t hive_id,
+        uint32_t key_cell,
+        const std::string& value_name);
+
     bool query_value(uint32_t hive_id,
         uint32_t key_cell,
         const std::string& value_name,
         RegistryValue& out_val) const;
 
+    bool query_value_ex(const std::string& full_path,
+        uint32_t hive_id,
+        uint32_t key_cell,
+        const std::string& value_name,
+        RegistryValue& out_val);
+
     bool list_subkeys(uint32_t hive_id,
         uint32_t key_cell,
         std::vector<std::string>& out_names) const;
+
+    bool list_subkeys_ex(const std::string& full_path,
+        uint32_t hive_id,
+        uint32_t key_cell,
+        std::vector<std::string>& out_names);
 
     bool list_values(uint32_t hive_id,
         uint32_t key_cell,
         std::vector<RegistryValue>& out_vals) const;
 
-private:
-    RegistryManager() = default;
-    static std::string to_lower(std::string s);
+    bool list_values_ex(const std::string& full_path,
+        uint32_t hive_id,
+        uint32_t key_cell,
+        std::vector<RegistryValue>& out_vals);
 
+private:
+    RegistryManager();
+    void ensure_seed_unlocked();
+    void ensure_overlay_chain_unlocked(const std::string& raw_full_path, const std::string& norm_full_path);
+    bool resolve_backing_hive_unlocked(const std::string& norm_path, uint32_t& out_hive_id, uint32_t& out_cell) const;
+    static std::string to_lower(std::string s);
+    static std::string normalize_reg_path(const std::string& parent_path, const std::string& sub_path, std::string* out_display_tail = nullptr);
+
+    mutable std::mutex mu_;
+    bool seeded_ = false;
     std::vector<MountedHive> hives_;
+    mutable std::unordered_map<std::string, OverlayKeyNode> overlay_;
 };
 }

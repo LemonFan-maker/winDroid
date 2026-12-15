@@ -342,6 +342,77 @@ NTSTATUS sys_NtSubscribeWnfStateChange(TrapFrame& tf) {
 }
 NTSTATUS sys_NtUnsubscribeWnfStateChange(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 
+std::mutex g_atom_mu;
+uint16_t g_next_atom = 0xC100u;
+std::unordered_map<std::string, uint16_t> g_atom_by_name;
+std::unordered_map<uint16_t, std::string> g_atom_by_id;
+
+std::string read_atom_name(uint64_t ptr, ULONG byte_len) {
+    if (ptr < 0x10000ULL) return {};
+    if (byte_len == 0) {
+        const auto* w = reinterpret_cast<const uint16_t*>(ptr);
+        size_t n = 0;
+        while (n < 256 && w[n] != 0) ++n;
+        byte_len = static_cast<ULONG>(n * 2);
+    }
+    if (byte_len > 512) byte_len = 512;
+    UNICODE_STRING us{static_cast<USHORT>(byte_len), static_cast<USHORT>(byte_len), 0, ptr};
+    return NtVfs::utf16_to_utf8(us);
+}
+
+std::string lower_atom_key(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+NTSTATUS sys_NtAddAtomEx(TrapFrame& tf) {
+    uint64_t name_va = arg_at(tf, 0);
+    ULONG byte_len = static_cast<ULONG>(arg_at(tf, 1));
+    auto* out_atom = reinterpret_cast<uint16_t*>(arg_at(tf, 2));
+    if (!out_atom) return STATUS_INVALID_PARAMETER;
+    std::string name = read_atom_name(name_va, byte_len);
+    std::string key = lower_atom_key(name);
+    if (key.empty()) return STATUS_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lk(g_atom_mu);
+    auto it = g_atom_by_name.find(key);
+    if (it != g_atom_by_name.end()) {
+        *out_atom = it->second;
+        return STATUS_SUCCESS;
+    }
+    uint16_t id = g_next_atom++;
+    if (g_next_atom == 0xFFFFu) g_next_atom = 0xC100u;
+    g_atom_by_name[key] = id;
+    g_atom_by_id[id] = name;
+    *out_atom = id;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtAddAtom(TrapFrame& tf) {
+    return sys_NtAddAtomEx(tf);
+}
+
+NTSTATUS sys_NtFindAtom(TrapFrame& tf) {
+    uint64_t name_va = arg_at(tf, 0);
+    ULONG byte_len = static_cast<ULONG>(arg_at(tf, 1));
+    auto* out_atom = reinterpret_cast<uint16_t*>(arg_at(tf, 2));
+    std::string key = lower_atom_key(read_atom_name(name_va, byte_len));
+    if (key.empty()) return STATUS_OBJECT_NAME_NOT_FOUND;
+    std::lock_guard<std::mutex> lk(g_atom_mu);
+    auto it = g_atom_by_name.find(key);
+    if (it == g_atom_by_name.end()) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (out_atom) *out_atom = it->second;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtDeleteAtom(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+
+REGISTER_NT_SYSCALL(NtAddAtom, 0x0047, sys_NtAddAtom);
+REGISTER_NT_SYSCALL(NtAddAtomEx, 0x0069, sys_NtAddAtomEx);
+REGISTER_NT_SYSCALL(NtDeleteAtom, 0x00D8, sys_NtDeleteAtom);
+REGISTER_NT_SYSCALL(NtFindAtom, 0x00E6, sys_NtFindAtom);
 REGISTER_NT_SYSCALL(NtSetWnfProcessNotificationEvent, 0x01C5, sys_NtSetWnfProcessNotificationEvent);
 REGISTER_NT_SYSCALL(NtSubscribeWnfStateChange, 0x01CD, sys_NtSubscribeWnfStateChange);
 REGISTER_NT_SYSCALL(NtTraceControl, 0x01D6, sys_NtTraceControl);

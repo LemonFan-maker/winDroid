@@ -14,6 +14,9 @@ GUI_EXE="${GUI_DIR}/win32k_gui_test.exe"
 WB_DIR="${ROOT_DIR}/tests/guest_win32_workbench"
 WB_EXE="${WB_DIR}/win32_workbench.exe"
 
+MT_DIR="${ROOT_DIR}/tests/guest_win32_mt_regedit"
+MT_EXE="${MT_DIR}/win32_mt_regedit.exe"
+
 SANDBOX_DIR="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX_DIR}"' EXIT
 
@@ -23,15 +26,19 @@ if [[ ! -x "${NTKERNEL}" ]]; then
 fi
 
 if [[ ! -f "${GUEST_EXE}" || ! -f "${GUEST_DLL}" || ! -f "${GUEST_HIVE}" ]]; then
-  bash "${GUEST_DIR}/build.sh"
+  bash --norc --noprofile "${GUEST_DIR}/build.sh"
 fi
 
 if [[ ! -f "${GUI_EXE}" ]]; then
-  bash "${GUI_DIR}/build.sh"
+  bash --norc --noprofile "${GUI_DIR}/build.sh"
 fi
 
 if [[ ! -f "${WB_EXE}" ]]; then
-  bash "${WB_DIR}/build.sh"
+  bash --norc --noprofile "${WB_DIR}/build.sh"
+fi
+
+if [[ ! -f "${MT_EXE}" ]]; then
+  bash --norc --noprofile "${MT_DIR}/build.sh"
 fi
 
 mkdir -p "${SANDBOX_DIR}/Windows/System32/config"
@@ -50,7 +57,7 @@ if [[ "$(uname -m)" != "aarch64" ]]; then
   fi
 fi
 
-echo "[1/3] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
+echo "[1/4] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" "${GUEST_EXE}"
 
 if [[ "$(uname -m)" == "aarch64" ]]; then
@@ -64,7 +71,7 @@ echo "[test] Verifying sandbox file created by Windows guest:"
 cat "${SANDBOX_DIR}/windroid_test.txt"
 echo ""
 
-echo "[2/3] Running winDroid Milestone-2 and 3A Win32k, GDI, and ThreadPool raw test"
+echo "[2/4] Running winDroid Milestone-2, 3A, and 3B raw Win32k/GDI/Thread/Registry test"
 OUT_PPM="${SANDBOX_DIR}/gui_out.ppm"
 OUT_BMP="${SANDBOX_DIR}/gui_out.bmp"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" \
@@ -104,13 +111,13 @@ if [[ -z "${WIN11_ROOT}" && -f "${ROOT_DIR}/rootfs/Windows/System32/user32.dll" 
 fi
 
 echo ""
-echo "[3/3] Checking winDroid Milestone-3A Win32 Workbench PE32+ suite"
+echo "[3/4] Checking winDroid Milestone-3A Win32 Workbench PE32+ suite"
 if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/user32.dll" ]]; then
   rm -f "${WIN11_ROOT}/stage2_verified.txt"
   WB_BMP="${SANDBOX_DIR}/workbench.bmp"
   ${RUNNER} "${NTKERNEL}" --root "${WIN11_ROOT}" --boot-ntdll \
     --dump-bmp "${WB_BMP}" "${WB_EXE}"
-  grep -q "Stage-2 Verification=PASS" "${WIN11_ROOT}/stage2_verified.txt"
+  grep -q "Verification=PASS" "${WIN11_ROOT}/stage2_verified.txt"
   rm -f "${WIN11_ROOT}/stage2_verified.txt"
   echo "[PASS] Verified Win32 Workbench against real Windows 11 ARM64 user32/gdi32/win32u/ntdll"
 else
@@ -119,4 +126,19 @@ else
 fi
 
 echo ""
-echo "[test] All Milestone 1, 2, and 3A tests passed."
+echo "[4/4] Checking winDroid Milestone-3B Multi-Threaded COW Registry Editor suite"
+if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/advapi32.dll" ]]; then
+  rm -f "${WIN11_ROOT}/m3b1_verified.txt"
+  MT_BMP="${SANDBOX_DIR}/mt_regedit.bmp"
+  ${RUNNER} "${NTKERNEL}" --root "${WIN11_ROOT}" --boot-ntdll \
+    --dump-bmp "${MT_BMP}" "${MT_EXE}"
+  grep -q "Milestone-3B1=PASS" "${WIN11_ROOT}/m3b1_verified.txt"
+  rm -f "${WIN11_ROOT}/m3b1_verified.txt"
+  echo "[PASS] Verified Multi-Threaded COW Registry against Windows 11 ARM64 kernel32/advapi32/user32"
+else
+  test -s "${MT_EXE}"
+  echo "[PASS] Built win32_mt_regedit.exe (set WINDROID_WIN11_ROOT to run live advapi32.dll check)"
+fi
+
+echo ""
+echo "[test] All Milestone 1, 2, 3A, and 3B tests passed."

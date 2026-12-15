@@ -3,6 +3,7 @@
 #include "ntkernel/nt_types.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -44,6 +45,7 @@ struct NtObject {
     std::string name;
     std::string host_path;
     std::string link_target;
+    std::string key_path;
     bool manual_reset = false;
     bool signaled = false;
     int32_t sem_count = 0;
@@ -62,6 +64,19 @@ struct NtObject {
     std::string child_host_exe;
     std::string child_cmdline;
     std::shared_ptr<NtObject> owner_process;
+    bool thread_is_local = false;
+    bool thread_owns_mem = false;
+    bool thread_suspended = false;
+    bool thread_exited = false;
+    bool thread_skip_attach = false;
+    uint32_t thread_suspend_count = 0;
+    int thread_tid = -1;
+    NTSTATUS thread_exit_status = STATUS_PENDING;
+    uint64_t thread_teb_va = 0;
+    uint64_t thread_stack_base = 0;
+    uint64_t thread_stack_limit = 0;
+    uint64_t thread_start_routine = 0;
+    uint64_t thread_start_param = 0;
     std::deque<IoCompletionPacket> iocp_queue;
     HANDLE wf_iocp_handle = 0;
     HANDLE wf_process_handle = 0;
@@ -80,6 +95,15 @@ struct NtObject {
 
     virtual ~NtObject();
 };
+
+std::mutex& global_sync_mutex();
+std::condition_variable& global_sync_cv();
+void notify_all_sync_waiters();
+void on_guest_thread_started();
+void on_guest_thread_exited();
+uint32_t spawned_guest_thread_count();
+uint32_t active_guest_thread_count();
+void alert_thread_by_tid(uint32_t tid);
 
 class ObjectManager {
 public:
