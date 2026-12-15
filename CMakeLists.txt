@@ -35,6 +35,7 @@ add_executable(ntkernel
     src/win32k/png_loader.cpp
     src/win32k/drm_panthor.cpp
     src/win32k/remote_display.cpp
+    src/win32k/session.cpp
     src/win32k/nt_user.cpp
     src/win32k/nt_gdi.cpp
 )

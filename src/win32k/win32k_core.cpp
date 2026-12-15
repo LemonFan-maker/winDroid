@@ -2,6 +2,7 @@
 #include "ntkernel/drm_panthor.hpp"
 #include "ntkernel/object.hpp"
 #include "ntkernel/regf.hpp"
+#include "ntkernel/session.hpp"
 #include "ntkernel/ttf_font.hpp"
 #include "ntkernel/vm.hpp"
 
@@ -684,7 +685,10 @@ bool Win32kState::has_queued_messages() const {
 uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
     ensure_initialized();
     uint32_t slot = next_hwnd_slot_++;
-    uint64_t hwnd = (1ULL << 16) | slot;
+    uint16_t uniq = SessionClient::instance().is_connected()
+        ? static_cast<uint16_t>(SessionClient::instance().client_id())
+        : 1u;
+    uint64_t hwnd = (static_cast<uint64_t>(uniq) << 16) | slot;
 
     Win32Window w = spec;
     w.hwnd = hwnd;
@@ -786,7 +790,6 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         std::memcpy(he + 0x08, &pti, 8);
         std::memcpy(he + 0x10, &desktop_heap_addr_, 8);
         he[0x18] = 1;
-        uint16_t uniq = 1;
         std::memcpy(he + 0x1A, &uniq, 2);
     }
 
@@ -798,7 +801,11 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
 bool Win32kState::destroy_window(uint64_t hwnd) {
     auto it = windows_.find(hwnd);
     if (it == windows_.end()) return false;
+    bool was_top = (it->second.parent == 0);
     it->second.visible = false;
+    if (was_top && SessionClient::instance().is_connected()) {
+        SessionClient::instance().destroy_surface(hwnd);
+    }
     if (caret_.hwnd == hwnd) {
         caret_.visible = false;
         caret_.created = false;
@@ -887,41 +894,34 @@ GdiObject* Win32kState::get_gdi_object(uint64_t h) {
     return (it != gdi_objects_.end()) ? &it->second : nullptr;
 }
 
-void Win32kState::composite_desktop() {
-    ensure_initialized();
-    FontEngine::instance().init(NtVfs::instance().root(), custom_font_);
-
-    const int fw = static_cast<int>(fb_width_);
-    const int fh = static_cast<int>(fb_height_);
-    if (fb_.size() != static_cast<size_t>(fw) * fh) {
-        fb_.assign(static_cast<size_t>(fw) * fh, 0xFF1E1E1Eu);
-    } else {
-        std::fill(fb_.begin(), fb_.end(), 0xFF1E1E1Eu);
+void Win32kState::compute_top_window_rect(const Win32Window& win, int& out_x, int& out_y, int& out_w, int& out_h) const {
+    const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
+    const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
+    const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
+    const int title_h = has_caption ? 34 : 0;
+    const int menu_h = has_menubar ? 28 : 0;
+    const int client_w = std::max(120, win.w);
+    const int client_h = std::max(60, win.h);
+    out_w = client_w;
+    out_h = title_h + menu_h + client_h;
+    out_x = win.x;
+    out_y = win.y;
+    if (win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
+        out_x = std::max(24, (static_cast<int>(fb_width_) - out_w) / 2);
+        out_y = std::max(24, (static_cast<int>(fb_height_) - out_h) / 2);
     }
-    uint32_t* fb = fb_.data();
+}
 
-    for (uint64_t top_hwnd : window_order_) {
-        auto tit = windows_.find(top_hwnd);
-        if (tit == windows_.end()) continue;
-        const Win32Window& win = tit->second;
-        if (win.parent != 0 || !win.visible) continue;
-
-        const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
-        const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
-        const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
-        const int title_h = has_caption ? 34 : 0;
-        const int menu_h = has_menubar ? 28 : 0;
-        const int client_w = std::max(120, win.w);
-        const int client_h = std::max(60, win.h);
-        const int outer_w = client_w;
-        const int outer_h = title_h + menu_h + client_h;
-
-        int outer_x = win.x;
-        int outer_y = win.y;
-        if (win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
-            outer_x = std::max(24, (fw - outer_w) / 2);
-            outer_y = std::max(24, (fh - outer_h) / 2);
-        }
+void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32Window& win, int outer_x, int outer_y) {
+    const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
+    const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
+    const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
+    const int title_h = has_caption ? 34 : 0;
+    const int menu_h = has_menubar ? 28 : 0;
+    const int client_w = std::max(120, win.w);
+    const int client_h = std::max(60, win.h);
+    const int outer_w = client_w;
+    const int outer_h = title_h + menu_h + client_h;
 
         fill_rect_alpha(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 0xFFF0F0F0u);
         draw_rect_border(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 0xFF404040u);
@@ -1216,6 +1216,51 @@ void Win32kState::composite_desktop() {
                 std::clamp(caret_.height, 12, 24),
                 0xFF000000u);
         }
+}
+
+void Win32kState::sync_session_surfaces() {
+    auto& sess = SessionClient::instance();
+    if (!sess.is_connected() || !initialized_) return;
+    FontEngine::instance().init(NtVfs::instance().root(), custom_font_);
+
+    for (uint64_t top_hwnd : window_order_) {
+        auto tit = windows_.find(top_hwnd);
+        if (tit == windows_.end()) continue;
+        const Win32Window& win = tit->second;
+        if (win.parent != 0 || !win.visible) continue;
+
+        int ox = 0, oy = 0, ow = 0, oh = 0;
+        compute_top_window_rect(win, ox, oy, ow, oh);
+        if (ow <= 0 || oh <= 0) continue;
+
+        std::vector<uint32_t> surf_buf(static_cast<size_t>(ow) * static_cast<size_t>(oh), 0xFFF0F0F0u);
+        composite_top_window(surf_buf.data(), ow, oh, win, 0, 0);
+        sess.sync_surface(win.hwnd, ox + win_off_x_, oy + win_off_y_, ow, oh,
+            true, win.style, win.class_name, win.title, surf_buf.data());
+    }
+}
+
+void Win32kState::composite_desktop() {
+    ensure_initialized();
+    FontEngine::instance().init(NtVfs::instance().root(), custom_font_);
+
+    const int fw = static_cast<int>(fb_width_);
+    const int fh = static_cast<int>(fb_height_);
+    if (fb_.size() != static_cast<size_t>(fw) * fh) {
+        fb_.assign(static_cast<size_t>(fw) * fh, 0xFF1E1E1Eu);
+    } else {
+        std::fill(fb_.begin(), fb_.end(), 0xFF1E1E1Eu);
+    }
+    uint32_t* fb = fb_.data();
+
+    for (uint64_t top_hwnd : window_order_) {
+        auto tit = windows_.find(top_hwnd);
+        if (tit == windows_.end()) continue;
+        const Win32Window& win = tit->second;
+        if (win.parent != 0 || !win.visible) continue;
+        int outer_x = 0, outer_y = 0, outer_w = 0, outer_h = 0;
+        compute_top_window_rect(win, outer_x, outer_y, outer_w, outer_h);
+        composite_top_window(fb, fw, fh, win, outer_x, outer_y);
     }
 
     if (menu_popup_.sub_hmenu != 0) {
@@ -1399,6 +1444,9 @@ void Win32kState::flush_configured_outputs() {
 
 void Win32kState::present_frame() {
     if (!initialized_ || !has_visible_windows()) return;
+    if (SessionClient::instance().is_connected()) {
+        sync_session_surfaces();
+    }
     if (dump_ppm_path_.empty() && dump_bmp_path_.empty() && fbdev_path_.empty()) return;
     flush_configured_outputs();
     visible_frame_flushed_ = true;

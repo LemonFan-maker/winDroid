@@ -92,6 +92,10 @@ bool spawn_child_process(const std::shared_ptr<NtObject>& proc) {
     if (!cfg.trap_arg.empty()) {
         args.push_back(cfg.trap_arg);
     }
+    if (!cfg.session_sock.empty()) {
+        args.push_back("--session");
+        args.push_back(cfg.session_sock);
+    }
     if (cfg.trace) {
         args.push_back("--trace");
     }

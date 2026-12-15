@@ -64,6 +64,7 @@ struct KernelLaunchConfig {
     std::string root_dir;
     std::string ntdll_path;
     std::string trap_arg;
+    std::string session_sock;
     bool trace = false;
     uint64_t peb_addr = 0;
     uint64_t ntdll_base = 0;

@@ -1,5 +1,6 @@
 #include "ntkernel/remote_display.hpp"
 #include "ntkernel/drm_panthor.hpp"
+#include "ntkernel/session.hpp"
 #include "ntkernel/ttf_font.hpp"
 #include "ntkernel/win32k.hpp"
 
@@ -884,11 +885,19 @@ void RemoteDisplayServer::handle_client(int client_fd) {
     }
 
     if (target.rfind("/frame.bmp", 0) == 0) {
-        auto& w32 = Win32kState::instance();
-        w32.composite_desktop();
-        uint32_t w = w32.width();
-        uint32_t h = w32.height();
-        const uint32_t* fb = w32.framebuffer();
+        uint32_t w = 0, h = 0;
+        std::vector<uint32_t> sess_fb;
+        const uint32_t* fb = nullptr;
+        if (SessionServer::instance().is_active()) {
+            SessionServer::instance().composite_to(sess_fb, w, h);
+            fb = sess_fb.data();
+        } else {
+            auto& w32 = Win32kState::instance();
+            w32.composite_desktop();
+            w = w32.width();
+            h = w32.height();
+            fb = w32.framebuffer();
+        }
 
         size_t row_bytes = static_cast<size_t>(w) * 3ULL;
         uint32_t img_bytes = static_cast<uint32_t>(row_bytes * h);
@@ -937,7 +946,28 @@ void RemoteDisplayServer::handle_client(int client_fd) {
 
     if (target.rfind("/input", 0) == 0) {
         std::string op = query_param_str(target, "op");
-        if (op == "click") {
+        if (SessionServer::instance().is_active()) {
+            auto& srv = SessionServer::instance();
+            if (op == "click") {
+                srv.handle_http_input(SessionInputKind::Click,
+                    query_param_int(target, "x"), query_param_int(target, "y"), 0, 0, {});
+            } else if (op == "drag") {
+                srv.handle_http_input(SessionInputKind::Drag,
+                    query_param_int(target, "x0"), query_param_int(target, "y0"),
+                    query_param_int(target, "x1"), query_param_int(target, "y1"), {});
+            } else if (op == "wheel") {
+                srv.handle_http_input(SessionInputKind::Wheel,
+                    query_param_int(target, "x"), query_param_int(target, "y"),
+                    query_param_int(target, "dy"), 0, {});
+            } else if (op == "key") {
+                srv.handle_http_input(SessionInputKind::Key,
+                    query_param_int(target, "vk"), query_param_int(target, "ch"), 0, 0,
+                    query_param_str(target, "name"));
+            } else if (op == "text") {
+                srv.handle_http_input(SessionInputKind::Text, 0, 0, 0, 0,
+                    query_param_str(target, "s"));
+            }
+        } else if (op == "click") {
             handle_click(query_param_int(target, "x"), query_param_int(target, "y"));
         } else if (op == "hover") {
             handle_hover(query_param_int(target, "x"), query_param_int(target, "y"));

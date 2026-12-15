@@ -3,6 +3,7 @@
 #include "ntkernel/pe_loader.hpp"
 #include "ntkernel/regf.hpp"
 #include "ntkernel/remote_display.hpp"
+#include "ntkernel/session.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/trap.hpp"
 #include "ntkernel/win32k.hpp"
@@ -33,6 +34,11 @@ void print_usage(const char* argv0) {
         "                           Syscall interception engine (default: auto)\n"
         "  --listen <[ip:]port>     Interactive HTTP remote display & mouse/keyboard server\n"
         "                           for headless boards (e.g. --listen 8080 over SSH -L)\n"
+        "  --server <unix_sock>     Run multi-process Win32k session daemon (ntserver)\n"
+        "  --session <unix_sock>    Connect this process to a running --server session\n"
+        "  --wait-clients <N>       With --server, exit after N clients commit a frame\n"
+        "  --timeout <sec>          With --server, max run duration in seconds\n"
+        "  --window-offset <x,y>    Offset top-level window placement in session mode\n"
         "  --drm-info               Probe Linux DRM / Mainline Panthor GPU + GEM/DMA-BUF & exit\n"
         "  --dump-ppm <path>        Render Win32k desktop & GUI windows to a PPM file on exit\n"
         "  --dump-bmp <path>        Render Win32k desktop & GUI windows to a 32-bit BMP file on exit\n"
@@ -61,6 +67,12 @@ int main(int argc, char** argv) {
     std::string fbdev_path;
     std::string custom_font_path;
     std::string listen_spec;
+    std::string server_sock;
+    std::string session_sock;
+    int wait_clients = 0;
+    int server_timeout = 0;
+    int win_off_x = 0;
+    int win_off_y = 0;
     int headless_frames = 4;
     std::vector<std::pair<std::string, std::string>> extra_hives;
     TrapMode trap_mode = TrapMode::Auto;
@@ -87,6 +99,21 @@ int main(int argc, char** argv) {
             explicit_cmdline = argv[++i];
         } else if (arg == "--listen" && i + 1 < argc) {
             listen_spec = argv[++i];
+        } else if (arg == "--server" && i + 1 < argc) {
+            server_sock = argv[++i];
+        } else if (arg == "--session" && i + 1 < argc) {
+            session_sock = argv[++i];
+        } else if (arg == "--wait-clients" && i + 1 < argc) {
+            wait_clients = std::atoi(argv[++i]);
+        } else if (arg == "--timeout" && i + 1 < argc) {
+            server_timeout = std::atoi(argv[++i]);
+        } else if (arg == "--window-offset" && i + 1 < argc) {
+            std::string off = argv[++i];
+            auto comma = off.find(',');
+            if (comma != std::string::npos) {
+                win_off_x = std::atoi(off.substr(0, comma).c_str());
+                win_off_y = std::atoi(off.substr(comma + 1).c_str());
+            }
         } else if (arg == "--dump-ppm" && i + 1 < argc) {
             dump_ppm_path = argv[++i];
         } else if (arg == "--dump-bmp" && i + 1 < argc) {
@@ -136,6 +163,24 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (!server_sock.empty()) {
+        SessionServer::Config scfg{};
+        scfg.sock_path = server_sock;
+        scfg.listen_spec = listen_spec;
+        scfg.dump_bmp_path = dump_bmp_path;
+        scfg.dump_ppm_path = dump_ppm_path;
+        scfg.fbdev_path = fbdev_path;
+        scfg.wait_clients = wait_clients;
+        scfg.timeout_sec = server_timeout;
+        return SessionServer::instance().run(scfg);
+    }
+
+    if (session_sock.empty()) {
+        if (const char* env_s = std::getenv("WINDROID_SESSION")) {
+            session_sock = env_s;
+        }
+    }
+
     if (target_exe.empty()) {
         print_usage(argv[0]);
         return 1;
@@ -157,6 +202,14 @@ int main(int argc, char** argv) {
     Win32kState::instance().set_fbdev_path(fbdev_path);
     Win32kState::instance().set_custom_font(custom_font_path);
     Win32kState::instance().set_headless_frames(headless_frames);
+    Win32kState::instance().set_window_offset(win_off_x, win_off_y);
+
+    if (!session_sock.empty()) {
+        if (!SessionClient::instance().connect(session_sock)) {
+            std::fprintf(stderr, "[ntkernel][ERROR] Failed to connect --session %s\n", session_sock.c_str());
+            return 1;
+        }
+    }
 
     if (!listen_spec.empty()) {
         if (!RemoteDisplayServer::instance().start(listen_spec)) {
@@ -173,6 +226,7 @@ int main(int argc, char** argv) {
         cfg.root_dir = root_dir;
         cfg.ntdll_path = ntdll_path;
         cfg.trap_arg = trap_arg;
+        cfg.session_sock = session_sock;
         cfg.trace = trace;
     }
 

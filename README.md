@@ -18,6 +18,8 @@ shell, wallpaper, or taskbar) over HTTP remote display, PPM/BMP, or
 
 SCREENSHOTS (RK3588S, --trap=seccomp, bare Win32k framebuffer)
 
+![multi-process on RK3588S](docs/screenshots/rk3588s_multiprocess.png)
+
 ![regedit on RK3588S](docs/screenshots/rk3588s_regedit.png)
 
 ![notepad on RK3588S](docs/screenshots/rk3588s_notepad.png)
@@ -36,6 +38,9 @@ Current rendering honesty notes:
   with SortDefault.nls. Edition branding strings/logo stay blank because
   winbrand.dll queries Windows SPP kernel crypto (SystemPolicyInformation
   0x86 / clipsp.sys).
+- Multi-process session daemon (--server / --session) composites
+  independent regedit.exe, notepad.exe, and winver.exe processes onto
+  one shared framebuffer via Unix sockets and zero-copy memfd surfaces.
 - No explorer.exe desktop shell yet (see TODO for the full roadmap).
 
 HOW IT WORKS
@@ -100,6 +105,15 @@ Run unmodified Windows 11 regedit.exe or notepad.exe:
         --ntdll ./rootfs/Windows/System32/ntdll.dll --boot-ntdll \
         --listen 8080 ./rootfs/Windows/System32/notepad.exe
 
+Run multiple unmodified Win11 apps together on one shared session:
+
+    ./build-arm64/ntkernel --server /tmp/wd.sock --listen 8080 &
+    ./build-arm64/ntkernel --trap=seccomp --session /tmp/wd.sock \
+        --root ./rootfs --boot-ntdll ./rootfs/Windows/regedit.exe &
+    ./build-arm64/ntkernel --trap=seccomp --session /tmp/wd.sock \
+        --root ./rootfs --boot-ntdll \
+        ./rootfs/Windows/System32/notepad.exe &
+
 Run winver.exe or interactive Win32 GUI workloads over headless HTTP
 display (forward port 8080 over ssh -L 8080:127.0.0.1:8080):
 
@@ -150,7 +164,10 @@ popups, gSharedInfo DefWindowMsgs, gpsi DPI metrics and system colors,
 PEB ActivationContextData SxS redirection for comctl32 v6, GDI DC_ATTR
 and RGN_ATTR sync, NtGdiSetBoundsRect/GetBoundsRect, RT_MENU resource
 loader, 32bpp RGBA icon blitting, WM_ERASEBKGND in NtUserBeginPaint,
-NtGdiGetAppClipBox, and \Device\CNG. Verified with unmodified Win11 24H2
+NtGdiGetAppClipBox, \Device\CNG, and multi-process Win32k session daemon
+(--server / --session) with Unix socket IPC, SCM_RIGHTS memfd shared
+window surfaces, global Z-order/focus/input routing, and cross-process
+FindWindow/PostMessage/Clipboard. Verified with unmodified Win11 24H2
 regedit.exe, notepad.exe, winver.exe, and cmd.exe natively on RK3588S
 --trap=seccomp.
 

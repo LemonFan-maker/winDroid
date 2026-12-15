@@ -1,5 +1,6 @@
 #include "ntkernel/object.hpp"
 #include "ntkernel/remote_display.hpp"
+#include "ntkernel/session.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/trap.hpp"
 #include "ntkernel/win32k.hpp"
@@ -303,8 +304,15 @@ NTSTATUS sys_NtUserGetDpiForCurrentProcess(TrapFrame& /*tf*/) { return 96; }
 NTSTATUS sys_NtUserTraceLoggingSendMixedModeTelemetry(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 
 NTSTATUS sys_NtUserGetForegroundWindow(TrapFrame& tf) {
-    const auto& order = Win32kState::instance().window_order();
-    tf.x[0] = order.empty() ? 0 : order.back();
+    uint64_t fg = 0;
+    if (SessionClient::instance().is_connected()) {
+        fg = SessionClient::instance().get_foreground();
+    }
+    if (fg == 0) {
+        const auto& order = Win32kState::instance().window_order();
+        fg = order.empty() ? 0 : order.back();
+    }
+    tf.x[0] = fg;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
@@ -1025,6 +1033,10 @@ NTSTATUS sys_NtUserPostMessage(TrapFrame& tf) {
     uint32_t msg = static_cast<uint32_t>(arg_at(tf, 1));
     uint64_t wparam = arg_at(tf, 2);
     uint64_t lparam = arg_at(tf, 3);
+    if (hwnd != 0 && !Win32kState::instance().get_window(hwnd) &&
+        SessionClient::instance().is_connected()) {
+        return SessionClient::instance().post_message(hwnd, msg, wparam, lparam) ? 1 : 0;
+    }
     Win32kState::instance().post_message(hwnd, msg, wparam, lparam);
     return 1;
 }
@@ -1106,6 +1118,21 @@ NTSTATUS sys_NtUserPeekMessage(TrapFrame& tf) {
         return 0;
     }
 
+    auto& sess = SessionClient::instance();
+    if (sess.is_connected()) {
+        Win32kState::instance().sync_session_surfaces();
+        sess.pump_once(15);
+        if (Win32kState::instance().pop_message(qmsg, remove)) {
+            write_guest_msg(msg_buf, qmsg);
+            return 1;
+        }
+        if (sess.quit_requested()) {
+            write_guest_msg(msg_buf, Win32Msg{0, 0x0012u, 0, 0});
+            return 1;
+        }
+        return 0;
+    }
+
     static int peek_count = 0;
     ++peek_count;
     int max_frames = Win32kState::instance().headless_frames();
@@ -1144,6 +1171,24 @@ NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
                 return 1;
             }
         }
+    }
+
+    auto& sess = SessionClient::instance();
+    if (sess.is_connected()) {
+        while (!sess.quit_requested()) {
+            Win32kState::instance().sync_session_surfaces();
+            sess.pump_once(25);
+            if (Win32kState::instance().pop_message(qmsg, true)) {
+                write_guest_msg(msg_buf, qmsg);
+                if (qmsg.message == 0x0012u) {
+                    Win32kState::instance().present_frame();
+                    return 0;
+                }
+                return 1;
+            }
+        }
+        write_guest_msg(msg_buf, Win32Msg{0, 0x0012u, 0, 0});
+        return 0;
     }
 
     if (active_guest_thread_count() > 0) {
@@ -1862,7 +1907,13 @@ NTSTATUS sys_NtUserCreateLocalMemHandle(TrapFrame& tf) {
 NTSTATUS sys_NtUserSetClipboardData(TrapFrame& tf) {
     uint32_t fmt = static_cast<uint32_t>(arg_at(tf, 0));
     uint64_t data = arg_at(tf, 1);
-    tf.x[0] = Win32kState::instance().set_clipboard_data(fmt, data);
+    uint64_t res = Win32kState::instance().set_clipboard_data(fmt, data);
+    if (SessionClient::instance().is_connected()) {
+        if (const auto* blob = Win32kState::instance().find_clipboard_mem(data)) {
+            SessionClient::instance().set_clipboard(fmt, blob->data(), blob->size());
+        }
+    }
+    tf.x[0] = res;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
@@ -1871,6 +1922,13 @@ NTSTATUS sys_NtUserGetClipboardData(TrapFrame& tf) {
     uint32_t fmt = static_cast<uint32_t>(arg_at(tf, 0));
     uint64_t out_param = arg_at(tf, 1);
     uint64_t data = Win32kState::instance().get_clipboard_data(fmt);
+    if (SessionClient::instance().is_connected()) {
+        std::vector<uint8_t> remote_blob;
+        if (SessionClient::instance().get_clipboard(fmt, remote_blob) && !remote_blob.empty()) {
+            data = Win32kState::instance().convert_clipboard_mem(remote_blob.data(), remote_blob.size());
+            Win32kState::instance().set_clipboard_data(fmt, data);
+        }
+    }
     if (is_mapped_user_va(out_param)) {
         auto* gcd = reinterpret_cast<uint32_t*>(out_param);
         std::memset(gcd, 0, 16);
@@ -1886,7 +1944,12 @@ NTSTATUS sys_NtUserGetClipboardData(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserIsClipboardFormatAvailable(TrapFrame& tf) {
     uint32_t fmt = static_cast<uint32_t>(arg_at(tf, 0));
-    return Win32kState::instance().is_clipboard_format_available(fmt) ? 1 : 0;
+    if (Win32kState::instance().is_clipboard_format_available(fmt)) return 1;
+    if (SessionClient::instance().is_connected()) {
+        std::vector<uint8_t> tmp;
+        if (SessionClient::instance().get_clipboard(fmt, tmp) && !tmp.empty()) return 1;
+    }
+    return 0;
 }
 
 NTSTATUS sys_NtUserSetScrollInfo(TrapFrame& tf) {
@@ -2237,12 +2300,24 @@ NTSTATUS sys_NtUserFindWindowEx(TrapFrame& tf) {
         found = h;
         break;
     }
+    if (found == 0 && parent == 0 && SessionClient::instance().is_connected()) {
+        found = SessionClient::instance().find_window(cls_want, title_want);
+    }
     tf.x[0] = found;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtUserSetForegroundWindow(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserSetForegroundWindow(TrapFrame& tf) {
+    uint64_t hwnd = arg_at(tf, 0);
+    if (hwnd != 0) {
+        Win32kState::instance().set_focus(hwnd);
+        if (SessionClient::instance().is_connected()) {
+            SessionClient::instance().raise_focus(hwnd);
+        }
+    }
+    return 1;
+}
 
 NTSTATUS sys_NtUserCreateAcceleratorTable(TrapFrame& tf) {
     static std::atomic<uint64_t> next_accel{0x00010000ULL};

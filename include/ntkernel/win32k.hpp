@@ -245,8 +245,10 @@ public:
     void set_custom_font(const std::string& p) { custom_font_ = p; }
     void set_headless_frames(int n) { headless_frames_ = n; }
     int headless_frames() const { return headless_frames_; }
+    void set_window_offset(int dx, int dy) { win_off_x_ = dx; win_off_y_ = dy; }
 
     void composite_desktop();
+    void sync_session_surfaces();
 
     bool dump_ppm(const std::string& path);
     bool dump_bmp(const std::string& path);
@@ -265,6 +267,8 @@ private:
     Win32kState() = default;
 
     void flush_configured_outputs();
+    void compute_top_window_rect(const Win32Window& win, int& out_x, int& out_y, int& out_w, int& out_h) const;
+    void composite_top_window(uint32_t* fb, int fw, int fh, const Win32Window& win, int outer_x, int outer_y);
     static std::string lower_ascii(const std::string& s);
 
     bool initialized_ = false;
@@ -311,6 +315,8 @@ private:
     std::string fbdev_path_;
     std::string custom_font_;
     int headless_frames_ = 4;
+    int win_off_x_ = 0;
+    int win_off_y_ = 0;
 
     uint32_t fb_width_ = 1280;
     uint32_t fb_height_ = 720;
