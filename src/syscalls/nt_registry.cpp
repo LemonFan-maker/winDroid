@@ -336,7 +336,7 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
-    if (info_cls == 2) {
+    if (info_cls == 2 || info_cls == 4) {
         std::vector<std::string> subkeys;
         std::vector<RegistryValue> vals;
         RegistryManager::instance().list_subkeys_ex(
@@ -349,6 +349,32 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
         for (const auto& v : vals) {
             max_val_name = std::max<ULONG>(max_val_name, static_cast<ULONG>(v.name.size() * 2));
             max_val_data = std::max<ULONG>(max_val_data, static_cast<ULONG>(v.data.size()));
+        }
+
+        if (info_cls == 4) {
+            struct KEY_CACHED_INFORMATION {
+                uint64_t LastWriteTime;
+                ULONG TitleIndex;
+                ULONG SubKeys;
+                ULONG MaxNameLen;
+                ULONG Values;
+                ULONG MaxValueNameLen;
+                ULONG MaxValueDataLen;
+                ULONG NameLength;
+                ULONG Pad;
+            };
+            const ULONG needed = sizeof(KEY_CACHED_INFORMATION);
+            if (ret_len) *ret_len = needed;
+            if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+            KEY_CACHED_INFORMATION kci{};
+            kci.SubKeys = static_cast<ULONG>(subkeys.size());
+            kci.MaxNameLen = max_sub_len;
+            kci.Values = static_cast<ULONG>(vals.size());
+            kci.MaxValueNameLen = max_val_name;
+            kci.MaxValueDataLen = max_val_data;
+            kci.NameLength = static_cast<ULONG>(leaf_key_name(obj->key_path).size() * 2);
+            std::memcpy(buf, &kci, needed);
+            return STATUS_SUCCESS;
         }
 
         struct KEY_FULL_INFORMATION {
@@ -364,7 +390,7 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
             ULONG MaxValueDataLen;
             uint16_t Class[1];
         };
-        const ULONG needed = sizeof(KEY_FULL_INFORMATION);
+        const ULONG needed = 44;
         if (ret_len) *ret_len = needed;
         if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
         KEY_FULL_INFORMATION kfi{};
@@ -373,7 +399,7 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
         kfi.Values = static_cast<ULONG>(vals.size());
         kfi.MaxValueNameLen = max_val_name;
         kfi.MaxValueDataLen = max_val_data;
-        std::memcpy(buf, &kfi, sizeof(kfi));
+        std::memcpy(buf, &kfi, needed);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_INFO_CLASS;

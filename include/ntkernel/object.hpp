@@ -50,6 +50,7 @@ struct NtObject {
     bool signaled = false;
     int32_t sem_count = 0;
     int32_t sem_max = 1;
+    uint64_t session_sync_id = 0;
     bool section_is_image = false;
     uint64_t section_size = 0;
     uint32_t key_hive_id = 0;

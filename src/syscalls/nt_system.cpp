@@ -435,4 +435,11 @@ REGISTER_NT_SYSCALL(NtQueryWnfStateData, 0x0170, sys_NtQueryWnfStateData);
 }
 
 void link_syscalls_system() {}
+
+std::string lookup_global_atom(uint16_t atom) {
+    std::lock_guard<std::mutex> lk(g_atom_mu);
+    auto it = g_atom_by_id.find(atom);
+    if (it == g_atom_by_id.end()) return {};
+    return lower_atom_key(it->second);
+}
 }

@@ -26,16 +26,20 @@ private:
     ~RemoteDisplayServer();
 
     void handle_client(int client_fd);
-    void handle_click(int x, int y);
+    void handle_click(int x, int y, bool force_dblclick = false);
     void handle_move_window(int x0, int y0, int x1, int y1);
     void handle_hover(int x, int y);
     void handle_wheel(int x, int y, int dy);
-    void handle_key(int vk, uint32_t codepoint, const std::string& name);
+    void handle_key(int vk, uint32_t codepoint, const std::string& name, bool ctrl = false);
     void handle_text_batch(const std::string& utf8_text);
+    void handle_command(uint32_t cmd_id);
 
     int listen_fd_ = -1;
     int port_ = 0;
     uint64_t frame_rev_ = 1;
     bool quit_requested_ = false;
+    uint64_t last_click_ms_ = 0;
+    int last_click_x_ = -999;
+    int last_click_y_ = -999;
 };
 }

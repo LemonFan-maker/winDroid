@@ -1018,13 +1018,45 @@ NTSTATUS sys_NtContinue(TrapFrame& tf) {
     }
 
     for (int i = 0; i < 29; ++i) {
-        if (i == 18 && ctx->X[18] == 0) continue;
+        if (i == 18) continue; // teb, do not touch
         tf.x[i] = ctx->X[i];
     }
     tf.x[29] = ctx->Fp;
     tf.x[30] = ctx->Lr;
     tf.sp = ctx->Sp;
     tf.pc = ctx->Pc;
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtRaiseException(TrapFrame& tf) {
+    uint64_t exc_va = arg_at(tf, 0);
+    uint64_t ctx_va = arg_at(tf, 1);
+    bool first_chance = (arg_at(tf, 2) & 0xFFu) != 0;
+    uint64_t dispatcher = kernel_launch_config().ki_user_exception_dispatcher;
+
+    if (!first_chance || dispatcher == 0 || !is_mapped_va(exc_va) || !is_mapped_va(ctx_va)) {
+        uint32_t code = is_mapped_va(exc_va) ? *reinterpret_cast<const uint32_t*>(exc_va) : 0;
+        std::fprintf(stderr, "[ntkernel][EXC] Unhandled NtRaiseException code=0x%08x first=%d\n",
+            code, first_chance ? 1 : 0);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    const auto* src_ctx = reinterpret_cast<const ARM64_CONTEXT*>(ctx_va);
+    uint64_t base_sp = std::min(tf.sp, src_ctx->Sp);
+    uint64_t new_sp = (base_sp - 0x460ULL) & ~0xFULL;
+    auto* frame = reinterpret_cast<uint8_t*>(new_sp);
+    std::memset(frame, 0, 0x460);
+    std::memcpy(frame + 0x000, src_ctx, sizeof(ARM64_CONTEXT));
+    reinterpret_cast<ARM64_CONTEXT*>(frame)->X[18] = tf.x[18];
+
+    // CONTEXT_EX at +0x390: All, Legacy, XState chunks relative to +0x390
+    int32_t ctx_ex[6] = {-0x390, 0x3B0, -0x390, 0x390, 0x20, 0};
+    std::memcpy(frame + 0x390, ctx_ex, sizeof(ctx_ex));
+    std::memcpy(frame + 0x3B0, reinterpret_cast<const void*>(exc_va), 0x98);
+
+    tf.sp = new_sp;
+    tf.pc = dispatcher;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
@@ -1068,6 +1100,7 @@ REGISTER_NT_SYSCALL(NtSetInformationProcess, 0x001C, sys_NtSetInformationProcess
 REGISTER_NT_SYSCALL(NtQueryInformationThread, 0x0025, sys_NtQueryInformationThread);
 REGISTER_NT_SYSCALL(NtTerminateProcess, 0x002C, sys_NtTerminateProcess);
 REGISTER_NT_SYSCALL(NtContinue, 0x0043, sys_NtContinue);
+REGISTER_NT_SYSCALL(NtContinueEx, 0x00A5, sys_NtContinue);
 REGISTER_NT_SYSCALL(NtYieldExecution, 0x0046, sys_NtYieldExecution);
 REGISTER_NT_SYSCALL(NtResumeThread, 0x0052, sys_NtResumeThread);
 REGISTER_NT_SYSCALL(NtTerminateThread, 0x0053, sys_NtTerminateThread);
@@ -1078,6 +1111,7 @@ REGISTER_NT_SYSCALL(NtCreateUserProcess, 0x00CE, sys_NtCreateUserProcess);
 REGISTER_NT_SYSCALL(NtFlushInstructionCache, 0x00F1, sys_NtFlushInstructionCache);
 REGISTER_NT_SYSCALL(NtOpenThread, 0x0139, sys_NtOpenThread);
 REGISTER_NT_SYSCALL(NtRaiseHardError, 0x0169, sys_NtRaiseHardError);
+REGISTER_NT_SYSCALL(NtRaiseException, 0x0174, sys_NtRaiseException);
 REGISTER_NT_SYSCALL(NtSuspendThread, 0x01CF, sys_NtSuspendThread);
 REGISTER_NT_SYSCALL(NtTestAlert, 0x01D3, sys_NtTestAlert);
 }

@@ -563,16 +563,20 @@ NTSTATUS sys_NtGdiGetTextMetricsW(TrapFrame& tf) {
     ULONG cj = static_cast<ULONG>(arg_at(tf, 2));
     if (!buf || cj < 60) return 0;
     std::memset(buf, 0, cj);
-    int32_t tmHeight = 15;
-    int32_t tmAscent = 12;
+    int32_t tmHeight = 16;
+    int32_t tmAscent = 13;
     int32_t tmDescent = 3;
     int32_t tmInternalLead = 2;
     int32_t tmExternalLead = 0;
-    int32_t tmAveCharWidth = 7;
-    int32_t tmMaxCharWidth = 14;
+    int32_t tmAveCharWidth = 8;
+    int32_t tmMaxCharWidth = 16;
     int32_t tmWeight = 400;
     int32_t tmDigitizedX = 96;
     int32_t tmDigitizedY = 96;
+    uint16_t tmFirst = 0x0020;
+    uint16_t tmLast = 0xFFFF;
+    uint16_t tmDefault = 0x003F;
+    uint16_t tmBreak = 0x0020;
     std::memcpy(buf + 0, &tmHeight, 4);
     std::memcpy(buf + 4, &tmAscent, 4);
     std::memcpy(buf + 8, &tmDescent, 4);
@@ -583,6 +587,12 @@ NTSTATUS sys_NtGdiGetTextMetricsW(TrapFrame& tf) {
     std::memcpy(buf + 28, &tmWeight, 4);
     std::memcpy(buf + 36, &tmDigitizedX, 4);
     std::memcpy(buf + 40, &tmDigitizedY, 4);
+    std::memcpy(buf + 44, &tmFirst, 2);
+    std::memcpy(buf + 46, &tmLast, 2);
+    std::memcpy(buf + 48, &tmDefault, 2);
+    std::memcpy(buf + 50, &tmBreak, 2);
+    buf[55] = 0x25; // TMPF_TRUETYPE | TMPF_FIXED_PITCH | FF_SWISS
+    buf[56] = 0x86; // GB2312_CHARSET
     return 1;
 }
 
@@ -694,12 +704,24 @@ NTSTATUS sys_NtGdiPolyPatBlt(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetRealizationInfo(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t out_va = arg_at(tf, 1);
     if (out_va > 0x10000ULL) {
         auto* out = reinterpret_cast<uint32_t*>(out_va);
-        out[0] = 1;
-        out[1] = 1;
-        out[2] = 0;
+        uint32_t sz = out[0];
+        if (sz >= 16) {
+            out[1] = 3; // RI_TECH_SCALABLE | RI_TECH_BITMAP
+            out[2] = 1;
+            out[3] = (dc && dc->sel_font) ? static_cast<uint32_t>(dc->sel_font & 0xFFFFu) : 1u;
+            if (sz >= 24) {
+                out[4] = 1;
+                out[5] = 0;
+            }
+        } else {
+            out[0] = 1;
+            out[1] = 1;
+            out[2] = 0;
+        }
     }
     return 1;
 }
@@ -796,6 +818,108 @@ NTSTATUS sys_NtGdiGetTextFaceW(TrapFrame& tf) {
     return static_cast<NTSTATUS>(need);
 }
 
+NTSTATUS sys_NtGdiGetOutlineTextMetricsInternalW(TrapFrame& tf) {
+    ULONG cb = static_cast<ULONG>(arg_at(tf, 1));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    constexpr uint32_t kOtmBase = 232;
+    const char16_t fam[] = u"Segoe UI";
+    const char16_t face[] = u"Segoe UI";
+    const char16_t style[] = u"Regular";
+    const char16_t full[] = u"Segoe UI";
+    uint64_t off_fam = kOtmBase;
+    uint64_t off_face = off_fam + sizeof(fam);
+    uint64_t off_style = off_face + sizeof(face);
+    uint64_t off_full = off_style + sizeof(style);
+    uint32_t total = static_cast<uint32_t>(off_full + sizeof(full));
+    if (!buf || cb == 0) return total;
+
+    std::vector<uint8_t> tmp(total, 0);
+    std::memcpy(tmp.data() + 0, &total, 4);
+    int32_t tmHeight = 16, tmAscent = 13, tmDescent = 3, tmIntLead = 2;
+    int32_t tmAve = 8, tmMax = 16, tmWeight = 400, dpi = 96;
+    uint16_t fch = 0x20, lch = 0xFFFF, dch = 0x3F, bch = 0x20;
+    std::memcpy(tmp.data() + 4 + 0, &tmHeight, 4);
+    std::memcpy(tmp.data() + 4 + 4, &tmAscent, 4);
+    std::memcpy(tmp.data() + 4 + 8, &tmDescent, 4);
+    std::memcpy(tmp.data() + 4 + 12, &tmIntLead, 4);
+    std::memcpy(tmp.data() + 4 + 20, &tmAve, 4);
+    std::memcpy(tmp.data() + 4 + 24, &tmMax, 4);
+    std::memcpy(tmp.data() + 4 + 28, &tmWeight, 4);
+    std::memcpy(tmp.data() + 4 + 36, &dpi, 4);
+    std::memcpy(tmp.data() + 4 + 40, &dpi, 4);
+    std::memcpy(tmp.data() + 4 + 44, &fch, 2);
+    std::memcpy(tmp.data() + 4 + 46, &lch, 2);
+    std::memcpy(tmp.data() + 4 + 48, &dch, 2);
+    std::memcpy(tmp.data() + 4 + 50, &bch, 2);
+    tmp[4 + 55] = 0x25;
+    tmp[4 + 56] = 0x86;
+    uint32_t em_sq = 2048;
+    int32_t ascent = 13, descent = -3, cap_h = 11, x_h = 8;
+    int32_t box[4] = {0, -3, 16, 13};
+    int32_t under_sz = 1, under_pos = -2, strike_sz = 1, strike_pos = 5;
+    std::memcpy(tmp.data() + 0x60, &em_sq, 4);
+    std::memcpy(tmp.data() + 0x64, &ascent, 4);
+    std::memcpy(tmp.data() + 0x68, &descent, 4);
+    std::memcpy(tmp.data() + 0x70, &cap_h, 4);
+    std::memcpy(tmp.data() + 0x74, &x_h, 4);
+    std::memcpy(tmp.data() + 0x78, box, 16);
+    std::memcpy(tmp.data() + 0x88, &ascent, 4);
+    std::memcpy(tmp.data() + 0x8C, &descent, 4);
+    std::memcpy(tmp.data() + 0xB8, &strike_sz, 4);
+    std::memcpy(tmp.data() + 0xBC, &strike_pos, 4);
+    std::memcpy(tmp.data() + 0xC0, &under_sz, 4);
+    std::memcpy(tmp.data() + 0xC4, &under_pos, 4);
+    std::memcpy(tmp.data() + 0xC8, &off_fam, 8);
+    std::memcpy(tmp.data() + 0xD0, &off_face, 8);
+    std::memcpy(tmp.data() + 0xD8, &off_style, 8);
+    std::memcpy(tmp.data() + 0xE0, &off_full, 8);
+    std::memcpy(tmp.data() + off_fam, fam, sizeof(fam));
+    std::memcpy(tmp.data() + off_face, face, sizeof(face));
+    std::memcpy(tmp.data() + off_style, style, sizeof(style));
+    std::memcpy(tmp.data() + off_full, full, sizeof(full));
+    uint32_t copy_len = std::min<uint32_t>(cb, total);
+    std::memcpy(buf, tmp.data(), copy_len);
+    return copy_len;
+}
+NTSTATUS sys_NtGdiGetCharWidthInfo(TrapFrame& tf) {
+    auto* info = reinterpret_cast<int32_t*>(arg_at(tf, 1));
+    if (!info) return 0;
+    info[0] = 0;
+    info[1] = 0;
+    info[2] = 0;
+    return 1;
+}
+
+NTSTATUS sys_NtGdiGetCharABCWidthsW(TrapFrame& tf) {
+    uint32_t first = static_cast<uint32_t>(arg_at(tf, 1));
+    uint32_t count = static_cast<uint32_t>(arg_at(tf, 2));
+    const auto* chars = reinterpret_cast<const uint16_t*>(arg_at(tf, 3));
+    uint32_t flags = static_cast<uint32_t>(arg_at(tf, 4));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 5));
+    if (!buf || count == 0 || count > 65536) return 0;
+    bool is_int = (flags & 1u) != 0;
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    int px_h = 14;
+    if (dc && dc->sel_font) {
+        if (auto* f = Win32kState::instance().get_gdi_object(dc->sel_font)) {
+            if (f->font_height > 0) px_h = f->font_height;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t cp = chars ? chars[i] : (first + i);
+        int adv = (cp >= 0x1100u) ? px_h : std::max(4, px_h * 55 / 100);
+        if (is_int) {
+            int32_t abc[3] = {0, adv, 0};
+            std::memcpy(buf + i * 12, abc, 12);
+        } else {
+            float abcf[3] = {0.0f, static_cast<float>(adv), 0.0f};
+            std::memcpy(buf + i * 12, abcf, 12);
+        }
+    }
+    return 1;
+}
+NTSTATUS sys_NtGdiGetFontData(TrapFrame& /*tf*/) { return static_cast<NTSTATUS>(0xFFFFFFFFu); }
+NTSTATUS sys_NtGdiFontIsLinked(TrapFrame& /*tf*/) { return 0; }
 NTSTATUS sys_NtGdiQueryFontAssocInfo(TrapFrame& /*tf*/) { return 0; }
 
 NTSTATUS sys_NtGdiCreatePatternBrushInternal(TrapFrame& tf) {
@@ -1062,11 +1186,16 @@ REGISTER_NT_SYSCALL(NtGdiComputeXformCoefficients, 0x1083, sys_NtGdiComputeXform
 REGISTER_NT_SYSCALL(NtGdiGetDCforBitmap, 0x1093, sys_NtGdiGetDCforBitmap);
 REGISTER_NT_SYSCALL(NtGdiSetBrushOrg, 0x109F, sys_NtGdiSetBrushOrg);
 REGISTER_NT_SYSCALL(NtGdiCreatePatternBrushInternal, 0x10A3, sys_NtGdiCreatePatternBrushInternal);
+REGISTER_NT_SYSCALL(NtGdiGetOutlineTextMetricsInternalW, 0x10A5, sys_NtGdiGetOutlineTextMetricsInternalW);
+REGISTER_NT_SYSCALL(NtGdiGetCharWidthInfo, 0x10BA, sys_NtGdiGetCharWidthInfo);
+REGISTER_NT_SYSCALL(NtGdiGetFontData, 0x10C4, sys_NtGdiGetFontData);
 REGISTER_NT_SYSCALL(NtGdiOpenDCW, 0x10C7, sys_NtGdiOpenDCW);
 REGISTER_NT_SYSCALL(NtGdiQueryFontAssocInfo, 0x10E2, sys_NtGdiQueryFontAssocInfo);
 REGISTER_NT_SYSCALL(NtGdiSetBoundsRect, 0x10E8, sys_NtGdiSetBoundsRect);
 REGISTER_NT_SYSCALL(NtGdiEnumFonts, 0x129A, sys_NtGdiEnumFonts);
+REGISTER_NT_SYSCALL(NtGdiFontIsLinked, 0x12A7, sys_NtGdiFontIsLinked);
 REGISTER_NT_SYSCALL(NtGdiGetBoundsRect, 0x12AC, sys_NtGdiGetBoundsRect);
+REGISTER_NT_SYSCALL(NtGdiGetCharABCWidthsW, 0x12B2, sys_NtGdiGetCharABCWidthsW);
 REGISTER_NT_SYSCALL(NtGdiGetDCDpiScaleValue, 0x12B7, sys_NtGdiGetDCDpiScaleValue);
 REGISTER_NT_SYSCALL(NtGdiInit, 0x1200, sys_NtGdiInit);
 REGISTER_NT_SYSCALL(NtGdiInit2, 0x1201, sys_NtGdiInit2);

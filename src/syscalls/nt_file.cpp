@@ -975,6 +975,20 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtQuerySecurityObject(TrapFrame& tf) {
+    auto* sd = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    ULONG len = static_cast<ULONG>(arg_at(tf, 3));
+    auto* len_needed = reinterpret_cast<ULONG*>(arg_at(tf, 4));
+    constexpr ULONG kSdSize = 20;
+    if (len_needed) *len_needed = kSdSize;
+    if (!sd || len < kSdSize) return STATUS_BUFFER_TOO_SMALL;
+    std::memset(sd, 0, kSdSize);
+    sd[0] = 1;
+    uint16_t ctrl = 0x8004u; // SE_SELF_RELATIVE | SE_DACL_PRESENT
+    std::memcpy(sd + 2, &ctrl, 2);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS sys_NtClose(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     return ObjectManager::instance().close(h) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
@@ -993,6 +1007,7 @@ REGISTER_NT_SYSCALL(NtQueryVolumeInformationFile, 0x0049, sys_NtQueryVolumeInfor
 REGISTER_NT_SYSCALL(NtCreateFile, 0x0055, sys_NtCreateFile);
 REGISTER_NT_SYSCALL(NtQueryFullAttributesFile, 0x00E4, sys_NtQueryFullAttributesFile);
 REGISTER_NT_SYSCALL(NtQueryDirectoryFileEx, 0x0158, sys_NtQueryDirectoryFileEx);
+REGISTER_NT_SYSCALL(NtQuerySecurityObject, 0x0168, sys_NtQuerySecurityObject);
 }
 
 void link_syscalls_file() {}

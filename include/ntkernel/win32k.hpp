@@ -82,6 +82,14 @@ struct Win32ListViewColumn {
     int32_t width = 140;
 };
 
+struct Win32Timer {
+    uint64_t hwnd = 0;
+    uint64_t id = 0;
+    uint32_t elapse_ms = 50;
+    uint64_t proc = 0;
+    uint64_t next_fire_ms = 0;
+};
+
 struct Win32Msg {
     uint64_t hwnd = 0;
     uint32_t message = 0;
@@ -192,6 +200,7 @@ public:
     uint64_t create_window(const Win32Window& spec, uint64_t pti);
     bool destroy_window(uint64_t hwnd);
     Win32Window* get_window(uint64_t hwnd);
+    void sync_window_rects(uint64_t hwnd);
     const std::vector<uint64_t>& window_order() const { return window_order_; }
     bool has_visible_windows() const;
 
@@ -209,6 +218,25 @@ public:
 
     uint64_t focused_hwnd() const { return focused_hwnd_; }
     void set_focus(uint64_t hwnd) { focused_hwnd_ = hwnd; }
+    uint64_t capture_hwnd() const { return capture_hwnd_; }
+    uint64_t set_capture(uint64_t hwnd) { uint64_t prev = capture_hwnd_; capture_hwnd_ = hwnd; return prev; }
+
+    void set_cursor_pos(int32_t x, int32_t y) { cursor_x_ = x; cursor_y_ = y; }
+    int32_t cursor_x() const { return cursor_x_; }
+    int32_t cursor_y() const { return cursor_y_; }
+
+    void set_key_down(int vk, bool down) {
+        if (vk >= 0 && vk < 256) key_state_[vk] = down ? 0x80u : 0x00u;
+    }
+    bool is_key_down(int vk) const {
+        return (vk >= 0 && vk < 256) ? ((key_state_[vk] & 0x80u) != 0) : false;
+    }
+
+    uint64_t hit_test_child(uint64_t top_hwnd, int client_x, int client_y, int& out_rx, int& out_ry);
+    void post_click_to_window(uint64_t top_hwnd, int client_x, int client_y, bool dblclick);
+    void post_wheel_to_window(uint64_t top_hwnd, int client_x, int client_y, int screen_x, int screen_y, int dy);
+    void post_utf8_chars(uint64_t target_hwnd, const std::string& utf8);
+    uint64_t find_key_target(uint64_t fallback_top);
 
     Win32MenuPopupState& menu_popup() { return menu_popup_; }
     const Win32MenuPopupState& menu_popup() const { return menu_popup_; }
@@ -223,9 +251,14 @@ public:
     uint64_t convert_clipboard_mem(const uint8_t* data, size_t len);
     const std::vector<uint8_t>* find_clipboard_mem(uint64_t handle) const;
 
+    uint64_t set_timer(uint64_t hwnd, uint64_t id, uint32_t elapse_ms, uint64_t proc);
+    bool kill_timer(uint64_t hwnd, uint64_t id);
+    bool pop_due_timer(Win32Msg& out_msg);
+
     void post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam);
     void post_quit(uint64_t exit_code);
     bool pop_message(Win32Msg& out_msg, bool remove);
+    bool peek_next_is_char(uint64_t hwnd) const;
     bool has_queued_messages() const;
     bool quit_posted() const { return quit_posted_; }
     uint64_t quit_code() const { return quit_code_; }
@@ -298,6 +331,10 @@ private:
     uint64_t sys_color_brushes_[31] = {0};
 
     uint64_t focused_hwnd_ = 0;
+    uint64_t capture_hwnd_ = 0;
+    int32_t cursor_x_ = 640;
+    int32_t cursor_y_ = 360;
+    uint8_t key_state_[256] = {0};
     Win32MenuPopupState menu_popup_{};
     Win32CaretState caret_{};
     bool clipboard_open_ = false;
@@ -307,6 +344,8 @@ private:
 
     mutable std::mutex msg_mu_;
     std::deque<Win32Msg> msg_queue_;
+    std::vector<Win32Timer> timers_;
+    uint64_t next_timer_id_ = 1000;
     bool quit_posted_ = false;
     uint64_t quit_code_ = 0;
 

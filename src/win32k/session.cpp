@@ -1,4 +1,5 @@
 #include "ntkernel/session.hpp"
+#include "ntkernel/regf.hpp"
 #include "ntkernel/remote_display.hpp"
 #include "ntkernel/win32k.hpp"
 
@@ -200,6 +201,7 @@ bool SessionClient::connect(const std::string& sock_path) {
     client_id_ = static_cast<uint32_t>(reply.p0);
     std::fprintf(stderr, "[ntkernel][SESSION] Connected to '%s' as client_id=%u\n",
         sock_path_.c_str(), client_id_);
+    reg_pull_initial();
     return true;
 }
 
@@ -218,7 +220,9 @@ void SessionClient::disconnect() {
 
 bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
     const void* payload, uint32_t payload_len, int send_fd,
-    SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload) {
+    SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload,
+    int* out_recv_fd) {
+    if (out_recv_fd) *out_recv_fd = -1;
     if (fd_ < 0) return false;
     uint32_t seq = next_seq_++;
     if (seq == 0) seq = next_seq_++;
@@ -246,12 +250,17 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
             disconnect();
             return false;
         }
-        if (in_fd >= 0) ::close(in_fd);
         if (in_hdr.op == static_cast<uint32_t>(SessionOp::Reply) && in_hdr.seq == seq) {
             reply_hdr = in_hdr;
             reply_payload = std::move(in_pay);
+            if (out_recv_fd) {
+                *out_recv_fd = in_fd;
+            } else if (in_fd >= 0) {
+                ::close(in_fd);
+            }
             return true;
         }
+        if (in_fd >= 0) ::close(in_fd);
         async_q_.emplace_back(in_hdr, std::move(in_pay));
     }
 }
@@ -402,6 +411,158 @@ uint64_t SessionClient::get_foreground() {
     return reply.p0;
 }
 
+bool SessionClient::sync_create(uint32_t kind, const std::string& name, bool flag,
+    int32_t init_val, int32_t max_val, bool open_if,
+    uint64_t& out_id, uint32_t& out_status) {
+    out_id = 0;
+    out_status = 0xC0000001u;
+    if (fd_ < 0 || name.empty()) return false;
+    std::vector<uint8_t> pay(16 + name.size());
+    uint32_t meta[4] = {
+        kind,
+        (flag ? 1u : 0u) | (open_if ? 2u : 0u),
+        static_cast<uint32_t>(init_val),
+        static_cast<uint32_t>(max_val),
+    };
+    std::memcpy(pay.data(), meta, 16);
+    std::memcpy(pay.data() + 16, name.data(), name.size());
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::SyncCreate, 0, 0, pay.data(), static_cast<uint32_t>(pay.size()), -1, reply, rpay)) {
+        return false;
+    }
+    out_id = reply.p0;
+    out_status = static_cast<uint32_t>(reply.p1);
+    return true;
+}
+
+bool SessionClient::sync_open(uint32_t kind, const std::string& name, uint64_t& out_id) {
+    out_id = 0;
+    if (fd_ < 0 || name.empty()) return false;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::SyncOpen, kind, 0, name.data(), static_cast<uint32_t>(name.size()), -1, reply, rpay)) {
+        return false;
+    }
+    out_id = reply.p0;
+    return out_id != 0;
+}
+
+bool SessionClient::sync_signal(uint64_t obj_id, uint32_t op, int32_t count, int32_t& out_prev) {
+    out_prev = 0;
+    if (fd_ < 0 || obj_id == 0) return false;
+    uint64_t p1 = (static_cast<uint64_t>(op) << 32) | static_cast<uint32_t>(count);
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::SyncSignal, obj_id, p1, nullptr, 0, -1, reply, rpay)) return false;
+    out_prev = static_cast<int32_t>(reply.p1);
+    return reply.p0 != 0;
+}
+
+bool SessionClient::sync_try_acquire(uint64_t obj_id) {
+    if (fd_ < 0 || obj_id == 0) return false;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::SyncWait, obj_id, 0, nullptr, 0, -1, reply, rpay)) return false;
+    return reply.p0 != 0;
+}
+
+bool SessionClient::section_create(const std::string& name, uint64_t size, int memfd, bool open_if,
+    int& out_fd, uint64_t& out_size, uint32_t& out_status) {
+    out_fd = -1;
+    out_size = 0;
+    out_status = 0xC0000001u;
+    if (fd_ < 0 || name.empty() || memfd < 0) return false;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::SectionCreate, size, open_if ? 1u : 0u,
+        name.data(), static_cast<uint32_t>(name.size()), memfd, reply, rpay, &out_fd)) {
+        return false;
+    }
+    out_size = reply.p0;
+    out_status = static_cast<uint32_t>(reply.p1);
+    return true;
+}
+
+bool SessionClient::section_open(const std::string& name, int& out_fd, uint64_t& out_size) {
+    out_fd = -1;
+    out_size = 0;
+    if (fd_ < 0 || name.empty()) return false;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::SectionOpen, 0, 0,
+        name.data(), static_cast<uint32_t>(name.size()), -1, reply, rpay, &out_fd)) {
+        return false;
+    }
+    out_size = reply.p0;
+    return out_fd >= 0;
+}
+
+static void encode_reg_entry(std::vector<uint8_t>& out, uint32_t op,
+    const std::string& path, const std::string& val_name,
+    uint32_t val_type, const uint8_t* data, size_t data_len) {
+    uint32_t plen = static_cast<uint32_t>(path.size());
+    uint32_t vlen = static_cast<uint32_t>(val_name.size());
+    uint32_t dlen = static_cast<uint32_t>(data_len);
+    size_t base = out.size();
+    out.resize(base + 20 + plen + vlen + dlen);
+    uint8_t* p = out.data() + base;
+    std::memcpy(p + 0, &op, 4);
+    std::memcpy(p + 4, &val_type, 4);
+    std::memcpy(p + 8, &plen, 4);
+    std::memcpy(p + 12, &vlen, 4);
+    std::memcpy(p + 16, &dlen, 4);
+    if (plen) std::memcpy(p + 20, path.data(), plen);
+    if (vlen) std::memcpy(p + 20 + plen, val_name.data(), vlen);
+    if (dlen && data) std::memcpy(p + 20 + plen + vlen, data, dlen);
+}
+
+static bool decode_reg_entry(const uint8_t* buf, size_t len, size_t& off,
+    uint32_t& op, std::string& path, std::string& val_name,
+    uint32_t& val_type, std::vector<uint8_t>& data) {
+    if (off + 20 > len) return false;
+    uint32_t plen = 0, vlen = 0, dlen = 0;
+    std::memcpy(&op, buf + off + 0, 4);
+    std::memcpy(&val_type, buf + off + 4, 4);
+    std::memcpy(&plen, buf + off + 8, 4);
+    std::memcpy(&vlen, buf + off + 12, 4);
+    std::memcpy(&dlen, buf + off + 16, 4);
+    off += 20;
+    if (off + plen + vlen + dlen > len) return false;
+    path.assign(reinterpret_cast<const char*>(buf + off), plen);
+    off += plen;
+    val_name.assign(reinterpret_cast<const char*>(buf + off), vlen);
+    off += vlen;
+    data.assign(buf + off, buf + off + dlen);
+    off += dlen;
+    return true;
+}
+
+void SessionClient::reg_mutate(uint32_t op, const std::string& path, const std::string& val_name,
+    uint32_t val_type, const uint8_t* data, size_t data_len) {
+    if (fd_ < 0 || path.empty()) return;
+    std::vector<uint8_t> pay;
+    encode_reg_entry(pay, op, path, val_name, val_type, data, data_len);
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    rpc(SessionOp::RegMutate, op, 0, pay.data(), static_cast<uint32_t>(pay.size()), -1, reply, rpay);
+}
+
+void SessionClient::reg_pull_initial() {
+    if (fd_ < 0) return;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::RegPull, 0, 0, nullptr, 0, -1, reply, rpay)) return;
+    size_t off = 0;
+    while (off < rpay.size()) {
+        uint32_t op = 0, vtype = 0;
+        std::string path, vname;
+        std::vector<uint8_t> data;
+        if (!decode_reg_entry(rpay.data(), rpay.size(), off, op, path, vname, vtype, data)) break;
+        RegistryManager::instance().apply_session_mutation(op, path, vname, vtype, data.data(), data.size());
+    }
+}
+
 void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload) {
     auto op = static_cast<SessionOp>(hdr.op);
     if (op == SessionOp::EvQuit) {
@@ -416,6 +577,16 @@ void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vect
         Win32kState::instance().post_message(hdr.p0, static_cast<uint32_t>(hdr.p1), wp, lp);
         return;
     }
+    if (op == SessionOp::EvRegSync && !payload.empty()) {
+        size_t off = 0;
+        uint32_t rop = 0, vtype = 0;
+        std::string path, vname;
+        std::vector<uint8_t> data;
+        if (decode_reg_entry(payload.data(), payload.size(), off, rop, path, vname, vtype, data)) {
+            RegistryManager::instance().apply_session_mutation(rop, path, vname, vtype, data.data(), data.size());
+        }
+        return;
+    }
     if (op == SessionOp::EvInput && payload.size() >= 16) {
         int32_t vals[4] = {0, 0, 0, 0};
         std::memcpy(vals, payload.data(), 16);
@@ -426,7 +597,7 @@ void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vect
         auto kind = static_cast<SessionInputKind>(hdr.p1);
         auto& w32 = Win32kState::instance();
         uint64_t target_hwnd = hdr.p0;
-        if (kind == SessionInputKind::Click) {
+        if (kind == SessionInputKind::Click || kind == SessionInputKind::DblClick) {
             if (auto* win = w32.get_window(target_hwnd)) {
                 int lx = vals[0];
                 int ly = vals[1];
@@ -440,28 +611,40 @@ void SessionClient::handle_async_event(const SessionMsgHdr& hdr, const std::vect
                 }
                 int cy = ly - title_h - menu_h;
                 if (cy >= 0) {
-                    uint64_t lp = (static_cast<uint64_t>(static_cast<uint16_t>(cy)) << 16) |
-                        static_cast<uint16_t>(lx);
-                    w32.post_message(target_hwnd, 0x0201u, 1, lp);
-                    w32.post_message(target_hwnd, 0x0202u, 0, lp);
+                    w32.post_click_to_window(target_hwnd, lx, cy, kind == SessionInputKind::DblClick);
                 }
             }
         } else if (kind == SessionInputKind::Key) {
             int vk = vals[0];
             uint32_t ch = static_cast<uint32_t>(vals[1]);
-            uint64_t dst = w32.focused_hwnd() ? w32.focused_hwnd() : target_hwnd;
-            if (vk != 0) w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
-            if (ch != 0) w32.post_message(dst, 0x0102u, ch, 1);
-            if (vk != 0) w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
-        } else if (kind == SessionInputKind::Text) {
-            uint64_t dst = w32.focused_hwnd() ? w32.focused_hwnd() : target_hwnd;
-            for (unsigned char c : txt) {
-                w32.post_message(dst, 0x0102u, c, 1);
+            bool ctrl = (vals[2] != 0);
+            uint64_t dst = w32.find_key_target(target_hwnd);
+            if (dst == 0) return;
+            if (ctrl && vk > 0) {
+                w32.post_message(dst, 0x0100u, 0x11, 1);
+                w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+                w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
+                w32.post_message(dst, 0x0101u, 0x11, 0xC0000001ULL);
+            } else {
+                if (vk > 0) w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+                if (ch >= 0x20u && ch <= 0xFFFFu) w32.post_message(dst, 0x0102u, ch, 1);
+                if (vk > 0) w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
             }
+        } else if (kind == SessionInputKind::Text) {
+            uint64_t dst = w32.find_key_target(target_hwnd);
+            w32.post_utf8_chars(dst, txt);
         } else if (kind == SessionInputKind::Wheel) {
-            int dy = vals[2];
-            int16_t delta = (dy > 0) ? -120 : 120;
-            w32.post_message(target_hwnd, 0x020Au, static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16, 0);
+            if (auto* win = w32.get_window(target_hwnd)) {
+                bool has_caption = (win->style & 0x00C00000u) == 0x00C00000u;
+                const auto* menu = (win->hmenu != 0) ? w32.get_menu(win->hmenu) : nullptr;
+                int off_y = (has_caption ? 34 : 0) + ((menu && !menu->items.empty()) ? 28 : 0);
+                int cy = std::max(0, vals[1] - off_y);
+                w32.post_wheel_to_window(target_hwnd, vals[0], cy, win->x + vals[0], win->y + vals[1], vals[2]);
+            }
+        } else if (kind == SessionInputKind::Command) {
+            if (vals[0] != 0) {
+                w32.post_message(target_hwnd, 0x0111u, static_cast<uint32_t>(vals[0]), 0);
+            }
         }
     }
 }
@@ -650,6 +833,36 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         return;
     }
 
+    if (op == SessionOp::SectionCreate) {
+        std::string key = lower_ascii(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
+        bool open_if = (hdr.p1 != 0);
+        auto it = sections_by_name_.find(key);
+        if (it != sections_by_name_.end()) {
+            if (recv_fd >= 0) ::close(recv_fd);
+            if (open_if) {
+                rep.p0 = it->second.size;
+                rep.p1 = 0x40000000u; // STATUS_OBJECT_NAME_EXISTS
+                send_msg(cli.fd, rep, nullptr, 0, it->second.fd);
+            } else {
+                rep.p0 = 0;
+                rep.p1 = 0xC0000035u; // STATUS_OBJECT_NAME_COLLISION
+                send_msg(cli.fd, rep, nullptr, 0);
+            }
+            return;
+        }
+        if (recv_fd < 0 || key.empty()) {
+            if (recv_fd >= 0) ::close(recv_fd);
+            rep.p1 = 0xC000000Du;
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        sections_by_name_[key] = SharedSectionObj{recv_fd, hdr.p0};
+        rep.p0 = hdr.p0;
+        rep.p1 = 0;
+        send_msg(cli.fd, rep, nullptr, 0, recv_fd);
+        return;
+    }
+
     if (recv_fd >= 0) ::close(recv_fd);
 
     if (op == SessionOp::SurfaceDestroy) {
@@ -755,6 +968,157 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         return;
     }
 
+    if (op == SessionOp::SectionOpen) {
+        std::string key = lower_ascii(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
+        auto it = sections_by_name_.find(key);
+        if (it != sections_by_name_.end() && it->second.fd >= 0) {
+            rep.p0 = it->second.size;
+            send_msg(cli.fd, rep, nullptr, 0, it->second.fd);
+        } else {
+            rep.p0 = 0;
+            send_msg(cli.fd, rep, nullptr, 0);
+        }
+        return;
+    }
+
+    if (op == SessionOp::SyncCreate && payload.size() > 16) {
+        uint32_t meta[4] = {};
+        std::memcpy(meta, payload.data(), 16);
+        uint32_t kind = meta[0];
+        bool flag = (meta[1] & 1u) != 0;
+        bool open_if = (meta[1] & 2u) != 0;
+        int32_t init_val = static_cast<int32_t>(meta[2]);
+        int32_t max_val = static_cast<int32_t>(meta[3]);
+        std::string key = lower_ascii(std::string(
+            reinterpret_cast<const char*>(payload.data() + 16), payload.size() - 16));
+        auto it = sync_by_name_.find(key);
+        if (it != sync_by_name_.end()) {
+            auto oit = sync_objs_.find(it->second);
+            if (oit != sync_objs_.end() && oit->second.kind == kind && open_if) {
+                rep.p0 = oit->first;
+                rep.p1 = 0x40000000u;
+            } else {
+                rep.p0 = 0;
+                rep.p1 = 0xC0000035u;
+            }
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        uint64_t oid = next_sync_id_++;
+        SharedSyncObj obj{};
+        obj.id = oid;
+        obj.kind = kind;
+        if (kind == 1) {
+            obj.manual_reset = flag;
+            obj.signaled = (init_val != 0);
+        } else if (kind == 2) {
+            obj.signaled = !flag;
+            obj.owner_cid = flag ? cli.client_id : 0;
+        } else if (kind == 3) {
+            obj.count = init_val;
+            obj.max_count = std::max(1, max_val);
+        }
+        sync_objs_[oid] = obj;
+        sync_by_name_[key] = oid;
+        rep.p0 = oid;
+        rep.p1 = 0;
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::SyncOpen) {
+        uint32_t kind = static_cast<uint32_t>(hdr.p0);
+        std::string key = lower_ascii(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
+        auto it = sync_by_name_.find(key);
+        if (it != sync_by_name_.end()) {
+            auto oit = sync_objs_.find(it->second);
+            if (oit != sync_objs_.end() && oit->second.kind == kind) {
+                rep.p0 = oit->first;
+            }
+        }
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::SyncSignal) {
+        auto it = sync_objs_.find(hdr.p0);
+        uint32_t sop = static_cast<uint32_t>(hdr.p1 >> 32);
+        int32_t cnt = static_cast<int32_t>(hdr.p1 & 0xFFFFFFFFu);
+        if (it != sync_objs_.end()) {
+            auto& o = it->second;
+            rep.p0 = 1;
+            if (o.kind == 1 && sop == 1) {
+                rep.p1 = o.signaled ? 1 : 0;
+                o.signaled = true;
+            } else if (o.kind == 1 && sop == 2) {
+                rep.p1 = o.signaled ? 1 : 0;
+                o.signaled = false;
+            } else if (o.kind == 2 && sop == 3) {
+                rep.p1 = o.signaled ? 1 : 0;
+                o.signaled = true;
+                o.owner_cid = 0;
+            } else if (o.kind == 3 && sop == 4) {
+                rep.p1 = static_cast<uint64_t>(o.count);
+                o.count = std::min(o.max_count, o.count + std::max(0, cnt));
+            }
+        }
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::SyncWait) {
+        auto it = sync_objs_.find(hdr.p0);
+        if (it != sync_objs_.end()) {
+            auto& o = it->second;
+            if (o.kind == 1 && o.signaled) {
+                if (!o.manual_reset) o.signaled = false;
+                rep.p0 = 1;
+            } else if (o.kind == 2 && (o.signaled || o.owner_cid == cli.client_id)) {
+                o.signaled = false;
+                o.owner_cid = cli.client_id;
+                rep.p0 = 1;
+            } else if (o.kind == 3 && o.count > 0) {
+                --o.count;
+                rep.p0 = 1;
+            }
+        }
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::RegMutate && !payload.empty()) {
+        size_t off = 0;
+        RegLogEntry ent{};
+        if (decode_reg_entry(payload.data(), payload.size(), off,
+            ent.op, ent.path, ent.val_name, ent.val_type, ent.data)) {
+            reg_log_.push_back(std::move(ent));
+            SessionMsgHdr ev{};
+            ev.magic = kSessionMagic;
+            ev.op = static_cast<uint32_t>(SessionOp::EvRegSync);
+            ev.seq = 0;
+            ev.payload_len = static_cast<uint32_t>(payload.size());
+            for (auto& [cid, other] : clients_) {
+                if (cid != cli.client_id && other.fd >= 0) {
+                    send_msg(other.fd, ev, payload.data(), ev.payload_len);
+                }
+            }
+            rep.p0 = reg_log_.size();
+        }
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::RegPull) {
+        std::vector<uint8_t> blob;
+        for (const auto& e : reg_log_) {
+            encode_reg_entry(blob, e.op, e.path, e.val_name, e.val_type, e.data.data(), e.data.size());
+        }
+        rep.p0 = reg_log_.size();
+        rep.payload_len = static_cast<uint32_t>(blob.size());
+        send_msg(cli.fd, rep, blob.empty() ? nullptr : blob.data(), rep.payload_len);
+        return;
+    }
+
     send_msg(cli.fd, rep, nullptr, 0);
 }
 
@@ -814,7 +1178,7 @@ void SessionServer::handle_http_input(SessionInputKind kind, int a, int b, int c
 
     uint64_t target_hwnd = focused_hwnd_;
     int p0 = a, p1 = b, p2 = c, p3 = d;
-    if (kind == SessionInputKind::Click || kind == SessionInputKind::Wheel) {
+    if (kind == SessionInputKind::Click || kind == SessionInputKind::DblClick || kind == SessionInputKind::Wheel) {
         auto* s = hit_test(a, b);
         if (!s) return;
         raise_window(s->hwnd);

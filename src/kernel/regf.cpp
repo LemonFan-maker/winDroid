@@ -1,4 +1,5 @@
 #include "ntkernel/regf.hpp"
+#include "ntkernel/session.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -539,7 +540,7 @@ bool RegistryManager::create_key_ex(const std::string& parent_path,
     uint32_t& out_hive_id,
     uint32_t& out_cell,
     uint32_t& out_disposition) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     ensure_seed_unlocked();
 
     std::string base_raw = parent_path;
@@ -571,12 +572,17 @@ bool RegistryManager::create_key_ex(const std::string& parent_path,
     out_hive_id = in_hive ? hid : 0xFFF0u;
     out_cell = in_hive ? cell : 0;
     out_disposition = existed ? 2u : 1u;
+    bool notify = (!existed && SessionClient::instance().is_connected());
+    lk.unlock();
+    if (notify) {
+        SessionClient::instance().reg_mutate(1, raw_combined, "", 0, nullptr, 0);
+    }
     return true;
 }
 
 bool RegistryManager::delete_key(const std::string& full_path) {
     if (full_path.empty()) return false;
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     ensure_seed_unlocked();
     std::string norm = normalize_reg_path("", full_path);
 
@@ -599,6 +605,11 @@ bool RegistryManager::delete_key(const std::string& full_path) {
                 pit->second.child_order.end());
         }
     }
+    bool notify = SessionClient::instance().is_connected();
+    lk.unlock();
+    if (notify) {
+        SessionClient::instance().reg_mutate(2, norm, "", 0, nullptr, 0);
+    }
     return true;
 }
 
@@ -608,7 +619,7 @@ bool RegistryManager::set_value(const std::string& full_path,
     const uint8_t* data,
     size_t data_len) {
     if (full_path.empty()) return false;
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     ensure_seed_unlocked();
     std::string norm = normalize_reg_path("", full_path);
     ensure_overlay_chain_unlocked(full_path, norm);
@@ -626,6 +637,11 @@ bool RegistryManager::set_value(const std::string& full_path,
         rv.data.assign(data, data + data_len);
     }
     node.values[vlow] = std::move(rv);
+    bool notify = SessionClient::instance().is_connected();
+    lk.unlock();
+    if (notify) {
+        SessionClient::instance().reg_mutate(3, full_path, value_name, type, data, data_len);
+    }
     return true;
 }
 
@@ -633,7 +649,7 @@ bool RegistryManager::delete_value(const std::string& full_path,
     uint32_t hive_id,
     uint32_t key_cell,
     const std::string& value_name) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     ensure_seed_unlocked();
     std::string norm = normalize_reg_path("", full_path);
     std::string vlow = lower_ascii(value_name);
@@ -667,7 +683,69 @@ bool RegistryManager::delete_value(const std::string& full_path,
             }
         }
     }
+    bool notify = ((had_overlay || had_hive) && SessionClient::instance().is_connected());
+    lk.unlock();
+    if (notify) {
+        SessionClient::instance().reg_mutate(4, norm, value_name, 0, nullptr, 0);
+    }
     return had_overlay || had_hive;
+}
+
+void RegistryManager::apply_session_mutation(uint32_t op,
+    const std::string& full_path,
+    const std::string& val_name,
+    uint32_t val_type,
+    const uint8_t* data,
+    size_t data_len) {
+    if (full_path.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    std::string norm = normalize_reg_path("", full_path);
+    if (norm.empty()) return;
+    if (op == 1) {
+        ensure_overlay_chain_unlocked(full_path, norm);
+    } else if (op == 2) {
+        auto& node = overlay_[norm];
+        node.exists = false;
+        node.deleted = true;
+        node.values.clear();
+        node.value_order.clear();
+        auto slash = norm.find_last_of('\\');
+        if (slash != std::string::npos && slash > 0) {
+            std::string parent = norm.substr(0, slash);
+            std::string leaf = norm.substr(slash + 1);
+            auto pit = overlay_.find(parent);
+            if (pit != overlay_.end()) {
+                pit->second.child_set.erase(leaf);
+                pit->second.child_order.erase(
+                    std::remove_if(pit->second.child_order.begin(), pit->second.child_order.end(),
+                        [&](const std::string& c) { return lower_ascii(c) == leaf; }),
+                    pit->second.child_order.end());
+            }
+        }
+    } else if (op == 3) {
+        ensure_overlay_chain_unlocked(full_path, norm);
+        auto& node = overlay_[norm];
+        std::string vlow = lower_ascii(val_name);
+        node.deleted_values.erase(vlow);
+        if (node.values.find(vlow) == node.values.end()) {
+            node.value_order.push_back(vlow);
+        }
+        RegistryValue rv{};
+        rv.name = val_name;
+        rv.type = val_type;
+        if (data && data_len > 0) rv.data.assign(data, data + data_len);
+        node.values[vlow] = std::move(rv);
+    } else if (op == 4) {
+        ensure_overlay_chain_unlocked(full_path, norm);
+        auto& node = overlay_[norm];
+        std::string vlow = lower_ascii(val_name);
+        node.values.erase(vlow);
+        node.value_order.erase(
+            std::remove(node.value_order.begin(), node.value_order.end(), vlow),
+            node.value_order.end());
+        node.deleted_values.insert(vlow);
+    }
 }
 
 bool RegistryManager::open_key(uint32_t parent_hive_id,

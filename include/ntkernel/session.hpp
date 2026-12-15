@@ -20,10 +20,19 @@ enum class SessionOp : uint32_t {
     ClipboardSet = 8,
     ClipboardGet = 9,
     GetForeground = 10,
+    SyncCreate = 11,
+    SyncOpen = 12,
+    SyncSignal = 13,
+    SyncWait = 14,
+    SectionCreate = 15,
+    SectionOpen = 16,
+    RegMutate = 17,
+    RegPull = 18,
     Reply = 50,
     EvPostMsg = 100,
     EvInput = 101,
     EvQuit = 102,
+    EvRegSync = 103,
 };
 
 enum class SessionInputKind : uint32_t {
@@ -33,6 +42,8 @@ enum class SessionInputKind : uint32_t {
     Text = 4,
     Wheel = 5,
     Hover = 6,
+    DblClick = 7,
+    Command = 8,
 };
 
 struct SessionMsgHdr {
@@ -89,6 +100,20 @@ public:
     bool get_clipboard(uint32_t fmt, std::vector<uint8_t>& out);
     uint64_t get_foreground();
 
+    bool sync_create(uint32_t kind, const std::string& name, bool flag,
+        int32_t init_val, int32_t max_val, bool open_if,
+        uint64_t& out_id, uint32_t& out_status);
+    bool sync_open(uint32_t kind, const std::string& name, uint64_t& out_id);
+    bool sync_signal(uint64_t obj_id, uint32_t op, int32_t count, int32_t& out_prev);
+    bool sync_try_acquire(uint64_t obj_id);
+
+    bool section_create(const std::string& name, uint64_t size, int memfd, bool open_if,
+        int& out_fd, uint64_t& out_size, uint32_t& out_status);
+    bool section_open(const std::string& name, int& out_fd, uint64_t& out_size);
+
+    void reg_mutate(uint32_t op, const std::string& path, const std::string& val_name,
+        uint32_t val_type, const uint8_t* data, size_t data_len);
+
     void pump_once(int timeout_ms);
 
 private:
@@ -110,7 +135,9 @@ private:
 
     bool rpc(SessionOp op, uint64_t p0, uint64_t p1,
         const void* payload, uint32_t payload_len, int send_fd,
-        SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload);
+        SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload,
+        int* out_recv_fd = nullptr);
+    void reg_pull_initial();
     void handle_async_event(const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload);
     void dispatch_pending_events();
 
@@ -168,6 +195,29 @@ private:
         std::string title;
     };
 
+    struct SharedSyncObj {
+        uint64_t id = 0;
+        uint32_t kind = 0;
+        bool manual_reset = false;
+        bool signaled = false;
+        int32_t count = 0;
+        int32_t max_count = 1;
+        uint32_t owner_cid = 0;
+    };
+
+    struct SharedSectionObj {
+        int fd = -1;
+        uint64_t size = 0;
+    };
+
+    struct RegLogEntry {
+        uint32_t op = 0;
+        std::string path;
+        std::string val_name;
+        uint32_t val_type = 0;
+        std::vector<uint8_t> data;
+    };
+
     SessionServer() = default;
 
     void handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
@@ -188,5 +238,10 @@ private:
     std::unordered_map<uint64_t, RemoteSurface> surfaces_;
     std::vector<uint64_t> z_order_;
     std::unordered_map<uint32_t, std::vector<uint8_t>> clipboard_;
+    uint64_t next_sync_id_ = 1;
+    std::unordered_map<uint64_t, SharedSyncObj> sync_objs_;
+    std::unordered_map<std::string, uint64_t> sync_by_name_;
+    std::unordered_map<std::string, SharedSectionObj> sections_by_name_;
+    std::vector<RegLogEntry> reg_log_;
 };
 }

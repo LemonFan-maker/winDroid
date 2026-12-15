@@ -70,9 +70,11 @@ struct KernelLaunchConfig {
     uint64_t ntdll_base = 0;
     uint64_t ldr_initialize_thunk = 0;
     uint64_t rtl_user_thread_start = 0;
+    uint64_t ki_user_exception_dispatcher = 0;
 };
 
 KernelLaunchConfig& kernel_launch_config();
 
 void register_builtin_syscalls();
+std::string lookup_global_atom(uint16_t atom);
 }

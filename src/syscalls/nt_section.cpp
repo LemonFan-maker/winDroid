@@ -1,5 +1,6 @@
 #include "ntkernel/object.hpp"
 #include "ntkernel/pe_loader.hpp"
+#include "ntkernel/session.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/trap.hpp"
 #include "ntkernel/vm.hpp"
@@ -18,8 +19,31 @@ inline size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
 }
 
+std::string resolve_section_name(uint64_t oa_va, ULONG* out_attrs = nullptr) {
+    if (oa_va < 0x10000ULL) return {};
+    const auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(oa_va);
+    if (out_attrs) *out_attrs = oa->Attributes;
+    if (oa->ObjectName < 0x10000ULL) return {};
+    const auto* us = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
+    if (us->Length == 0 || us->Buffer < 0x10000ULL) return {};
+    std::string rel = NtVfs::utf16_to_utf8(*us);
+    while (!rel.empty() && rel.back() == '\0') rel.pop_back();
+    if (rel.empty()) return {};
+    if (oa->RootDirectory != 0) {
+        auto root = ObjectManager::instance().get(oa->RootDirectory);
+        if (root && !root->name.empty()) {
+            std::string full = root->name;
+            if (full.back() != '\\' && rel.front() != '\\') full.push_back('\\');
+            full += rel;
+            return full;
+        }
+    }
+    return rel;
+}
+
 NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
     auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    uint64_t oa_va = arg_at(tf, 2);
     auto* max_size_ptr = reinterpret_cast<const uint64_t*>(arg_at(tf, 3));
     ULONG alloc_attrs = static_cast<ULONG>(arg_at(tf, 5));
     HANDLE file_handle = arg_at(tf, 6);
@@ -27,6 +51,10 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
     if (!handle_out) {
         return STATUS_INVALID_PARAMETER;
     }
+
+    ULONG oa_attrs = 0;
+    std::string sec_name = resolve_section_name(oa_va, &oa_attrs);
+    bool open_if = (oa_attrs & 0x00000080u) != 0;
 
     auto sec = std::make_shared<NtObject>();
     sec->type = NtObjectType::Section;
@@ -52,6 +80,42 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
         sec->section_size = (max_size_ptr && *max_size_ptr > 0) ? *max_size_ptr : fsize;
     } else {
         uint64_t size = (max_size_ptr && *max_size_ptr > 0) ? *max_size_ptr : 65536ULL;
+        if (!sec_name.empty() && SessionClient::instance().is_connected()) {
+            int mfd = static_cast<int>(::syscall(SYS_memfd_create, "windroid_section", 0));
+            if (mfd < 0 || ::ftruncate(mfd, static_cast<off_t>(size)) != 0) {
+                if (mfd >= 0) ::close(mfd);
+                return STATUS_NO_MEMORY;
+            }
+            int shared_fd = -1;
+            uint64_t shared_sz = 0;
+            uint32_t st = 0;
+            bool ok = SessionClient::instance().section_create(
+                sec_name, size, mfd, open_if, shared_fd, shared_sz, st);
+            ::close(mfd);
+            if (!ok) return STATUS_NO_MEMORY;
+            if (st == 0xC0000035u) {
+                if (shared_fd >= 0) ::close(shared_fd);
+                return static_cast<NTSTATUS>(st);
+            }
+            if (shared_fd < 0) return STATUS_NO_MEMORY;
+            sec->fd = shared_fd;
+            sec->name = sec_name;
+            sec->section_size = shared_sz ? shared_sz : size;
+            ObjectManager::instance().register_named(sec_name, sec);
+            *handle_out = ObjectManager::instance().insert(std::move(sec));
+            return static_cast<NTSTATUS>(st);
+        }
+
+        if (!sec_name.empty()) {
+            if (auto existing = ObjectManager::instance().find_named(sec_name, NtObjectType::Section)) {
+                if (open_if) {
+                    *handle_out = ObjectManager::instance().insert(existing);
+                    return static_cast<NTSTATUS>(0x40000000u);
+                }
+                return static_cast<NTSTATUS>(0xC0000035u);
+            }
+        }
+
         int mfd = static_cast<int>(::syscall(SYS_memfd_create, "windroid_section", 0));
         if (mfd < 0) {
             return STATUS_NO_MEMORY;
@@ -61,7 +125,11 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
             return STATUS_NO_MEMORY;
         }
         sec->fd = mfd;
+        sec->name = sec_name;
         sec->section_size = size;
+        if (!sec_name.empty()) {
+            ObjectManager::instance().register_named(sec_name, sec);
+        }
     }
 
     *handle_out = ObjectManager::instance().insert(std::move(sec));
@@ -135,6 +203,29 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
         sec->section_size = kSharedSize;
         *handle_out = ObjectManager::instance().insert(std::move(sec));
         return STATUS_SUCCESS;
+    }
+
+    std::string full_name = resolve_section_name(arg_at(tf, 2));
+    if (!full_name.empty()) {
+        if (auto existing = ObjectManager::instance().find_named(full_name, NtObjectType::Section)) {
+            *handle_out = ObjectManager::instance().insert(existing);
+            return STATUS_SUCCESS;
+        }
+        if (SessionClient::instance().is_connected()) {
+            int sfd = -1;
+            uint64_t ssz = 0;
+            if (SessionClient::instance().section_open(full_name, sfd, ssz) && sfd >= 0) {
+                auto sec = std::make_shared<NtObject>();
+                sec->type = NtObjectType::Section;
+                sec->fd = sfd;
+                sec->name = full_name;
+                sec->section_is_image = false;
+                sec->section_size = ssz;
+                ObjectManager::instance().register_named(full_name, sec);
+                *handle_out = ObjectManager::instance().insert(std::move(sec));
+                return STATUS_SUCCESS;
+            }
+        }
     }
 
     return STATUS_OBJECT_NAME_NOT_FOUND;

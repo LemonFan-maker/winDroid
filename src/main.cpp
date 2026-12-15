@@ -264,6 +264,8 @@ int main(int argc, char** argv) {
         ctx.has_ntdll = true;
         size_t ssn_count = extract_ssns_from_pe(ctx.ntdll_image, ctx.ssn_to_name);
         SyscallTable::instance().bind_dynamic_ssns(ctx.ssn_to_name);
+        kernel_launch_config().ki_user_exception_dispatcher =
+            find_pe_export(ctx.ntdll_image, "KiUserExceptionDispatcher");
         std::fprintf(stderr,
             "[ntkernel] Mapped ntdll.dll base=0x%llx (dynamically resolved %zu NT SSNs)\n",
             static_cast<unsigned long long>(ctx.ntdll_image.base),

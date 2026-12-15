@@ -1,4 +1,5 @@
 #include "ntkernel/object.hpp"
+#include "ntkernel/session.hpp"
 #include "ntkernel/syscall.hpp"
 
 #include <algorithm>
@@ -268,6 +269,24 @@ NTSTATUS sys_NtCreateEvent(TrapFrame& tf) {
     BOOLEAN init_state = static_cast<BOOLEAN>(arg_at(tf, 4));
     if (!out_h) return STATUS_INVALID_PARAMETER;
 
+    if (!oa.full_name.empty() && SessionClient::instance().is_connected()) {
+        uint64_t sid = 0;
+        uint32_t st = 0;
+        bool open_if = (oa.attributes & kObjOpenIf) != 0;
+        if (SessionClient::instance().sync_create(1, oa.full_name, event_type == 0,
+            init_state != 0 ? 1 : 0, 1, open_if, sid, st)) {
+            if (static_cast<NTSTATUS>(st) == kStatusObjectNameCollision || sid == 0) return static_cast<NTSTATUS>(st);
+            auto obj = std::make_shared<NtObject>();
+            obj->type = NtObjectType::Event;
+            obj->name = oa.full_name;
+            obj->manual_reset = (event_type == 0);
+            obj->signaled = (init_state != 0);
+            obj->session_sync_id = sid;
+            *out_h = ObjectManager::instance().insert(std::move(obj));
+            return static_cast<NTSTATUS>(st);
+        }
+    }
+
     if (!oa.full_name.empty()) {
         if (auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Event)) {
             if ((oa.attributes & kObjOpenIf) != 0) {
@@ -294,6 +313,17 @@ NTSTATUS sys_NtOpenEvent(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
     if (!out_h || oa.full_name.empty()) return STATUS_INVALID_PARAMETER;
+    if (SessionClient::instance().is_connected()) {
+        uint64_t sid = 0;
+        if (SessionClient::instance().sync_open(1, oa.full_name, sid) && sid != 0) {
+            auto obj = std::make_shared<NtObject>();
+            obj->type = NtObjectType::Event;
+            obj->name = oa.full_name;
+            obj->session_sync_id = sid;
+            *out_h = ObjectManager::instance().insert(std::move(obj));
+            return STATUS_SUCCESS;
+        }
+    }
     auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Event);
     if (!existing) return STATUS_OBJECT_NAME_NOT_FOUND;
     *out_h = ObjectManager::instance().insert(existing);
@@ -305,6 +335,12 @@ NTSTATUS sys_NtSetEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
+    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
+        int32_t prev = 0;
+        SessionClient::instance().sync_signal(obj->session_sync_id, 1, 0, prev);
+        if (prev_ptr) *prev_ptr = prev;
+        return STATUS_SUCCESS;
+    }
     {
         std::lock_guard<std::mutex> lk(g_sync_mu);
         if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
@@ -319,6 +355,12 @@ NTSTATUS sys_NtResetEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
+    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
+        int32_t prev = 0;
+        SessionClient::instance().sync_signal(obj->session_sync_id, 2, 0, prev);
+        if (prev_ptr) *prev_ptr = prev;
+        return STATUS_SUCCESS;
+    }
     std::lock_guard<std::mutex> lk(g_sync_mu);
     if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
     obj->signaled = false;
@@ -329,6 +371,11 @@ NTSTATUS sys_NtClearEvent(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
+    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
+        int32_t prev = 0;
+        SessionClient::instance().sync_signal(obj->session_sync_id, 2, 0, prev);
+        return STATUS_SUCCESS;
+    }
     std::lock_guard<std::mutex> lk(g_sync_mu);
     obj->signaled = false;
     return STATUS_SUCCESS;
@@ -376,6 +423,23 @@ NTSTATUS sys_NtCreateMutant(TrapFrame& tf) {
     BOOLEAN initial_owner = static_cast<BOOLEAN>(arg_at(tf, 3));
     if (!out_h) return STATUS_INVALID_PARAMETER;
 
+    if (!oa.full_name.empty() && SessionClient::instance().is_connected()) {
+        uint64_t sid = 0;
+        uint32_t st = 0;
+        bool open_if = (oa.attributes & kObjOpenIf) != 0;
+        if (SessionClient::instance().sync_create(2, oa.full_name, initial_owner != 0,
+            0, 1, open_if, sid, st)) {
+            if (static_cast<NTSTATUS>(st) == kStatusObjectNameCollision || sid == 0) return static_cast<NTSTATUS>(st);
+            auto obj = std::make_shared<NtObject>();
+            obj->type = NtObjectType::Mutant;
+            obj->name = oa.full_name;
+            obj->signaled = (initial_owner == 0);
+            obj->session_sync_id = sid;
+            *out_h = ObjectManager::instance().insert(std::move(obj));
+            return static_cast<NTSTATUS>(st);
+        }
+    }
+
     if (!oa.full_name.empty()) {
         if (auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Mutant)) {
             if ((oa.attributes & kObjOpenIf) != 0) {
@@ -401,6 +465,17 @@ NTSTATUS sys_NtOpenMutant(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
     if (!out_h || oa.full_name.empty()) return STATUS_INVALID_PARAMETER;
+    if (SessionClient::instance().is_connected()) {
+        uint64_t sid = 0;
+        if (SessionClient::instance().sync_open(2, oa.full_name, sid) && sid != 0) {
+            auto obj = std::make_shared<NtObject>();
+            obj->type = NtObjectType::Mutant;
+            obj->name = oa.full_name;
+            obj->session_sync_id = sid;
+            *out_h = ObjectManager::instance().insert(std::move(obj));
+            return STATUS_SUCCESS;
+        }
+    }
     auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Mutant);
     if (!existing) return STATUS_OBJECT_NAME_NOT_FOUND;
     *out_h = ObjectManager::instance().insert(existing);
@@ -412,6 +487,12 @@ NTSTATUS sys_NtReleaseMutant(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Mutant) return STATUS_INVALID_HANDLE;
+    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
+        int32_t prev = 0;
+        SessionClient::instance().sync_signal(obj->session_sync_id, 3, 0, prev);
+        if (prev_ptr) *prev_ptr = prev;
+        return STATUS_SUCCESS;
+    }
     {
         std::lock_guard<std::mutex> lk(g_sync_mu);
         if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
@@ -428,6 +509,24 @@ NTSTATUS sys_NtCreateSemaphore(TrapFrame& tf) {
     int32_t max_count = static_cast<int32_t>(arg_at(tf, 4));
     if (!out_h || max_count <= 0 || init_count < 0 || init_count > max_count) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!oa.full_name.empty() && SessionClient::instance().is_connected()) {
+        uint64_t sid = 0;
+        uint32_t st = 0;
+        bool open_if = (oa.attributes & kObjOpenIf) != 0;
+        if (SessionClient::instance().sync_create(3, oa.full_name, false,
+            init_count, max_count, open_if, sid, st)) {
+            if (static_cast<NTSTATUS>(st) == kStatusObjectNameCollision || sid == 0) return static_cast<NTSTATUS>(st);
+            auto obj = std::make_shared<NtObject>();
+            obj->type = NtObjectType::Semaphore;
+            obj->name = oa.full_name;
+            obj->sem_count = init_count;
+            obj->sem_max = max_count;
+            obj->session_sync_id = sid;
+            *out_h = ObjectManager::instance().insert(std::move(obj));
+            return static_cast<NTSTATUS>(st);
+        }
     }
 
     if (!oa.full_name.empty()) {
@@ -456,6 +555,17 @@ NTSTATUS sys_NtOpenSemaphore(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
     if (!out_h || oa.full_name.empty()) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (SessionClient::instance().is_connected()) {
+        uint64_t sid = 0;
+        if (SessionClient::instance().sync_open(3, oa.full_name, sid) && sid != 0) {
+            auto obj = std::make_shared<NtObject>();
+            obj->type = NtObjectType::Semaphore;
+            obj->name = oa.full_name;
+            obj->session_sync_id = sid;
+            *out_h = ObjectManager::instance().insert(std::move(obj));
+            return STATUS_SUCCESS;
+        }
+    }
     auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Semaphore);
     if (!existing) return STATUS_OBJECT_NAME_NOT_FOUND;
     *out_h = ObjectManager::instance().insert(existing);
@@ -468,6 +578,12 @@ NTSTATUS sys_NtReleaseSemaphore(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 2));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Semaphore) return STATUS_INVALID_HANDLE;
+    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
+        int32_t prev = 0;
+        SessionClient::instance().sync_signal(obj->session_sync_id, 4, rel_count, prev);
+        if (prev_ptr) *prev_ptr = prev;
+        return STATUS_SUCCESS;
+    }
     {
         std::lock_guard<std::mutex> lk(g_sync_mu);
         if (prev_ptr) *prev_ptr = obj->sem_count;
@@ -655,6 +771,22 @@ NTSTATUS sys_NtWaitForSingleObject(TrapFrame& tf) {
     }
     if (obj->type == NtObjectType::Thread && obj->owner_process) {
         return wait_on_child_process(obj->owner_process, timeout_ptr);
+    }
+    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
+        if (SessionClient::instance().sync_try_acquire(obj->session_sync_id)) {
+            return STATUS_WAIT_0;
+        }
+        auto budget = compute_wait_budget(timeout_ptr, true);
+        if (budget.count() == 0) return STATUS_TIMEOUT;
+        auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (SessionClient::instance().sync_try_acquire(obj->session_sync_id)) {
+                return STATUS_WAIT_0;
+            }
+        }
+        return STATUS_TIMEOUT;
     }
 
     std::unique_lock<std::mutex> lk(g_sync_mu);

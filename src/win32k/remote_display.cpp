@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -80,89 +81,10 @@ std::string strip_amp(const std::string& s) {
     return out;
 }
 
-std::string lower_str(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    return out;
-}
-
-void append_utf8_cp(std::string& dst, uint32_t cp) {
-    if (cp == 0 || cp > 0x10FFFFu) return;
-    if (cp < 0x80u) {
-        dst.push_back(static_cast<char>(cp));
-    } else if (cp < 0x800u) {
-        dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp < 0x10000u) {
-        dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else {
-        dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
-void pop_last_utf8_cp(std::string& s) {
-    if (s.empty()) return;
-    if (s.size() >= 2 && s[s.size() - 2] == '\r' && s.back() == '\n') {
-        s.resize(s.size() - 2);
-        return;
-    }
-    while (!s.empty()) {
-        uint8_t b = static_cast<uint8_t>(s.back());
-        s.pop_back();
-        if ((b & 0xC0u) != 0x80u) break;
-    }
-}
-
-std::vector<std::string> split_edit_lines(const std::string& s) {
-    std::vector<std::string> lines;
-    std::string cur;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\r') {
-            if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
-            lines.push_back(cur);
-            cur.clear();
-        } else if (s[i] == '\n') {
-            lines.push_back(cur);
-            cur.clear();
-        } else {
-            cur.push_back(s[i]);
-        }
-    }
-    lines.push_back(cur);
-    return lines;
-}
-
-void sync_edit_caret_to_end(Win32Window& ed) {
-    auto lines = split_edit_lines(ed.title);
-    bool is_multi = ((ed.style & 0x0004u) != 0) || (ed.h > 44);
-    auto& car = Win32kState::instance().caret();
-    car.created = true;
-    car.visible = true;
-    car.hwnd = ed.hwnd;
-    car.width = 2;
-    car.height = 17;
-    if (!is_multi) {
-        car.x = 8 + FontEngine::instance().measure_text_width(ed.title, 14);
-        car.y = std::max(2, (ed.h - 17) / 2);
-        return;
-    }
-    const int line_h = 20;
-    int vis_lines = std::max(1, (ed.h - 16) / line_h);
-    int last_idx = std::max(0, static_cast<int>(lines.size()) - 1);
-    if (last_idx >= ed.vscroll.pos + vis_lines) {
-        ed.vscroll.pos = last_idx - vis_lines + 1;
-    } else if (last_idx < ed.vscroll.pos) {
-        ed.vscroll.pos = last_idx;
-    }
-    int rel_line = std::max(0, last_idx - ed.vscroll.pos);
-    car.x = 12 + FontEngine::instance().measure_text_width(lines.back(), 14);
-    car.y = 10 + rel_line * line_h;
+uint64_t monotonic_ms() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
 }
 
 const char* kViewerHtml = R"HTML(<!doctype html>
@@ -253,6 +175,12 @@ window.addEventListener('mouseup', async (ev) => {
   pollStatus();
 });
 
+img.addEventListener('dblclick', async (ev) => {
+  const p = toFbCoords(ev);
+  await fetch(`/input?op=dblclick&x=${p.x}&y=${p.y}`, {method:'POST'});
+  pollStatus();
+});
+
 img.addEventListener('wheel', async (ev) => {
   ev.preventDefault();
   const p = toFbCoords(ev);
@@ -262,13 +190,22 @@ img.addEventListener('wheel', async (ev) => {
 }, {passive: false});
 
 window.addEventListener('keydown', async (ev) => {
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.metaKey || ev.altKey) return;
   if (ev.isComposing) return;
+  if (ev.ctrlKey) {
+    const vk = ev.keyCode || 0;
+    if (vk >= 65 && vk <= 90) {
+      ev.preventDefault();
+      await fetch(`/input?op=key&vk=${vk}&ch=0&ctrl=1&name=${encodeURIComponent(ev.key)}`, {method:'POST'});
+      pollStatus();
+    }
+    return;
+  }
   let cp = 0;
   if (ev.key.length === 1) {
     cp = ev.key.codePointAt(0) || 0;
   }
-  const nav = ['Backspace','Enter','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Delete'];
+  const nav = ['Backspace','Enter','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Delete','Home','End','PageUp','PageDown'];
   if (cp > 0 || nav.includes(ev.key)) {
     ev.preventDefault();
     const vk = ev.keyCode || 0;
@@ -441,10 +378,18 @@ void RemoteDisplayServer::handle_hover(int x, int y) {
     }
 }
 
-void RemoteDisplayServer::handle_click(int x, int y) {
+void RemoteDisplayServer::handle_click(int x, int y, bool force_dblclick) {
     auto& w32 = Win32kState::instance();
     int fw = static_cast<int>(w32.width());
     int fh = static_cast<int>(w32.height());
+
+    uint64_t now_ms = monotonic_ms();
+    bool is_dbl = force_dblclick ||
+        (now_ms - last_click_ms_ <= 500ULL &&
+            std::abs(x - last_click_x_) <= 6 && std::abs(y - last_click_y_) <= 6);
+    last_click_ms_ = is_dbl ? 0 : now_ms;
+    last_click_x_ = x;
+    last_click_y_ = y;
 
     auto& pop = w32.menu_popup();
     if (pop.sub_hmenu != 0) {
@@ -485,7 +430,8 @@ void RemoteDisplayServer::handle_click(int x, int y) {
         if (x < ox || x >= ox + ow || y < oy || y >= oy + oh) continue;
 
         if (title_h > 0 && y >= oy && y < oy + title_h && x >= ox + ow - 44) {
-            quit_requested_ = true;
+            w32.post_message(win->hwnd, 0x0010u, 0, 0);
+            bump_revision();
             return;
         }
 
@@ -531,81 +477,11 @@ void RemoteDisplayServer::handle_click(int x, int y) {
 
         int client_x = ox;
         int client_y = oy + title_h + menu_h;
-        for (uint64_t ch_id : order) {
-            auto* ch = w32.get_window(ch_id);
-            if (!ch || ch->parent != win->hwnd || !ch->visible) continue;
-            int bx = client_x + ch->x;
-            int by = client_y + ch->y + bpad;
-            if (x < bx || x >= bx + ch->w || y < by || y >= by + ch->h) continue;
-
-            std::string cls = lower_str(ch->class_name);
-            w32.set_focus(ch->hwnd);
-
-            if (cls == "button") {
-                if (win->wnd_proc > 0x10000ULL) {
-                    w32.post_message(win->hwnd, 0x0111u, ch->menu_or_id & 0xFFFFULL, ch->hwnd);
-                    bump_revision();
-                } else if (ch->menu_or_id == 1 || ch->menu_or_id == 2) {
-                    quit_requested_ = true;
-                }
-                return;
-            }
-
-            if (cls == "edit") {
-                auto lines = split_edit_lines(ch->title);
-                bool is_multi = ((ch->style & 0x0004u) != 0) || (ch->h > 44);
-                auto& car = w32.caret();
-                car.created = true;
-                car.visible = true;
-                car.hwnd = ch->hwnd;
-                car.width = 2;
-                car.height = 17;
-                if (!is_multi) {
-                    car.x = 8 + FontEngine::instance().measure_text_width(ch->title, 14);
-                    car.y = std::max(2, (ch->h - 17) / 2);
-                } else {
-                    int clicked_rel = std::max(0, (y - by - 10) / 20);
-                    int line_idx = std::clamp(ch->vscroll.pos + clicked_rel, 0,
-                        std::max(0, static_cast<int>(lines.size()) - 1));
-                    car.x = 12 + FontEngine::instance().measure_text_width(lines[static_cast<size_t>(line_idx)], 14);
-                    car.y = 10 + (line_idx - ch->vscroll.pos) * 20;
-                }
-                bump_revision();
-                return;
-            }
-
-            if (cls == "listbox" || cls == "combobox") {
-                int idx = (y - by - 4) / 24;
-                if (idx >= 0 && idx < static_cast<int>(ch->items.size())) {
-                    ch->selected_index = idx;
-                    uint64_t wp = (1ULL << 16) | (ch->menu_or_id & 0xFFFFULL);
-                    w32.post_message(win->hwnd, 0x0111u, wp, ch->hwnd);
-                    bump_revision();
-                }
-                return;
-            }
-
-            if (cls == "systreeview32") {
-                int idx = (y - by - 6) / 24;
-                if (idx >= 0 && idx < static_cast<int>(ch->items.size())) {
-                    ch->selected_index = idx;
-                    bump_revision();
-                }
-                return;
-            }
-
-            if (cls == "syslistview32") {
-                if (y >= by + 26) {
-                    int idx = (y - by - 26) / 24;
-                    if (idx >= 0 && idx < static_cast<int>(ch->lv_rows.size())) {
-                        ch->selected_index = idx;
-                        bump_revision();
-                    }
-                }
-                return;
-            }
+        if (y >= client_y) {
+            w32.post_click_to_window(win->hwnd, x - client_x, y - client_y, is_dbl);
+            bump_revision();
         }
-        break;
+        return;
     }
 }
 
@@ -615,99 +491,50 @@ void RemoteDisplayServer::handle_wheel(int x, int y, int dy) {
     int fh = static_cast<int>(w32.height());
     const auto& order = w32.window_order();
 
-    Win32Window* target_ch = nullptr;
-    for (auto it = order.rbegin(); it != order.rend() && !target_ch; ++it) {
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* win = w32.get_window(*it);
         if (!win) continue;
         int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0, bpad = 0;
         if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, menu_h, bpad)) continue;
-        int cx = ox;
-        int cy = oy + title_h + menu_h;
-        for (uint64_t ch_id : order) {
-            auto* ch = w32.get_window(ch_id);
-            if (!ch || ch->parent != win->hwnd || !ch->visible) continue;
-            int bx = cx + ch->x;
-            int by = cy + ch->y + bpad;
-            if (x >= bx && x < bx + ch->w && y >= by && y < by + ch->h) {
-                target_ch = ch;
-                break;
-            }
-        }
-    }
-    if (!target_ch && w32.focused_hwnd() != 0) {
-        target_ch = w32.get_window(w32.focused_hwnd());
-    }
-    if (!target_ch) return;
-
-    std::string cls = lower_str(target_ch->class_name);
-    if (cls == "edit") {
-        auto lines = split_edit_lines(target_ch->title);
-        int vis = std::max(1, (target_ch->h - 16) / 20);
-        int max_pos = std::max(0, static_cast<int>(lines.size()) - vis);
-        target_ch->vscroll.pos = std::clamp(target_ch->vscroll.pos + dy, 0, max_pos);
-        if (w32.caret().hwnd == target_ch->hwnd) {
-            int last_idx = std::max(0, static_cast<int>(lines.size()) - 1);
-            int rel = last_idx - target_ch->vscroll.pos;
-            w32.caret().visible = (rel >= 0 && rel < vis);
-            w32.caret().y = 10 + std::clamp(rel, 0, vis - 1) * 20;
-        }
-        bump_revision();
-    } else if (cls == "listbox" || cls == "systreeview32" || cls == "syslistview32") {
-        int total = (cls == "syslistview32")
-            ? static_cast<int>(target_ch->lv_rows.size())
-            : static_cast<int>(target_ch->items.size());
-        if (total > 0) {
-            int cur = std::max(0, target_ch->selected_index);
-            target_ch->selected_index = std::clamp(cur + dy, 0, total - 1);
+        if (x >= ox && x < ox + ow && y >= oy && y < oy + oh) {
+            int cy = std::max(0, y - (oy + title_h + menu_h));
+            w32.post_wheel_to_window(win->hwnd, x - ox, cy, x, y, dy);
             bump_revision();
+            return;
         }
     }
-}
-
-static Win32Window* find_active_edit_control(Win32kState& w32) {
-    if (w32.focused_hwnd() != 0) {
-        if (auto* f = w32.get_window(w32.focused_hwnd())) {
-            if (lower_str(f->class_name) == "edit" && f->visible && !f->read_only) return f;
-        }
+    uint64_t dst = w32.find_key_target(0);
+    if (dst != 0) {
+        int16_t delta = (dy > 0) ? -120 : 120;
+        w32.post_message(dst, 0x020Au, static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16, 0);
+        bump_revision();
     }
-    if (w32.caret().hwnd != 0) {
-        if (auto* c = w32.get_window(w32.caret().hwnd)) {
-            if (lower_str(c->class_name) == "edit" && c->visible && !c->read_only) return c;
-        }
-    }
-    const auto& order = w32.window_order();
-    for (auto it = order.rbegin(); it != order.rend(); ++it) {
-        auto* ch = w32.get_window(*it);
-        if (ch && ch->visible && lower_str(ch->class_name) == "edit" && !ch->read_only) {
-            return ch;
-        }
-    }
-    return nullptr;
 }
 
 void RemoteDisplayServer::handle_text_batch(const std::string& utf8_text) {
     if (utf8_text.empty()) return;
     auto& w32 = Win32kState::instance();
-    auto* ed = find_active_edit_control(w32);
-    if (!ed) return;
-    w32.set_focus(ed->hwnd);
-    for (size_t i = 0; i < utf8_text.size(); ++i) {
-        if (utf8_text[i] == '\n' && (i == 0 || utf8_text[i - 1] != '\r')) {
-            ed->title += "\r\n";
-        } else {
-            ed->title.push_back(utf8_text[i]);
-        }
-    }
-    ed->modified = true;
-    sync_edit_caret_to_end(*ed);
-    if (ed->parent != 0) {
-        uint64_t wp = (0x0300ULL << 16) | (ed->menu_or_id & 0xFFFFULL);
-        w32.post_message(ed->parent, 0x0111u, wp, ed->hwnd);
-    }
+    uint64_t dst = w32.find_key_target(0);
+    if (dst == 0) return;
+    w32.post_utf8_chars(dst, utf8_text);
     bump_revision();
 }
 
-void RemoteDisplayServer::handle_key(int vk, uint32_t codepoint, const std::string& name) {
+void RemoteDisplayServer::handle_command(uint32_t cmd_id) {
+    if (cmd_id == 0) return;
+    auto& w32 = Win32kState::instance();
+    const auto& order = w32.window_order();
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        auto* w = w32.get_window(*it);
+        if (w && w->parent == 0 && w->visible) {
+            w32.post_message(w->hwnd, 0x0111u, cmd_id, 0);
+            bump_revision();
+            return;
+        }
+    }
+}
+
+void RemoteDisplayServer::handle_key(int vk, uint32_t codepoint, const std::string& name, bool ctrl) {
     auto& w32 = Win32kState::instance();
     auto& pop = w32.menu_popup();
 
@@ -748,64 +575,40 @@ void RemoteDisplayServer::handle_key(int vk, uint32_t codepoint, const std::stri
         }
     }
 
-    if (w32.focused_hwnd() != 0 && (name == "ArrowUp" || name == "ArrowDown")) {
-        if (auto* foc = w32.get_window(w32.focused_hwnd())) {
-            std::string fcls = lower_str(foc->class_name);
-            if (fcls == "listbox" || fcls == "systreeview32" || fcls == "syslistview32") {
-                handle_wheel(-1, -1, (name == "ArrowDown") ? 1 : -1);
-                return;
-            }
-        }
+    uint64_t dst = w32.find_key_target(0);
+    if (dst == 0) return;
+
+    if (vk == 0) {
+        if (name == "Enter") vk = 0x0D;
+        else if (name == "Backspace") vk = 0x08;
+        else if (name == "Tab") vk = 0x09;
+        else if (name == "Escape") vk = 0x1B;
+        else if (name == "ArrowLeft") vk = 0x25;
+        else if (name == "ArrowUp") vk = 0x26;
+        else if (name == "ArrowRight") vk = 0x27;
+        else if (name == "ArrowDown") vk = 0x28;
+        else if (name == "Delete") vk = 0x2E;
+        else if (name == "Home") vk = 0x24;
+        else if (name == "End") vk = 0x23;
+        else if (name == "PageUp") vk = 0x21;
+        else if (name == "PageDown") vk = 0x22;
     }
 
-    auto* ed = find_active_edit_control(w32);
-    if (ed) {
-        w32.set_focus(ed->hwnd);
-        bool is_multi = ((ed->style & 0x0004u) != 0) || (ed->h > 44);
-        bool mutated = false;
-        if (name == "Backspace" || name == "Delete") {
-            pop_last_utf8_cp(ed->title);
-            mutated = true;
-        } else if (name == "Enter" && is_multi) {
-            ed->title += "\r\n";
-            mutated = true;
-        } else if (name == "Tab") {
-            ed->title += "    ";
-            mutated = true;
-        } else if (codepoint >= 0x20u) {
-            append_utf8_cp(ed->title, codepoint);
-            mutated = true;
-        }
-
-        if (vk > 0) w32.post_message(ed->hwnd, 0x0100u, static_cast<uint64_t>(vk), 1);
-        if (codepoint >= 0x20u) w32.post_message(ed->hwnd, 0x0102u, codepoint, 1);
-        if (vk > 0) w32.post_message(ed->hwnd, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
-
-        if (mutated) {
-            ed->modified = true;
-            sync_edit_caret_to_end(*ed);
-            if (ed->parent != 0) {
-                uint64_t wp = (0x0300ULL << 16) | (ed->menu_or_id & 0xFFFFULL);
-                w32.post_message(ed->parent, 0x0111u, wp, ed->hwnd);
-            }
-            bump_revision();
-            return;
-        }
+    if (ctrl && vk > 0) {
+        w32.post_message(dst, 0x0100u, 0x11, 1);
+        w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+        w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
+        w32.post_message(dst, 0x0101u, 0x11, 0xC0000001ULL);
+        bump_revision();
+        return;
     }
 
-    if (name == "Enter" || name == "Escape") {
-        const auto& order = w32.window_order();
-        for (auto it = order.rbegin(); it != order.rend(); ++it) {
-            auto* win = w32.get_window(*it);
-            if (win && win->parent == 0 && win->visible && win->class_name == "#32770") {
-                quit_requested_ = true;
-                return;
-            }
-        }
-        if (name == "Escape") {
-            quit_requested_ = true;
-        }
+    if (vk > 0) w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+    if (codepoint >= 0x20u && codepoint <= 0xFFFFu) {
+        w32.post_message(dst, 0x0102u, codepoint, 1);
     }
+    if (vk > 0) w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
+    bump_revision();
 }
 
 void RemoteDisplayServer::handle_move_window(int x0, int y0, int x1, int y1) {
@@ -826,6 +629,7 @@ void RemoteDisplayServer::handle_move_window(int x0, int y0, int x1, int y1) {
             if (nx <= 48 && ny <= 48) nx = 49;
             win->x = nx;
             win->y = ny;
+            w32.sync_window_rects(win->hwnd);
             w32.close_menu_popup();
             bump_revision();
             return;
@@ -951,6 +755,9 @@ void RemoteDisplayServer::handle_client(int client_fd) {
             if (op == "click") {
                 srv.handle_http_input(SessionInputKind::Click,
                     query_param_int(target, "x"), query_param_int(target, "y"), 0, 0, {});
+            } else if (op == "dblclick") {
+                srv.handle_http_input(SessionInputKind::DblClick,
+                    query_param_int(target, "x"), query_param_int(target, "y"), 0, 0, {});
             } else if (op == "drag") {
                 srv.handle_http_input(SessionInputKind::Drag,
                     query_param_int(target, "x0"), query_param_int(target, "y0"),
@@ -961,14 +768,20 @@ void RemoteDisplayServer::handle_client(int client_fd) {
                     query_param_int(target, "dy"), 0, {});
             } else if (op == "key") {
                 srv.handle_http_input(SessionInputKind::Key,
-                    query_param_int(target, "vk"), query_param_int(target, "ch"), 0, 0,
+                    query_param_int(target, "vk"), query_param_int(target, "ch"),
+                    query_param_int(target, "ctrl"), 0,
                     query_param_str(target, "name"));
             } else if (op == "text") {
                 srv.handle_http_input(SessionInputKind::Text, 0, 0, 0, 0,
                     query_param_str(target, "s"));
+            } else if (op == "cmd") {
+                srv.handle_http_input(SessionInputKind::Command,
+                    query_param_int(target, "id"), 0, 0, 0, {});
             }
         } else if (op == "click") {
-            handle_click(query_param_int(target, "x"), query_param_int(target, "y"));
+            handle_click(query_param_int(target, "x"), query_param_int(target, "y"), false);
+        } else if (op == "dblclick") {
+            handle_click(query_param_int(target, "x"), query_param_int(target, "y"), true);
         } else if (op == "hover") {
             handle_hover(query_param_int(target, "x"), query_param_int(target, "y"));
         } else if (op == "wheel") {
@@ -980,9 +793,12 @@ void RemoteDisplayServer::handle_client(int client_fd) {
         } else if (op == "key") {
             handle_key(query_param_int(target, "vk"),
                 static_cast<uint32_t>(query_param_int(target, "ch")),
-                query_param_str(target, "name"));
+                query_param_str(target, "name"),
+                query_param_int(target, "ctrl") != 0);
         } else if (op == "text") {
             handle_text_batch(query_param_str(target, "s"));
+        } else if (op == "cmd") {
+            handle_command(static_cast<uint32_t>(query_param_int(target, "id")));
         }
         const char* resp =
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

@@ -127,6 +127,13 @@ public:
         uint32_t key_cell,
         std::vector<RegistryValue>& out_vals);
 
+    void apply_session_mutation(uint32_t op,
+        const std::string& full_path,
+        const std::string& val_name,
+        uint32_t val_type,
+        const uint8_t* data,
+        size_t data_len);
+
 private:
     RegistryManager();
     void ensure_seed_unlocked();

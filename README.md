@@ -29,10 +29,14 @@ SCREENSHOTS (RK3588S, --trap=seccomp, bare Win32k framebuffer)
 Current rendering honesty notes:
 - regedit.exe: Edit address bar, SysTreeView32, SysHeader32, and
   SysListView32 are all painted directly by Microsoft comctl32.dll v6
-  and uxtheme.dll via GDI syscalls (RGN_ATTR + DC_ATTR).
+  and uxtheme.dll via GDI syscalls (RGN_ATTR + DC_ATTR). Recursive tree
+  expansion (e.g. HKLM\Software\DefaultUserEnvironment) and right-pane
+  registry values come directly from unmodified regedit.exe + regf hives.
 - notepad.exe: Edit area and msctls_statusbar32 are painted directly by
   Microsoft comctl32.dll v6 via PEB ActivationContextData SxS class
-  redirection (no server-side fallback controls).
+  redirection (no server-side fallback controls). Opening local files,
+  live UTF-8/CJK typing, and Ctrl+S saving to disk run natively inside
+  notepad.exe.
 - winver.exe: Static labels, blue SysLink, and centered 3D Button are
   painted directly by Microsoft comctl32.dll v6 and shell32.dll.mui
   with SortDefault.nls. Edition branding strings/logo stay blank because
@@ -40,7 +44,8 @@ Current rendering honesty notes:
   0x86 / clipsp.sys).
 - Multi-process session daemon (--server / --session) composites
   independent regedit.exe, notepad.exe, and winver.exe processes onto
-  one shared framebuffer via Unix sockets and zero-copy memfd surfaces.
+  one shared framebuffer via Unix sockets and zero-copy memfd surfaces,
+  and shares named sync objects, named sections, and COW registry state.
 - No explorer.exe desktop shell yet (see TODO for the full roadmap).
 
 HOW IT WORKS
@@ -154,22 +159,23 @@ objects and kernel timers, Win32 window class registration and WndProc
 lifecycle, HMENU menu bars, Caret, CF_UNICODETEXT Clipboard, ScrollBars,
 multi-line Edit, ListBox, SysTreeView32, SysListView32, and StatusBar.
 
-Milestone 3B (done, v0.7.0): 325 built-in syscalls, preemptive
+Milestone 3B (done, v0.7.0): 349 built-in syscalls, preemptive
 NtCreateThreadEx pthread engine with per-thread 8 KB x18 TEB and Ldr TLS
 init, Linux SYS_futex NtWaitForAlertByThreadId and
 NtAlertThreadByThreadIdEx for RtlWaitOnAddress and SRWLOCK, mutable HKCU
 and HKLM copy-on-write registry overlay (NtCreateKey, NtSetValueKey,
-NtDeleteKey, NtDeleteValueKey), interactive HTTP floating HMENU dropdown
-popups, gSharedInfo DefWindowMsgs, gpsi DPI metrics and system colors,
-PEB ActivationContextData SxS redirection for comctl32 v6, GDI DC_ATTR
-and RGN_ATTR sync, NtGdiSetBoundsRect/GetBoundsRect, RT_MENU resource
-loader, 32bpp RGBA icon blitting, WM_ERASEBKGND in NtUserBeginPaint,
-NtGdiGetAppClipBox, \Device\CNG, and multi-process Win32k session daemon
-(--server / --session) with Unix socket IPC, SCM_RIGHTS memfd shared
-window surfaces, global Z-order/focus/input routing, and cross-process
-FindWindow/PostMessage/Clipboard. Verified with unmodified Win11 24H2
-regedit.exe, notepad.exe, winver.exe, and cmd.exe natively on RK3588S
---trap=seccomp.
+NtDeleteKey, NtDeleteValueKey), NtRaiseException SEH dispatch and
+NtContinueEx, real Win32 accelerator tables (Ctrl+S), timers, capture,
+mouse/key hit-test routing, gSharedInfo DefWindowMsgs, gpsi DPI metrics
+and system colors, PEB ActivationContextData SxS redirection for
+comctl32 v6, GDI DC_ATTR/RGN_ATTR sync and TrueType outline/ABC metrics,
+RT_MENU resource loader, 32bpp RGBA icon blitting, \Device\CNG, and
+multi-process Win32k session daemon (--server / --session) with Unix
+socket IPC, SCM_RIGHTS memfd shared surfaces and named sections, cross-
+process sync objects, COW registry sync, FindWindow/PostMessage, and
+Clipboard. Verified with unmodified Win11 24H2 regedit.exe (recursive
+tree expansion + values), notepad.exe (file open, typing, Ctrl+S save),
+winver.exe, and cmd.exe natively on RK3588S --trap=seccomp.
 
 Milestone 3C (todo): Wayland and Android ANativeWindow presentation,
 D3DKMT/DXGI to Vulkan acceleration.
