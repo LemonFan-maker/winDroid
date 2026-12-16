@@ -23,14 +23,26 @@ std::string NtVfs::utf16_to_utf8(const UNICODE_STRING& us) {
     std::string out;
     out.reserve(chars);
     for (size_t i = 0; i < chars; ++i) {
-        uint16_t ch = ptr[i];
+        uint32_t ch = ptr[i];
+        if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < chars) {
+            const uint32_t low = ptr[i + 1];
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                ch = 0x10000 + ((ch - 0xD800) << 10) + (low - 0xDC00);
+                ++i;
+            }
+        }
         if (ch < 0x80) {
             out.push_back(static_cast<char>(ch));
         } else if (ch < 0x800) {
             out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
             out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
-        } else {
+        } else if (ch < 0x10000) {
             out.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (ch >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((ch >> 12) & 0x3F)));
             out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
             out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
         }

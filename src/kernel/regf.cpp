@@ -1,3 +1,4 @@
+#include "ntkernel/cng.hpp"
 #include "ntkernel/regf.hpp"
 #include "ntkernel/session.hpp"
 
@@ -416,10 +417,20 @@ void RegistryManager::ensure_seed_unlocked() {
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion",
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes",
+        "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
         "\\Registry\\User\\S-1-5-18\\Control Panel",
         "\\Registry\\User\\S-1-5-18\\Control Panel\\Desktop",
+        "\\Registry\\User\\S-1-5-18\\Control Panel\\Colors",
         "\\Registry\\User\\S-1-5-18\\Environment",
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Notepad",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-18",
+        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
         "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Metadata",
         "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Index\\UserSid\\S-1-5-18\\1",
         "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Data\\1",
@@ -462,10 +473,10 @@ void RegistryManager::ensure_seed_unlocked() {
         adv.values["startmenuinit"] = std::move(smi);
     }
     {
-        auto add_sz = [](auto& k, const char* name, const char* key_lo, const char* val) {
+        auto add_sz_t = [](auto& k, const char* name, const char* key_lo, const char* val, uint32_t reg_type) {
             RegistryValue rv{};
             rv.name = name;
-            rv.type = 1;
+            rv.type = reg_type;
             for (const char* p = val; *p; ++p) {
                 rv.data.push_back(static_cast<uint8_t>(*p));
                 rv.data.push_back(0);
@@ -475,11 +486,81 @@ void RegistryManager::ensure_seed_unlocked() {
             k.value_order.push_back(key_lo);
             k.values[key_lo] = std::move(rv);
         };
-        std::string desk_norm = normalize_reg_path("", "\\Registry\\User\\S-1-5-18\\Control Panel\\Desktop");
-        auto& desk = overlay_[desk_norm];
-        add_sz(desk, "WallPaper", "wallpaper", "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg");
-        add_sz(desk, "WallpaperStyle", "wallpaperstyle", "10");
-        add_sz(desk, "TileWallpaper", "tilewallpaper", "0");
+        auto add_dw = [](auto& k, const char* name, const char* key_lo, uint32_t val) {
+            RegistryValue rv{};
+            rv.name = name;
+            rv.type = 4;
+            rv.data.resize(4);
+            std::memcpy(rv.data.data(), &val, 4);
+            k.value_order.push_back(key_lo);
+            k.values[key_lo] = std::move(rv);
+        };
+        auto& desk = overlay_[normalize_reg_path("", "\\Registry\\User\\S-1-5-18\\Control Panel\\Desktop")];
+        add_sz_t(desk, "WallPaper", "wallpaper", "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg", 1);
+        add_sz_t(desk, "WallpaperStyle", "wallpaperstyle", "10", 1);
+        add_sz_t(desk, "TileWallpaper", "tilewallpaper", "0", 1);
+
+        auto& colors = overlay_[normalize_reg_path("", "\\Registry\\User\\S-1-5-18\\Control Panel\\Colors")];
+        add_sz_t(colors, "Background", "background", "0 120 215", 1);
+
+        auto& prof = overlay_[normalize_reg_path("",
+            "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-18")];
+        add_sz_t(prof, "ProfileImagePath", "profileimagepath", "C:\\Users\\Administrator", 2);
+        add_dw(prof, "Flags", "flags", 0);
+        add_dw(prof, "State", "state", 0);
+
+        auto& usf = overlay_[normalize_reg_path("",
+            "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders")];
+        add_sz_t(usf, "Desktop", "desktop", "%USERPROFILE%\\Desktop", 2);
+        add_sz_t(usf, "Personal", "personal", "%USERPROFILE%\\Documents", 2);
+        add_sz_t(usf, "AppData", "appdata", "%USERPROFILE%\\AppData\\Roaming", 2);
+        add_sz_t(usf, "Local AppData", "local appdata", "%USERPROFILE%\\AppData\\Local", 2);
+        add_sz_t(usf, "Start Menu", "start menu",
+            "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu", 2);
+        add_sz_t(usf, "Programs", "programs",
+            "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs", 2);
+        add_sz_t(usf, "{374DE290-123F-4565-9164-39C4925E467B}",
+            "{374de290-123f-4565-9164-39c4925e467b}", "%USERPROFILE%\\Downloads", 2);
+
+        auto& sf = overlay_[normalize_reg_path("",
+            "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders")];
+        add_sz_t(sf, "Desktop", "desktop", "C:\\Users\\Administrator\\Desktop", 1);
+        add_sz_t(sf, "Personal", "personal", "C:\\Users\\Administrator\\Documents", 1);
+        add_sz_t(sf, "AppData", "appdata", "C:\\Users\\Administrator\\AppData\\Roaming", 1);
+        add_sz_t(sf, "Local AppData", "local appdata", "C:\\Users\\Administrator\\AppData\\Local", 1);
+        add_sz_t(sf, "Start Menu", "start menu",
+            "C:\\Users\\Administrator\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu", 1);
+        add_sz_t(sf, "Programs", "programs",
+            "C:\\Users\\Administrator\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs", 1);
+
+        auto& lusf = overlay_[normalize_reg_path("",
+            "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders")];
+        add_sz_t(lusf, "Common Desktop", "common desktop", "%PUBLIC%\\Desktop", 2);
+        add_sz_t(lusf, "Common Start Menu", "common start menu",
+            "%ProgramData%\\Microsoft\\Windows\\Start Menu", 2);
+        add_sz_t(lusf, "Common Programs", "common programs",
+            "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs", 2);
+
+        auto& hide = overlay_[normalize_reg_path("",
+            "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel")];
+        add_dw(hide, "{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            "{20d04fe0-3aea-1069-a2d8-08002b30309d}", 0);
+        add_dw(hide, "{645FF040-5081-101B-9F08-00AA002F954E}",
+            "{645ff040-5081-101b-9f08-00aa002f954e}", 0);
+
+        auto& tm = overlay_[normalize_reg_path("",
+            "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager")];
+        add_sz_t(tm, "ThemeActive", "themeactive", "1", 1);
+        add_sz_t(tm, "DllName", "dllname", "%SystemRoot%\\resources\\Themes\\Aero\\Aero.msstyles", 2);
+        add_sz_t(tm, "ColorName", "colorname", "NormalColor", 1);
+        add_sz_t(tm, "SizeName", "sizename", "NormalSize", 1);
+        add_sz_t(tm, "LoadedBefore", "loadedbefore", "1", 1);
+
+        auto& pers = overlay_[normalize_reg_path("",
+            "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")];
+        add_dw(pers, "AppsUseLightTheme", "appsuselighttheme", 1);
+        add_dw(pers, "SystemUsesLightTheme", "systemuseslighttheme", 0);
+        add_dw(pers, "EnableTransparency", "enabletransparency", 0);
     }
     {
         // Volatile cache normally built at boot by StateRepository service.
@@ -516,21 +597,22 @@ bool RegistryManager::resolve_backing_hive_unlocked(const std::string& norm_path
     uint32_t& out_cell) const {
     out_hive_id = 0;
     out_cell = 0;
+    const MountedHive* mounted = nullptr;
     for (const auto& mh : hives_) {
-        if (norm_path == mh.mount_prefix ||
-            (norm_path.size() > mh.mount_prefix.size() &&
-            norm_path.compare(0, mh.mount_prefix.size(), mh.mount_prefix) == 0 &&
-            norm_path[mh.mount_prefix.size()] == '\\')) {
-            std::string rel = (norm_path.size() > mh.mount_prefix.size())
-                ? norm_path.substr(mh.mount_prefix.size() + 1)
-                : "";
-            if (mh.hive.find_key(mh.hive.root_cell(), rel, out_cell)) {
-                out_hive_id = mh.id;
-                return true;
-            }
+        const auto& prefix = mh.mount_prefix;
+        if (mounted && prefix.size() <= mounted->mount_prefix.size()) continue;
+        if (norm_path == prefix ||
+            (norm_path.starts_with(prefix) && norm_path[prefix.size()] == '\\')) {
+            mounted = &mh;
         }
     }
-    return false;
+    if (!mounted) return false;
+
+    size_t prefix_len = mounted->mount_prefix.size();
+    std::string rel = norm_path.size() == prefix_len ? "" : norm_path.substr(prefix_len + 1);
+    if (!mounted->hive.find_key(mounted->hive.root_cell(), rel, out_cell)) return false;
+    out_hive_id = mounted->id;
+    return true;
 }
 
 bool RegistryManager::mount_hive(const std::string& nt_prefix, const std::string& host_file_path) {
@@ -546,6 +628,72 @@ bool RegistryManager::mount_hive(const std::string& nt_prefix, const std::string
     std::fprintf(stderr, "[ntkernel] Mounted regf hive '%s' -> %s\n",
         host_file_path.c_str(), nt_prefix.c_str());
     hives_.push_back(std::move(mh));
+    return true;
+}
+
+bool RegistryManager::persisted_device_ids(std::u16string& ids) const {
+    std::lock_guard lk(mu_);
+    const auto mounted = std::find_if(hives_.begin(), hives_.end(), [](const auto& item) {
+        return item.mount_prefix == "\\registry\\machine\\system";
+    });
+    if (mounted == hives_.end()) return false;
+    const auto& hive = mounted->hive;
+    uint32_t key;
+    RegistryValue value;
+    if (!hive.find_key(hive.root_cell(), "Select", key) ||
+        !hive.query_value(key, "Current", value) || value.type != 4 || value.data.size() != 4)
+        return false;
+    const auto current = rd32(value.data.data());
+    if (!current || current > 999) return false;
+    char path[32];
+    std::snprintf(path, sizeof(path), "controlset%03u\\enum", current);
+    auto within = [](const std::string& child, const std::string& parent) {
+        return child == parent || (child.starts_with(parent) && child[parent.size()] == '\\');
+    };
+    // No submount merging.
+    for (const auto& branch : {"select", "currentcontrolset\\enum", static_cast<const char*>(path)}) {
+        const auto target = mounted->mount_prefix + "\\" + branch;
+        for (const auto& h : hives_) {
+            if (&h == &*mounted) continue;
+            if (within(h.mount_prefix, target) || within(target, h.mount_prefix)) return false;
+        }
+    }
+    if (!hive.find_key(hive.root_cell(), path, key)) return false;
+
+    auto valid = [](const std::string& part) {
+        return !part.empty() && part.size() < 200 &&
+            std::all_of(part.begin(), part.end(), [](unsigned char c) {
+                return c > ' ' && c < 0x7f && c != ',' && c != '?' && c != '\\' && c != '/';
+            });
+    };
+    std::vector<std::string> buses;
+    if (!hive.list_subkeys(key, buses)) return false;
+    ids.clear();
+    for (const auto& bus : buses) {
+        uint32_t bus_key;
+        std::vector<std::string> devices;
+        if (!valid(bus) || !hive.find_key(key, bus, bus_key) ||
+            !hive.list_subkeys(bus_key, devices)) return false;
+        for (const auto& device : devices) {
+            uint32_t device_key;
+            std::vector<std::string> instances;
+            if (!valid(device) || !hive.find_key(bus_key, device, device_key) ||
+                !hive.list_subkeys(device_key, instances)) return false;
+            for (const auto& instance : instances) {
+                uint32_t instance_key;
+                if (!valid(instance) || !hive.find_key(device_key, instance, instance_key) ||
+                    !hive.query_value(instance_key, "HardwareID", value) || value.type != 7 ||
+                    value.data.size() < 6 || value.data.size() % 2 || !rd16(value.data.data()) ||
+                    rd32(value.data.data() + value.data.size() - 4) != 0) return false;
+                const auto id = bus + "\\" + device + "\\" + instance;
+                if (id.size() >= 200 || ids.size() + id.size() + 2 > 1024 * 1024) return false;
+                ids.append(id.begin(), id.end());
+                ids.push_back(0);
+            }
+        }
+    }
+    if (ids.empty()) return false;
+    ids.push_back(0);
     return true;
 }
 
@@ -610,7 +758,7 @@ bool RegistryManager::open_key_ex(const std::string& parent_path,
         }
     }
 
-    if (parent_hive_id != 0 && parent_hive_id < 0xFFF0u) {
+    if (parent_path.empty() && parent_hive_id != 0 && parent_hive_id < 0xFFF0u) {
         for (const auto& mh : hives_) {
             if (mh.id == parent_hive_id) {
                 if (mh.hive.find_key(parent_cell, sub_path, out_cell)) {
@@ -626,7 +774,7 @@ bool RegistryManager::open_key_ex(const std::string& parent_path,
 
 bool RegistryManager::create_key_ex(const std::string& parent_path,
     uint32_t parent_hive_id,
-    uint32_t parent_cell,
+    uint32_t,
     const std::string& sub_path,
     std::string& out_full_path,
     uint32_t& out_hive_id,
@@ -666,6 +814,7 @@ bool RegistryManager::create_key_ex(const std::string& parent_path,
     out_disposition = existed ? 2u : 1u;
     bool notify = (!existed && SessionClient::instance().is_connected());
     lk.unlock();
+    if (!existed) cng_changed(norm);
     if (notify) {
         SessionClient::instance().reg_mutate(1, raw_combined, "", 0, nullptr, 0);
     }
@@ -699,6 +848,7 @@ bool RegistryManager::delete_key(const std::string& full_path) {
     }
     bool notify = SessionClient::instance().is_connected();
     lk.unlock();
+    cng_changed(norm);
     if (notify) {
         SessionClient::instance().reg_mutate(2, norm, "", 0, nullptr, 0);
     }
@@ -731,6 +881,7 @@ bool RegistryManager::set_value(const std::string& full_path,
     node.values[vlow] = std::move(rv);
     bool notify = SessionClient::instance().is_connected();
     lk.unlock();
+    cng_changed(norm);
     if (notify) {
         SessionClient::instance().reg_mutate(3, full_path, value_name, type, data, data_len);
     }
@@ -777,6 +928,7 @@ bool RegistryManager::delete_value(const std::string& full_path,
     }
     bool notify = ((had_overlay || had_hive) && SessionClient::instance().is_connected());
     lk.unlock();
+    if (had_overlay || had_hive) cng_changed(norm);
     if (notify) {
         SessionClient::instance().reg_mutate(4, norm, value_name, 0, nullptr, 0);
     }
@@ -790,7 +942,7 @@ void RegistryManager::apply_session_mutation(uint32_t op,
     const uint8_t* data,
     size_t data_len) {
     if (full_path.empty()) return;
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     ensure_seed_unlocked();
     std::string norm = normalize_reg_path("", full_path);
     if (norm.empty()) return;
@@ -838,6 +990,8 @@ void RegistryManager::apply_session_mutation(uint32_t op,
             node.value_order.end());
         node.deleted_values.insert(vlow);
     }
+    lk.unlock();
+    cng_changed(norm);
 }
 
 bool RegistryManager::open_key(uint32_t parent_hive_id,

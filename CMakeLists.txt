@@ -21,6 +21,7 @@ add_executable(ntkernel
     src/kernel/vfs.cpp
     src/kernel/vm.cpp
     src/kernel/regf.cpp
+    src/kernel/cng.cpp
     src/kernel/syscall_dispatch.cpp
     src/syscalls/nt_process.cpp
     src/syscalls/nt_vm.cpp

@@ -600,9 +600,17 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
         "PATHEXT=.COM;.EXE;.BAT;.CMD",
         "TEMP=C:\\Windows\\Temp",
         "TMP=C:\\Windows\\Temp",
-        "USERPROFILE=C:\\Windows",
+        "USERPROFILE=C:\\Users\\Administrator",
         "HOMEDRIVE=C:",
-        "HOMEPATH=\\Windows",
+        "HOMEPATH=\\Users\\Administrator",
+        "APPDATA=C:\\Users\\Administrator\\AppData\\Roaming",
+        "LOCALAPPDATA=C:\\Users\\Administrator\\AppData\\Local",
+        "PUBLIC=C:\\Users\\Public",
+        "ProgramData=C:\\ProgramData",
+        "ALLUSERSPROFILE=C:\\ProgramData",
+        "USERNAME=Administrator",
+        "USERDOMAIN=WINDROID",
+        "COMPUTERNAME=WINDROID",
     };
     size_t pos = 0;
     for (const char* kv : env_vars) {
@@ -701,6 +709,7 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     ctx.teb->ClientId.UniqueProcess = static_cast<HANDLE>(getpid());
     ctx.teb->ClientId.UniqueThread = static_cast<HANDLE>(gettid());
     ctx.teb->ProcessEnvironmentBlock = reinterpret_cast<PVOID>(ctx.peb);
+    init_teb_string(*ctx.teb);
     auto* teb_bytes = reinterpret_cast<uint8_t*>(ctx.teb);
     uint64_t actctx_base = reinterpret_cast<uint64_t>(teb_bytes + 0x290);
     uint64_t list_head = reinterpret_cast<uint64_t>(teb_bytes + 0x298);

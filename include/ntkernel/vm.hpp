@@ -19,6 +19,25 @@ struct VmRegion {
 
 void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t alignment = 65536);
 
+bool readable_user_buffer(const void* buffer, size_t length);
+bool writable_user_buffer(const void* buffer, size_t length);
+
+class PendingUserWrite {
+public:
+    PendingUserWrite() = default;
+    PendingUserWrite(const PendingUserWrite&) = delete;
+    PendingUserWrite& operator=(const PendingUserWrite&) = delete;
+    ~PendingUserWrite();
+    NTSTATUS bind(void* buffer, size_t length);
+    bool put(const void* data, size_t size, size_t start = 0);
+    static std::unique_lock<std::mutex> revoke(uint64_t base, size_t length);
+
+private:
+    int pipe_[2] = {-1, -1};
+    uint64_t address_ = 0;
+    size_t length_ = 0;
+};
+
 class VirtualMemoryManager {
 public:
     static VirtualMemoryManager& instance();
@@ -48,6 +67,7 @@ public:
     void register_view(uint64_t base, size_t size, const std::string& nt_path,
         uint64_t dev = 0, uint64_t ino = 0, bool has_file_id = false);
     void unregister_view(uint64_t base);
+    NTSTATUS flush_view(uint64_t& base, size_t& size);
     bool find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path);
     NTSTATUS are_mapped_files_same(uint64_t addr1, uint64_t addr2);
 

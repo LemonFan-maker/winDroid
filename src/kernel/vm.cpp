@@ -3,7 +3,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -22,8 +26,57 @@ inline uint64_t align_down(uint64_t v, size_t a) {
     return v & ~(static_cast<uint64_t>(a) - 1);
 }
 
+std::mutex write_mutex;
+std::vector<PendingUserWrite*> pending_writes;
 std::mutex g_win_va_mu;
 std::atomic<uint64_t> g_win_va_cursor{0x00006F0000000000ULL};
+}
+
+PendingUserWrite::~PendingUserWrite() {
+    std::lock_guard lock(write_mutex);
+    std::erase(pending_writes, this);
+    if (pipe_[0] >= 0) ::close(pipe_[0]);
+    if (pipe_[1] >= 0) ::close(pipe_[1]);
+}
+
+NTSTATUS PendingUserWrite::bind(void* buffer, size_t length) {
+    std::lock_guard lock(write_mutex);
+    if (length_ || !length || !writable_user_buffer(buffer, length))
+        return STATUS_ACCESS_VIOLATION;
+    if (::pipe2(pipe_, O_CLOEXEC | O_NONBLOCK) != 0)
+        return static_cast<NTSTATUS>(0xc000009au);
+    address_ = reinterpret_cast<uint64_t>(buffer);
+    length_ = length;
+    pending_writes.push_back(this);
+    return STATUS_SUCCESS;
+}
+
+std::unique_lock<std::mutex> PendingUserWrite::revoke(uint64_t base, size_t length) {
+    std::unique_lock lock(write_mutex);
+    for (auto* write : pending_writes) {
+        if (write->address_ < base + length && base < write->address_ + write->length_)
+            write->address_ = 0;
+    }
+    return lock;
+}
+
+bool PendingUserWrite::put(const void* data, size_t size, size_t start) {
+    std::lock_guard lock(write_mutex);
+    if (!address_ || start > length_ || size > length_ - start) return false;
+    // Kernel fault handling, including qemu-user.
+    size_t offset = 0;
+    while (offset < size) {
+        const ssize_t n = std::min<size_t>(4096, size - offset);
+        ssize_t result;
+        do result = ::write(pipe_[1], static_cast<const uint8_t*>(data) + offset, n);
+        while (result < 0 && errno == EINTR);
+        if (result != n) break;
+        do result = ::read(pipe_[0], reinterpret_cast<void*>(address_ + start + offset), n);
+        while (result < 0 && errno == EINTR);
+        if (result != n) break;
+        offset += n;
+    }
+    return offset == size;
 }
 
 void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t alignment) {
@@ -173,6 +226,7 @@ NTSTATUS VirtualMemoryManager::free(uint64_t& base_addr,
     if (free_type & MEM_RELEASE) {
         uint64_t b = it->base;
         size_t s = it->size;
+        auto guard = PendingUserWrite::revoke(b, s);
         munmap(reinterpret_cast<void*>(b), s);
         regions_.erase(it);
         base_addr = b;
@@ -183,6 +237,7 @@ NTSTATUS VirtualMemoryManager::free(uint64_t& base_addr,
     if (free_type & MEM_DECOMMIT) {
         uint64_t aligned_base = align_down(base_addr, ps);
         size_t aligned_size = region_size ? align_up(region_size, ps) : it->size;
+        auto guard = PendingUserWrite::revoke(aligned_base, aligned_size);
         mprotect(reinterpret_cast<void*>(aligned_base), aligned_size, PROT_NONE);
         madvise(reinterpret_cast<void*>(aligned_base), aligned_size, MADV_DONTNEED);
         base_addr = aligned_base;
@@ -215,6 +270,8 @@ NTSTATUS VirtualMemoryManager::protect(uint64_t& base_addr,
         }
     }
 
+    std::unique_lock<std::mutex> guard;
+    if (!(posix_prot & PROT_WRITE)) guard = PendingUserWrite::revoke(aligned_base, aligned_size);
     if (mprotect(reinterpret_cast<void*>(aligned_base), aligned_size, posix_prot) != 0) {
         return STATUS_ACCESS_VIOLATION;
     }
@@ -228,6 +285,78 @@ NTSTATUS VirtualMemoryManager::protect(uint64_t& base_addr,
     return STATUS_SUCCESS;
 }
 
+namespace {
+bool parse_mapping(const char* line, size_t size, VmRegion& region) {
+    uint64_t begin = 0, end = 0;
+    const char* limit = line + size;
+    const auto first = std::from_chars(line, limit, begin, 16);
+    if (first.ec != std::errc{} || first.ptr == limit || *first.ptr != '-') return false;
+    const auto second = std::from_chars(first.ptr + 1, limit, end, 16);
+    if (second.ec != std::errc{} || begin >= end || limit - second.ptr < 5 ||
+        *second.ptr != ' ') return false;
+    const char* perms = second.ptr + 1;
+    region.base = begin;
+    region.size = static_cast<size_t>(end - begin);
+    region.state = MEM_COMMIT;
+    if (perms[2] == 'x' && perms[1] == 'w') region.protect = PAGE_EXECUTE_READWRITE;
+    else if (perms[2] == 'x' && perms[0] == 'r') region.protect = PAGE_EXECUTE_READ;
+    else if (perms[1] == 'w') region.protect = PAGE_READWRITE;
+    else if (perms[0] == 'r') region.protect = PAGE_READONLY;
+    else region.protect = PAGE_NOACCESS;
+    return true;
+}
+
+bool scan_host_mappings(uint64_t address, size_t length, int access, VmRegion* out) {
+    FILE* maps = std::fopen("/proc/self/maps", "r");
+    if (!maps) return false;
+    char* line = nullptr;
+    size_t capacity = 0;
+    bool found = false;
+    for (ssize_t size; (size = getline(&line, &capacity, maps)) > 0;) {
+        VmRegion region{};
+        if (!parse_mapping(line, static_cast<size_t>(size), region)) continue;
+        if (address < region.base) break;
+        if (address - region.base >= region.size) continue;
+        if (out) {
+            *out = region;
+            found = true;
+            break;
+        }
+        if (!(VirtualMemoryManager::nt_protect_to_posix(region.protect) & access)) break;
+        const auto span = std::min<size_t>(length, region.size - (address - region.base));
+        length -= span;
+        if (!length) {
+            found = true;
+            break;
+        }
+        address += span;
+    }
+    std::free(line);
+    std::fclose(maps);
+    return found;
+}
+
+NTSTATUS query_host_mapping(uint64_t addr, VmRegion& out_region) {
+    return scan_host_mappings(addr, 0, 0, &out_region) ?
+        STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+bool user_buffer(const void* buffer, size_t length, int access) {
+    constexpr uint64_t top = 0x00007FFFFFFF0000ULL;
+    auto address = reinterpret_cast<uint64_t>(buffer);
+    if (address < 0x10000 || address >= top || length > top - address) return false;
+    return !length || scan_host_mappings(address, length, access, nullptr);
+}
+}
+
+bool readable_user_buffer(const void* buffer, size_t length) {
+    return user_buffer(buffer, length, PROT_READ);
+}
+
+bool writable_user_buffer(const void* buffer, size_t length) {
+    return user_buffer(buffer, length, PROT_WRITE);
+}
+
 NTSTATUS VirtualMemoryManager::query(uint64_t addr, VmRegion& out_region) {
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -238,31 +367,7 @@ NTSTATUS VirtualMemoryManager::query(uint64_t addr, VmRegion& out_region) {
             }
         }
     }
-    FILE* f = std::fopen("/proc/self/maps", "r");
-    if (f) {
-        char line[512];
-        while (std::fgets(line, sizeof(line), f)) {
-            unsigned long long start = 0, end = 0;
-            char perms[8] = {0};
-            if (std::sscanf(line, "%llx-%llx %7s", &start, &end, perms) == 3) {
-                if (addr >= start && addr < end) {
-                    out_region.base = start;
-                    out_region.size = static_cast<size_t>(end - start);
-                    out_region.state = MEM_COMMIT;
-                    bool r = (perms[0] == 'r'), w = (perms[1] == 'w'), x = (perms[2] == 'x');
-                    if (x && w) out_region.protect = PAGE_EXECUTE_READWRITE;
-                    else if (x && r) out_region.protect = PAGE_EXECUTE_READ;
-                    else if (w) out_region.protect = PAGE_READWRITE;
-                    else if (r) out_region.protect = PAGE_READONLY;
-                    else out_region.protect = PAGE_NOACCESS;
-                    std::fclose(f);
-                    return STATUS_SUCCESS;
-                }
-            }
-        }
-        std::fclose(f);
-    }
-    return STATUS_INVALID_PARAMETER;
+    return query_host_mapping(addr, out_region);
 }
 
 void VirtualMemoryManager::register_image(uint64_t base, size_t size) {
@@ -294,10 +399,36 @@ void VirtualMemoryManager::register_view(uint64_t base, size_t size, const std::
 
 void VirtualMemoryManager::unregister_view(uint64_t base) {
     std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& v : views_) {
+        if (base >= v.base && base < v.base + v.size) PendingUserWrite::revoke(v.base, v.size);
+    }
     views_.erase(std::remove_if(views_.begin(), views_.end(),
         [&](const MappedView& v) { return base >= v.base && base < v.base + v.size; }), views_.end());
     images_.erase(std::remove_if(images_.begin(), images_.end(),
         [&](const auto& img) { return base >= img.first && base < img.first + img.second; }), images_.end());
+}
+
+NTSTATUS VirtualMemoryManager::flush_view(uint64_t& base, size_t& size) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& view : views_) {
+        if (base < view.base || base - view.base >= view.size) continue;
+        const size_t remaining = view.size - static_cast<size_t>(base - view.base);
+        if (size > remaining) return STATUS_INVALID_VIEW_SIZE;
+
+        const size_t page = page_size();
+        const uint64_t aligned_base = align_down(base, page);
+        const size_t length = align_up(static_cast<size_t>(base - aligned_base) +
+            (size ? size : remaining), page);
+        if (::msync(reinterpret_cast<void*>(aligned_base), length, MS_SYNC) != 0) {
+            if (errno == ENOSPC || errno == EDQUOT) return STATUS_DISK_FULL;
+            if (errno == ENOMEM) return STATUS_NOT_MAPPED_VIEW;
+            return STATUS_UNSUCCESSFUL;
+        }
+        base = aligned_base;
+        size = length;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_NOT_MAPPED_VIEW;
 }
 
 bool VirtualMemoryManager::find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path) {

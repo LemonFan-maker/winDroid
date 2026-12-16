@@ -59,6 +59,7 @@ class RegistryManager {
 public:
     static RegistryManager& instance();
 
+    bool persisted_device_ids(std::u16string& ids) const;
     void mount_standard_hives(const std::string& sandbox_root);
     bool mount_hive(const std::string& nt_prefix, const std::string& host_file_path);
     std::string key_display_name(const std::string& normalized_path,

@@ -34,16 +34,27 @@ inline constexpr NTSTATUS STATUS_INVALID_CID = static_cast<NTSTATUS>(0xC000000Bu
 constexpr NTSTATUS STATUS_INVALID_HANDLE = static_cast<NTSTATUS>(0xC0000008u);
 inline constexpr NTSTATUS STATUS_INVALID_PARAMETER = static_cast<NTSTATUS>(0xC000000Du);
 inline constexpr NTSTATUS STATUS_NO_SUCH_FILE = static_cast<NTSTATUS>(0xC000000Fu);
+inline constexpr NTSTATUS STATUS_INVALID_DEVICE_REQUEST = static_cast<NTSTATUS>(0xC0000010u);
 inline constexpr NTSTATUS STATUS_END_OF_FILE = static_cast<NTSTATUS>(0xC0000011u);
 inline constexpr NTSTATUS STATUS_NO_MEMORY = static_cast<NTSTATUS>(0xC0000017u);
 inline constexpr NTSTATUS STATUS_CONFLICTING_ADDRESSES = static_cast<NTSTATUS>(0xC0000018u);
+inline constexpr NTSTATUS STATUS_NOT_MAPPED_VIEW = static_cast<NTSTATUS>(0xC0000019u);
+inline constexpr NTSTATUS STATUS_INVALID_VIEW_SIZE = static_cast<NTSTATUS>(0xC000001Fu);
+inline constexpr NTSTATUS STATUS_INVALID_FILE_FOR_SECTION = static_cast<NTSTATUS>(0xC0000020u);
 inline constexpr NTSTATUS STATUS_ACCESS_DENIED = static_cast<NTSTATUS>(0xC0000022u);
 inline constexpr NTSTATUS STATUS_BUFFER_TOO_SMALL = static_cast<NTSTATUS>(0xC0000023u);
 inline constexpr NTSTATUS STATUS_OBJECT_NAME_NOT_FOUND = static_cast<NTSTATUS>(0xC0000034u);
+inline constexpr NTSTATUS STATUS_OBJECT_NAME_COLLISION = static_cast<NTSTATUS>(0xC0000035u);
+inline constexpr NTSTATUS STATUS_PORT_DISCONNECTED = static_cast<NTSTATUS>(0xC0000037u);
+inline constexpr NTSTATUS STATUS_PORT_CONNECTION_REFUSED = static_cast<NTSTATUS>(0xC0000041u);
 inline constexpr NTSTATUS STATUS_OBJECT_PATH_NOT_FOUND = static_cast<NTSTATUS>(0xC000003Au);
+inline constexpr NTSTATUS STATUS_SECTION_TOO_BIG = static_cast<NTSTATUS>(0xC0000040u);
+inline constexpr NTSTATUS STATUS_SHARING_VIOLATION = static_cast<NTSTATUS>(0xC0000043u);
 inline constexpr NTSTATUS STATUS_SECTION_NOT_IMAGE = static_cast<NTSTATUS>(0xC0000049u);
 inline constexpr NTSTATUS STATUS_INVALID_IMAGE_FORMAT = static_cast<NTSTATUS>(0xC000007Bu);
+inline constexpr NTSTATUS STATUS_DISK_FULL = static_cast<NTSTATUS>(0xC000007Fu);
 inline constexpr NTSTATUS STATUS_NOT_SUPPORTED = static_cast<NTSTATUS>(0xC00000BBu);
+inline constexpr NTSTATUS STATUS_MAPPED_FILE_SIZE_ZERO = static_cast<NTSTATUS>(0xC000011Eu);
 
 inline constexpr ULONG SEC_COMMIT = 0x08000000u;
 inline constexpr ULONG SEC_IMAGE = 0x01000000u;
@@ -282,12 +293,23 @@ struct TEB {
     PVOID ProcessEnvironmentBlock;
     ULONG LastErrorValue;
     ULONG CountOfOwnedCriticalSections;
-    uint8_t Reserved[0x1800 - 0x70];
+    uint8_t Reserved[0x1258 - 0x70];
+    UNICODE_STRING StaticUnicodeString;
+    char16_t StaticUnicodeBuffer[261];
+    uint8_t ReservedTail[0x1800 - 0x1268 - sizeof(StaticUnicodeBuffer)];
 };
 static_assert(offsetof(TEB, NtTib) == 0x00);
 static_assert(offsetof(TEB, ClientId) == 0x40);
 static_assert(offsetof(TEB, ProcessEnvironmentBlock) == 0x60);
 static_assert(offsetof(TEB, LastErrorValue) == 0x68);
+static_assert(offsetof(TEB, StaticUnicodeString) == 0x1258);
+static_assert(offsetof(TEB, StaticUnicodeBuffer) == 0x1268);
+static_assert(sizeof(TEB) == 0x1800);
+
+inline void init_teb_string(TEB& teb) {
+    teb.StaticUnicodeString = {0, sizeof(teb.StaticUnicodeBuffer), 0,
+        reinterpret_cast<PVOID>(teb.StaticUnicodeBuffer)};
+}
 
 inline constexpr uint16_t IMAGE_DOS_SIGNATURE = 0x5A4D;
 inline constexpr uint32_t IMAGE_NT_SIGNATURE = 0x00004550;
