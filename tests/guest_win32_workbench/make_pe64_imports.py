@@ -16,6 +16,7 @@ IMPORTS = [
         "NtSetInformationWorkerFactory",
         "NtQueryInformationWorkerFactory",
         "NtShutdownWorkerFactory",
+        "NtOpenEvent",
     ]),
     ("kernel32.dll", [
         "GetModuleHandleW",
@@ -32,6 +33,9 @@ IMPORTS = [
         "WriteFile",
         "CloseHandle",
         "ExitProcess",
+        "CreateSemaphoreW",
+        "ReleaseSemaphore",
+        "GetLastError",
     ]),
     ("user32.dll", [
         "LoadCursorW",
@@ -69,6 +73,16 @@ IMPORTS = [
         "DispatchMessageW",
         "PostQuitMessage",
         "DefWindowProcW",
+        "SetCapture",
+        "GetCapture",
+        "ReleaseCapture",
+        "SystemParametersInfoW",
+        "InvalidateRect",
+        "GetUpdateRect",
+        "GetUpdateRgn",
+        "GetDC",
+        "ReleaseDC",
+        "WindowFromDC",
     ]),
     ("gdi32.dll", [
         "CreateSolidBrush",
@@ -76,6 +90,8 @@ IMPORTS = [
         "SetBkMode",
         "SetTextColor",
         "ExtTextOutW",
+        "GetStockObject",
+        "CreateRectRgn",
     ]),
 ]
 

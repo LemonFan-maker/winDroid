@@ -171,6 +171,7 @@ struct WinImports {
     NTSTATUS (*NtSetInformationWorkerFactory)(HANDLE, DWORD, const void*, DWORD);
     NTSTATUS (*NtQueryInformationWorkerFactory)(HANDLE, DWORD, void*, DWORD, DWORD*);
     NTSTATUS (*NtShutdownWorkerFactory)(HANDLE, int32_t*);
+    NTSTATUS (*NtOpenEvent)(HANDLE*, DWORD, const void*);
     uint64_t null_ntdll;
 
     HINSTANCE (*GetModuleHandleW)(const WCHAR*);
@@ -187,6 +188,9 @@ struct WinImports {
     BOOL (*WriteFile)(HANDLE, const void*, DWORD, DWORD*, void*);
     BOOL (*CloseHandle)(HANDLE);
     void (*ExitProcess)(UINT);
+    HANDLE (*CreateSemaphoreW)(void*, LONG, LONG, const WCHAR*);
+    BOOL (*ReleaseSemaphore)(HANDLE, LONG, LONG*);
+    DWORD (*GetLastError)(void);
     uint64_t null_kernel32;
 
     HCURSOR (*LoadCursorW)(HINSTANCE, const WCHAR*);
@@ -224,6 +228,16 @@ struct WinImports {
     LRESULT (*DispatchMessageW)(const MSG*);
     void (*PostQuitMessage)(int);
     LRESULT (*DefWindowProcW)(HWND, UINT, WPARAM, LPARAM);
+    HWND (*SetCapture)(HWND);
+    HWND (*GetCapture)(void);
+    BOOL (*ReleaseCapture)(void);
+    BOOL (*SystemParametersInfoW)(UINT, UINT, void*, UINT);
+    BOOL (*InvalidateRect)(HWND, const RECT*, BOOL);
+    BOOL (*GetUpdateRect)(HWND, RECT*, BOOL);
+    int (*GetUpdateRgn)(HWND, HANDLE, BOOL);
+    HDC (*GetDC)(HWND);
+    int (*ReleaseDC)(HWND, HDC);
+    HWND (*WindowFromDC)(HDC);
     uint64_t null_user32;
 
     HBRUSH (*CreateSolidBrush)(DWORD);
@@ -231,6 +245,8 @@ struct WinImports {
     int (*SetBkMode)(HDC, int);
     DWORD (*SetTextColor)(HDC, DWORD);
     BOOL (*ExtTextOutW)(HDC, int, int, UINT, const RECT*, const WCHAR*, UINT, const int*);
+    HANDLE (*GetStockObject)(int);
+    HANDLE (*CreateRectRgn)(int, int, int, int);
     uint64_t null_gdi32;
 };
 
@@ -248,6 +264,7 @@ struct WinImports {
 #define WM_DESTROY 0x0002u
 #define WM_SIZE 0x0005u
 #define WM_PAINT 0x000Fu
+#define WM_ERASEBKGND 0x0014u
 #define WM_NCCREATE 0x0081u
 #define WM_COMMAND 0x0111u
 
@@ -368,7 +385,43 @@ static void add_lv_row(HWND hlv, int row, const WCHAR* c0, const WCHAR* c1, cons
     IMP->SendMessageW(hlv, LVM_SETITEMTEXTW, (WPARAM)row, (LPARAM)&item);
 }
 
+static volatile int erase_count = -1;
+static HDC volatile erase_dc;
+
+static int verify_default_paint(HWND hwnd) {
+    RECT rc;
+    HDC held = IMP->GetDC(hwnd);
+    if (!held || IMP->WindowFromDC(held) != hwnd) return 0;
+    erase_count = 0;
+    if (!IMP->InvalidateRect(hwnd, NULL, 1) || !IMP->GetUpdateRect(hwnd, &rc, 0)) return 0;
+    IMP->DefWindowProcW(hwnd, WM_PAINT, 0, 0);
+    if (erase_count != 1 || IMP->GetUpdateRect(hwnd, &rc, 0) || IMP->WindowFromDC(erase_dc)) return 0;
+    IMP->DefWindowProcW(hwnd, WM_PAINT, 0, 0);
+    if (erase_count != 1 || !IMP->InvalidateRect(hwnd, NULL, 0)) return 0;
+    IMP->DefWindowProcW(hwnd, WM_PAINT, 0, 0);
+    if (erase_count != 1 || IMP->GetUpdateRect(hwnd, &rc, 0)) return 0;
+    if (!IMP->InvalidateRect(hwnd, NULL, 1) || !IMP->InvalidateRect(hwnd, NULL, 0)) return 0;
+    IMP->DefWindowProcW(hwnd, WM_PAINT, 0, 0);
+    if (erase_count != 2 || !IMP->GetUpdateRect(hwnd, &rc, 0)) return 0;
+    HANDLE rgn = IMP->CreateRectRgn(0, 0, 0, 0);
+    if (!rgn || !IMP->InvalidateRect(hwnd, NULL, 1)) return 0;
+    if (IMP->GetUpdateRgn(hwnd, rgn, 1) != 2 || erase_count != 3 || IMP->WindowFromDC(erase_dc)) return 0;
+    IMP->DeleteObject(rgn);
+    PAINTSTRUCT ps;
+    HDC hdc = IMP->BeginPaint(hwnd, &ps);
+    if (!hdc || hdc != erase_dc || erase_count != 4 || !ps.fErase) return 0;
+    if (IMP->WindowFromDC(hdc) != hwnd || !IMP->EndPaint(hwnd, &ps) || IMP->WindowFromDC(hdc)) return 0;
+    if (IMP->WindowFromDC(held) != hwnd || !IMP->ReleaseDC(hwnd, held)) return 0;
+    erase_count = -1;
+    return 1;
+}
+
 static LRESULT WorkbenchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND && wParam && erase_count >= 0) {
+        erase_dc = (HDC)wParam;
+        if (++erase_count == 2) IMP->InvalidateRect(hwnd, NULL, 0);
+        return erase_count < 3;
+    }
     if (msg == WM_NCCREATE) {
         const CREATESTRUCTW* cs = (const CREATESTRUCTW*)lParam;
         if (cs && cs->lpCreateParams) {
@@ -570,13 +623,28 @@ static int verify_threadpool_and_sync(void) {
     IMP->CloseHandle(hiocp);
     g_app.worker_pool_ok = 1;
 
-    HANDLE hev_create = IMP->CreateEventW(NULL, 1, 0, L"Local\\WinDroidStage2Ready");
-    HANDLE hev_open = IMP->OpenEventW(0x1F0003u, 0, L"local\\windroidstage2ready");
-    if (!hev_create || !hev_open) return 0;
-    IMP->SetEvent(hev_create);
-    if (IMP->WaitForSingleObject(hev_open, 0) != 0) return 0;
-    IMP->CloseHandle(hev_open);
-    IMP->CloseHandle(hev_create);
+    HANDLE local = IMP->CreateEventW(NULL, 1, 0, L"Local\\WinDroidStage2Ready");
+    HANDLE plain = IMP->OpenEventW(0x1F0003u, 0, L"WinDroidStage2Ready");
+    HANDLE global = IMP->CreateEventW(NULL, 1, 0, L"Global\\WinDroidStage2Ready");
+    if (!local || !plain || !global || IMP->GetLastError() == 183) return 0;
+    if (IMP->OpenEventW(0x1F0003u, 0, L"local\\WinDroidStage2Ready")
+        || IMP->OpenEventW(0x1F0003u, 0, L"Local\\windroidstage2ready")) return 0;
+    static const WCHAR text[] = L"\\BaseNamedObjects\\windroidstage2ready";
+    struct {
+        WORD length;
+        WORD capacity;
+        const WCHAR* buffer;
+    } name = {sizeof(text) - 2, sizeof(text), text};
+    uint64_t attrs[6] = {sizeof(attrs), 0, (uint64_t)&name, 0x40};
+    HANDLE native = NULL;
+    if (IMP->NtOpenEvent(&native, 0x1F0003u, attrs) != 0 || !native) return 0;
+    if (!IMP->SetEvent(local) || IMP->WaitForSingleObject(plain, 0) != 0
+        || IMP->WaitForSingleObject(native, 0) != 0x102u
+        || !IMP->SetEvent(native) || IMP->WaitForSingleObject(global, 0) != 0) return 0;
+    IMP->CloseHandle(native);
+    IMP->CloseHandle(global);
+    IMP->CloseHandle(plain);
+    IMP->CloseHandle(local);
 
     HANDLE htimer = IMP->CreateWaitableTimerW(NULL, 1, L"Local\\WinDroidStage2Timer");
     if (!htimer) return 0;
@@ -585,8 +653,53 @@ static int verify_threadpool_and_sync(void) {
     if (IMP->WaitForSingleObject(htimer, 50) != 0) return 0;
     IMP->CloseHandle(htimer);
 
+    HANDLE sem = IMP->CreateSemaphoreW(NULL, 1, 1, L"Local\\WinDroidStage2Semaphore");
+    if (!sem) return 0;
+    if (IMP->ReleaseSemaphore(sem, 1, NULL) || IMP->GetLastError() != 0x12au ||
+        IMP->WaitForSingleObject(sem, 0) != 0 || IMP->WaitForSingleObject(sem, 0) != 0x102u) {
+        IMP->CloseHandle(sem);
+        return 0;
+    }
+    LONG previous = -1;
+    if (!IMP->ReleaseSemaphore(sem, 1, &previous) || previous != 0) {
+        IMP->CloseHandle(sem);
+        return 0;
+    }
+    IMP->CloseHandle(sem);
+
     g_app.named_sync_ok = 1;
     return 1;
+}
+
+static int verify_stock_objects(void) {
+    HANDLE white = IMP->GetStockObject(0);
+    HANDLE black = IMP->GetStockObject(4);
+    HANDLE brush = IMP->GetStockObject(18);
+    if (!white || !black || !brush || white == black || brush == white || brush == black) return 0;
+    if (!IMP->GetStockObject(13) || !IMP->GetStockObject(17)) return 0;
+    return brush == IMP->GetStockObject(18) && !IMP->GetStockObject(22);
+}
+
+static int verify_wallpaper(void) {
+    WCHAR initial[260];
+    WCHAR buf[261];
+    buf[0] = 0x6363;
+    if (IMP->SystemParametersInfoW(0x73, 0, buf, 0) || buf[0] != 0x6363) return 0;
+    if (!IMP->SystemParametersInfoW(0x73, 260, initial, 0)) return 0;
+    UINT len = wstr_len(initial);
+    if (len < 4 || len >= 260) return 0;
+    UINT sizes[] = {1, 5, len + 1};
+    for (UINT i = 0; i < 3; ++i) {
+        UINT n = sizes[i];
+        buf[n - 1] = buf[n] = 0x6363;
+        if (!IMP->SystemParametersInfoW(0x73, n, buf, 0) || buf[n - 1] ||
+            buf[n] != 0x6363) return 0;
+        for (UINT j = 0; j < n - 1; ++j) {
+            if (buf[j] != initial[j]) return 0;
+        }
+    }
+    if (!IMP->SystemParametersInfoW(0x14, 0, L"", 0)) return 0;
+    return IMP->SystemParametersInfoW(0x73, 260, buf, 0) && !buf[0];
 }
 
 __attribute__((section(".text.entry")))
@@ -657,6 +770,11 @@ void WorkbenchEntry(void) {
     }
     g_app.hwnd_main = hwnd;
 
+    if (IMP->GetCapture() || IMP->SetCapture(hwnd) || IMP->GetCapture() != hwnd ||
+        !IMP->ReleaseCapture() || IMP->GetCapture()) {
+        IMP->ExitProcess(16);
+    }
+
     const WCHAR* clip_str = L"winDroid-Clipboard-UTF16";
     ULONG_PTR clip_bytes = (ULONG_PTR)(wstr_len(clip_str) + 1) * sizeof(WCHAR);
     HANDLE hglob = IMP->GlobalAlloc(0x0042u, clip_bytes);
@@ -688,6 +806,9 @@ void WorkbenchEntry(void) {
     IMP->UpdateWindow(hwnd);
 
     if (!cmdline_has_interactive()) {
+        if (!verify_wallpaper()) IMP->ExitProcess(17);
+        if (!verify_stock_objects()) IMP->ExitProcess(19);
+        if (!verify_default_paint(hwnd)) IMP->ExitProcess(18);
         IMP->PostMessageW(hwnd, WM_COMMAND, IDM_FILE_SAVE, 0);
     }
 

@@ -33,6 +33,25 @@ typedef struct {
 } RECT;
 
 typedef struct {
+    DWORD size;
+    WCHAR name[32];
+    WCHAR description[128];
+    DWORD flags;
+    WCHAR id[128];
+    WCHAR key[128];
+} DISPLAY_DEVICEW;
+
+typedef struct {
+    DWORD size;
+    RECT monitor;
+    RECT work;
+    DWORD flags;
+    WCHAR name[32];
+} MONITORINFOEXW;
+
+typedef BOOL (*MONITORENUMPROC)(HANDLE, HDC, RECT*, LPARAM);
+
+typedef struct {
     int32_t x;
     int32_t y;
 } POINT;
@@ -182,6 +201,13 @@ struct WinImports {
     LRESULT (*DispatchMessageW)(const MSG*);
     void (*PostQuitMessage)(int);
     LRESULT (*DefWindowProcW)(HWND, UINT, WPARAM, LPARAM);
+    BOOL (*InvalidateRect)(HWND, const RECT*, BOOL);
+    HWND (*WindowFromDC)(HDC);
+    BOOL (*DestroyWindow)(HWND);
+    BOOL (*EnumDisplayDevicesW)(const WCHAR*, DWORD, DISPLAY_DEVICEW*, DWORD);
+    BOOL (*EnumDisplayMonitors)(HDC, const RECT*, MONITORENUMPROC, LPARAM);
+    BOOL (*GetMonitorInfoW)(HANDLE, MONITORINFOEXW*);
+    int (*GetUpdateRgn)(HWND, HANDLE, BOOL);
     uint64_t null_user32;
 
     HBRUSH (*CreateSolidBrush)(DWORD);
@@ -189,7 +215,32 @@ struct WinImports {
     int (*SetBkMode)(HDC, int);
     DWORD (*SetTextColor)(HDC, DWORD);
     BOOL (*ExtTextOutW)(HDC, int, int, UINT, const RECT*, const WCHAR*, UINT, const int*);
+    UINT (*GetBoundsRect)(HDC, RECT*, UINT);
+    HDC (*CreateDCW)(const WCHAR*, const WCHAR*, const WCHAR*, const void*);
+    int (*GetDeviceCaps)(HDC, int);
+    BOOL (*DeleteDC)(HDC);
+    HANDLE (*CreateRectRgn)(int, int, int, int);
+    BOOL (*SetRectRgn)(HANDLE, int, int, int, int);
+    int (*GetRgnBox)(HANDLE, RECT*);
+    int (*GetClipRgn)(HDC, HANDLE);
+    int (*GetRandomRgn)(HDC, HANDLE, int);
+    int (*ExcludeClipRect)(HDC, int, int, int, int);
+    int (*GetClipBox)(HDC, RECT*);
+    HDC (*CreateCompatibleDC)(HDC);
+    HANDLE (*CreateDIBSection)(HDC, const void*, UINT, DWORD**, HANDLE, DWORD);
+    HANDLE (*SelectObject)(HDC, HANDLE);
+    HANDLE (*GetStockObject)(int);
+    DWORD (*SetDCBrushColor)(HDC, DWORD);
+    BOOL (*PatBlt)(HDC, int, int, int, int, DWORD);
+    int (*SelectClipRgn)(HDC, HANDLE);
+    BOOL (*GdiFlush)(void);
+    BOOL (*PolyPatBlt)(HDC, DWORD, const void*, DWORD, DWORD);
+    DWORD (*SetBkColor)(HDC, DWORD);
+    HANDLE (*CreateBitmap)(int, int, UINT, UINT, const void*);
+    BOOL (*BitBlt)(HDC, int, int, int, int, HDC, int, int, DWORD);
     uint64_t null_gdi32;
+    BOOL (*NtGdiFlush)(void);
+    uint64_t null_win32u;
 };
 
 #define IMP ((const struct WinImports*)0x140006000ULL)
@@ -611,6 +662,280 @@ static LRESULT RegEditWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return IMP->DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+static HWND volatile destroy_on_erase;
+static HDC volatile erased_dc;
+
+static LRESULT PaintWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == 0x0081) return 1;
+    if (msg == 0x0014) {
+        if (hwnd == destroy_on_erase) {
+            erased_dc = (HDC)wp;
+            IMP->DestroyWindow(hwnd);
+        }
+        return 1;
+    }
+    return IMP->DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static HWND paint_window(void) {
+    return IMP->CreateWindowExW(0, L"PaintLifetime", L"", 0x80000000u, 0, 0, 16, 16,
+        NULL, NULL, IMP->GetModuleHandleW(NULL), NULL);
+}
+
+struct PaintWorker {
+    HWND other;
+    HWND window;
+    HANDLE ready;
+    HANDLE gate;
+    HDC dc[40];
+};
+
+static DWORD paint_worker(void* arg) {
+    struct PaintWorker* worker = arg;
+    PAINTSTRUCT ps;
+    if (IMP->BeginPaint(worker->other, &ps)) return 1;
+    worker->window = paint_window();
+    if (!worker->window) return 2;
+    for (int i = 0; i < 40; ++i) {
+        worker->dc[i] = IMP->BeginPaint(worker->window, &ps);
+        if (!worker->dc[i]) return 3;
+    }
+    RECT bounds;
+    if (!IMP->GetBoundsRect(worker->dc[0], &bounds, 0)) return 4;
+    IMP->SetEvent(worker->ready);
+    if (IMP->WaitForSingleObject(worker->gate, 10000)) return 5;
+    return IMP->GetBoundsRect(worker->dc[0], &bounds, 0) ? 0 : 6;
+}
+
+static int verify_system_region(HINSTANCE instance) {
+    HWND parent = IMP->CreateWindowExW(0, L"PaintLifetime", L"", 0x90000000u, 31, 39, 32, 32,
+        NULL, NULL, instance, NULL);
+    if (!parent) return 0;
+    HWND child = IMP->CreateWindowExW(0, L"PaintLifetime", L"", 0x50000000u, 4, -2, 12, 10,
+        parent, NULL, instance, NULL);
+    if (!child || !IMP->InvalidateRect(child, NULL, 1)) return 0;
+    HANDLE rgn = IMP->CreateRectRgn(0, 0, 0, 0);
+    PAINTSTRUCT ps;
+    HDC dc = IMP->BeginPaint(child, &ps);
+    RECT rc;
+    if (!dc || !rgn || IMP->GetRandomRgn(dc, rgn, 4) != 1 || IMP->GetRgnBox(rgn, &rc) != 2 ||
+        rc.left != 35 || rc.top != 39 || rc.right != 47 || rc.bottom != 47) return 0;
+    IMP->DeleteObject(rgn);
+    return IMP->EndPaint(child, &ps) && IMP->DestroyWindow(child) && IMP->DestroyWindow(parent);
+}
+
+static int verify_paint_lifetime(HINSTANCE instance) {
+    WNDCLASSEXW wc;
+    mem_zero(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = instance;
+    wc.lpfnWndProc = PaintWndProc;
+    wc.lpszClassName = L"PaintLifetime";
+    if (!IMP->RegisterClassExW(&wc) || !verify_system_region(instance)) return 0;
+    PAINTSTRUCT ps;
+    ps.hdc = NULL;
+    HWND w = paint_window();
+    destroy_on_erase = w;
+    if (!w || !IMP->InvalidateRect(w, NULL, 1) || IMP->BeginPaint(w, &ps)) return 0;
+    if (ps.hdc || !erased_dc || IMP->WindowFromDC(erased_dc) || IMP->BeginPaint(w, &ps)) return 0;
+    destroy_on_erase = NULL;
+    w = paint_window();
+    if (!w || !IMP->InvalidateRect(w, NULL, 1)) return 0;
+    RECT update;
+    HANDLE dirty = IMP->CreateRectRgn(0, 0, 0, 0);
+    if (!dirty || IMP->GetUpdateRgn(w, dirty, 0) != 2 || IMP->GetRgnBox(dirty, &update) != 2 ||
+        update.left || update.top || update.right != 16 || update.bottom != 16) return 0;
+    for (int round = 0; round < 2; ++round) {
+        struct PaintWorker workers[2];
+        HANDLE threads[2];
+        HANDLE gate = IMP->CreateEventW(NULL, 1, 0, NULL);
+        if (!gate) return 0;
+        for (int i = 0; i < 2; ++i) {
+            workers[i].other = w;
+            workers[i].gate = gate;
+            workers[i].ready = IMP->CreateEventW(NULL, 1, 0, NULL);
+            if (!workers[i].ready) return 0;
+            threads[i] = IMP->CreateThread(NULL, 0, paint_worker, &workers[i], 0, NULL);
+            if (!threads[i]) return 0;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (IMP->WaitForSingleObject(workers[i].ready, 10000)) return 0;
+            RECT bounds;
+            if (IMP->GetBoundsRect(workers[i].dc[0], &bounds, 0)) return 0;
+            for (int j = 0; j < 40; ++j)
+                if (IMP->WindowFromDC(workers[i].dc[j]) != workers[i].window) return 0;
+        }
+        IMP->SetEvent(gate);
+        for (int i = 0; i < 2; ++i) {
+            DWORD status;
+            if (IMP->WaitForSingleObject(threads[i], 10000) ||
+                !IMP->GetExitCodeThread(threads[i], &status) || status) return 0;
+            for (int j = 0; j < 40; ++j)
+                if (IMP->WindowFromDC(workers[i].dc[j])) return 0;
+            IMP->CloseHandle(threads[i]);
+            IMP->CloseHandle(workers[i].ready);
+        }
+        IMP->CloseHandle(gate);
+    }
+    HDC dc = IMP->BeginPaint(w, &ps);
+    if (!dc || IMP->GetUpdateRgn(w, dirty, 0) != 1 || IMP->GetRgnBox(dirty, &update) != 1 ||
+        update.left || update.top || update.right || update.bottom) return 0;
+    IMP->DeleteObject(dirty);
+    return IMP->DestroyWindow(w) && !IMP->WindowFromDC(dc);
+}
+
+static int display_name_is(const WCHAR* actual, const WCHAR* expected) {
+    for (unsigned i = 0; i < 32; ++i) {
+        if (actual[i] != expected[i]) return 0;
+        if (!actual[i]) return 1;
+    }
+    return 0;
+}
+
+struct DisplayCheck {
+    DISPLAY_DEVICEW adapter;
+    int width;
+    int height;
+    int count;
+};
+
+static BOOL check_monitor(HANDLE monitor, HDC dc, RECT* area, LPARAM data) {
+    struct DisplayCheck* check = (struct DisplayCheck*)data;
+    MONITORINFOEXW info;
+    info.size = sizeof(info);
+    if (!monitor || dc || !IMP->GetMonitorInfoW(monitor, &info) ||
+        !display_name_is(info.name, check->adapter.name) || info.flags != 1 ||
+        info.monitor.left || info.monitor.top || info.monitor.right != check->width ||
+        info.monitor.bottom != check->height || area->left || area->top ||
+        area->right != check->width || area->bottom != check->height) {
+        check->count = -1;
+        return 0;
+    }
+    ++check->count;
+    return 1;
+}
+
+static int verify_batch(void) {
+    DWORD header[10] = {40, 16, (DWORD)-32, 0x200001, 0, 0, 0, 0, 0, 0};
+    DWORD* bits = NULL;
+    HDC dc = IMP->CreateCompatibleDC(NULL);
+    HANDLE dib = IMP->CreateDIBSection(dc, header, 0, &bits, NULL, 0);
+    HANDLE old = IMP->SelectObject(dc, dib);
+    HANDLE rgn = IMP->CreateRectRgn(2, 1, 6, 5);
+    if (!dc || !dib || !old || !bits || !rgn) return 0;
+    IMP->SelectObject(dc, IMP->GetStockObject(18));
+    for (int i = 0; i < 16 * 32; ++i) bits[i] = 0xff000000;
+    IMP->SetDCBrushColor(dc, 0x1456ba);
+    uint64_t teb;
+    __asm__ volatile("mov %0, x18" : "=r"(teb));
+    const volatile DWORD* count = (const volatile DWORD*)(teb + 0x1740);
+    if (!IMP->PatBlt(dc, 2, 1, 4, 3, 0xf00021) || *count) return 0;
+    IMP->SetDCBrushColor(dc, 0x172563);
+    if (!IMP->PatBlt(dc, 1, 2, 4, 3, 0xf00021) || !IMP->GdiFlush() ||
+        bits[18] != 0xffba5614 || bits[33] != 0xff632517 ||
+        bits[34] != 0xff632517 || bits[38] != 0xff000000) return 0;
+    HDC out = IMP->CreateCompatibleDC(NULL);
+    HANDLE ddb = IMP->CreateBitmap(16, 32, 1, 32, NULL);
+    if (!out || !ddb || IMP->SelectObject(dc, ddb) != dib) return 0;
+    HANDLE prev = IMP->SelectObject(out, dib);
+    if (!prev) return 0;
+    RECT box;
+    if (IMP->SelectClipRgn(dc, rgn) != 2 || IMP->GetClipBox(dc, &box) != 2 ||
+        box.left != 2 || box.top != 1 || box.right != 6 || box.bottom != 5 ||
+        IMP->SelectClipRgn(dc, NULL) != 2 || IMP->GetClipBox(dc, &box) != 2 ||
+        box.left || box.top || box.right != 16 || box.bottom != 32) return 0;
+    struct {
+        int x, y, w, h;
+        HANDLE brush;
+    } span = {0, 0, 2, 2, IMP->GetStockObject(0)};
+    RECT rect = {8, 0, 10, 2};
+    WCHAR letter = 'G';
+    IMP->SetBkColor(dc, 0x173659);
+    IMP->SetBkMode(dc, 1);
+    IMP->SetTextColor(dc, 0xffffff);
+    if (!IMP->PolyPatBlt(dc, 0xf00021, &span, 1, 0) ||
+        !IMP->ExtTextOutW(dc, 0, 0, 2, &rect, NULL, 0, NULL) ||
+        !IMP->ExtTextOutW(dc, 1, 8, 0, NULL, &letter, 1, NULL) ||
+        !*count || !IMP->GdiFlush() || *count ||
+        !IMP->BitBlt(out, 0, 0, 16, 32, dc, 0, 0, 0xcc0020) ||
+        bits[0] != 0xffffffff ||
+        bits[8] != 0xff593617 || bits[10] != 0xff000000) return 0;
+    DWORD ink = 0;
+    for (int i = 16 * 8; i < 16 * 32; ++i) ink |= bits[i] & 0xffffff;
+    if (!ink) return 0;
+    WCHAR pair[] = {'A', 'B'};
+    int dx[] = {11, 6};
+    RECT edge = {12, 0, 16, 4};
+    if (!IMP->ExtTextOutW(dc, 12, 0, 6, &edge, pair, 2, dx) ||
+        *count != 1 || IMP->NtGdiFlush() || *count ||
+        !IMP->BitBlt(out, 0, 0, 16, 32, dc, 0, 0, 0xcc0020) ||
+        bits[12] != 0xff000000) return 0;
+    IMP->SelectObject(dc, IMP->GetStockObject(16));
+    if (!IMP->DeleteObject(rgn) || !IMP->GdiFlush() || IMP->GetRgnBox(rgn, &box)) return 0;
+    IMP->SelectObject(dc, old);
+    IMP->SelectObject(out, prev);
+    IMP->DeleteObject(dib);
+    IMP->DeleteObject(ddb);
+    return IMP->DeleteDC(out) && IMP->DeleteDC(dc);
+}
+
+static int verify_region(HDC dc) {
+    RECT box;
+    HANDLE rgn = IMP->CreateRectRgn(2, 1, 6, 5);
+    if (!rgn) return 0;
+    int ok = IMP->SelectClipRgn(dc, rgn) == 2 &&
+        IMP->SetRectRgn(rgn, 7, 5, 3, 2) &&
+        IMP->GetClipBox(dc, &box) == 2 &&
+        box.left == 2 && box.top == 1 && box.right == 6 && box.bottom == 5 &&
+        IMP->SelectClipRgn(dc, rgn) == 2 &&
+        IMP->GetClipBox(dc, &box) == 2 &&
+        box.left == 3 && box.top == 2 && box.right == 7 && box.bottom == 5 &&
+        IMP->ExcludeClipRect(dc, 4, 3, 6, 4) == 3 &&
+        IMP->GetClipRgn(dc, rgn) == 1 &&
+        IMP->GetRgnBox(rgn, &box) == 3 &&
+        box.left == 3 && box.top == 2 && box.right == 7 && box.bottom == 5 &&
+        IMP->SetRectRgn(rgn, 1, 0, 1, 6) &&
+        IMP->SelectClipRgn(dc, rgn) == 1 &&
+        IMP->GetClipRgn(dc, rgn) == 1 &&
+        IMP->GetRgnBox(rgn, &box) == 1 &&
+        !box.left && !box.top && !box.right && !box.bottom;
+    IMP->DeleteObject(rgn);
+    return ok;
+}
+
+static int verify_display(void) {
+    struct DisplayCheck check;
+    DISPLAY_DEVICEW device;
+    DISPLAY_DEVICEW* adapter = &check.adapter;
+    adapter->size = sizeof(*adapter);
+    device.size = sizeof(device);
+    if (!IMP->EnumDisplayDevicesW(NULL, 0, adapter, 0) || adapter->flags != 5 ||
+        !display_name_is(adapter->name, L"\\\\.\\DISPLAY1") ||
+        adapter->id[0] || adapter->key[0] || IMP->EnumDisplayDevicesW(NULL, 1, &device, 0) ||
+        !IMP->EnumDisplayDevicesW(adapter->name, 0, &device, 0) || device.flags != 1 ||
+        !display_name_is(device.name, L"\\\\.\\DISPLAY1\\Monitor0") ||
+        device.id[0] || device.key[0] || IMP->EnumDisplayDevicesW(adapter->name, 1, &device, 0) ||
+        IMP->EnumDisplayDevicesW(L"\\\\.\\DISPLAY2", 0, &device, 0) ||
+        IMP->EnumDisplayDevicesW(adapter->name, 0, &device, 1) ||
+        IMP->EnumDisplayDevicesW(NULL, 0, &device, 2)) return 0;
+    HDC dc = IMP->CreateDCW(NULL, adapter->name, NULL, NULL);
+    if (!dc) return 0;
+    check.width = IMP->GetDeviceCaps(dc, 8);
+    check.height = IMP->GetDeviceCaps(dc, 10);
+    int bpp = IMP->GetDeviceCaps(dc, 12);
+    int planes = IMP->GetDeviceCaps(dc, 14);
+    int region_ok = verify_region(dc);
+    if (!IMP->DeleteDC(dc) || !region_ok || check.width <= 0 || check.height <= 0 ||
+        bpp != 32 || planes != 1) return 0;
+    check.count = 0;
+    if (!IMP->EnumDisplayMonitors(NULL, NULL, check_monitor, (LPARAM)&check) ||
+        check.count != 1) return 0;
+    HCURSOR cursor = IMP->LoadCursorW(NULL, (const WCHAR*)32512);
+    MONITORINFOEXW info;
+    info.size = sizeof(info);
+    return cursor && !IMP->GetMonitorInfoW(cursor, &info);
+}
+
 __attribute__((section(".text.entry")))
 void WinMainCRTStartup(void) {
     mem_zero(&g_st, sizeof(g_st));
@@ -618,6 +943,9 @@ void WinMainCRTStartup(void) {
 
     HINSTANCE hinst = IMP->GetModuleHandleW(NULL);
     g_st.main_tid = IMP->GetCurrentThreadId();
+    if (!g_st.interactive && !verify_batch()) IMP->ExitProcess(22);
+    if (!g_st.interactive && !verify_display()) IMP->ExitProcess(21);
+    if (!g_st.interactive && !verify_paint_lifetime(hinst)) IMP->ExitProcess(20);
 
     WNDCLASSEXW wc;
     mem_zero(&wc, sizeof(wc));

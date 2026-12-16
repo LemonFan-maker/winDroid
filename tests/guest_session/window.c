@@ -34,7 +34,18 @@ typedef struct {
     "ret\n" \
     );
 
+DEFINE_NT_SYSCALL(NtWaitForSingleObject_raw, 0x0004)
 DEFINE_NT_SYSCALL(NtWriteFile_raw, 0x0008)
+DEFINE_NT_SYSCALL(NtReleaseSemaphore_raw, 0x000A)
+DEFINE_NT_SYSCALL(NtSetEvent_raw, 0x000E)
+DEFINE_NT_SYSCALL(NtClose_raw, 0x000F)
+DEFINE_NT_SYSCALL(NtDuplicateObject_raw, 0x003C)
+DEFINE_NT_SYSCALL(NtOpenEvent_raw, 0x0040)
+DEFINE_NT_SYSCALL(NtCreateEvent_raw, 0x0048)
+DEFINE_NT_SYSCALL(NtQueryEvent_raw, 0x0056)
+DEFINE_NT_SYSCALL(NtWaitForMultipleObjects_raw, 0x005B)
+DEFINE_NT_SYSCALL(NtCreateSemaphore_raw, 0x00C2)
+DEFINE_NT_SYSCALL(NtOpenSemaphore_raw, 0x0136)
 DEFINE_NT_SYSCALL(NtTerminateProcess_raw, 0x002C)
 #ifdef SECOND_CHANCE
 DEFINE_NT_SYSCALL(NtRaiseException_raw, 0x0174)
@@ -47,6 +58,7 @@ DEFINE_NT_SYSCALL(NtUserCreateWindowEx_raw, 0x110A)
 DEFINE_NT_SYSCALL(NtUserShowWindow_raw, 0x110E)
 DEFINE_NT_SYSCALL(NtUserGetForegroundWindow_raw, 0x1108)
 DEFINE_NT_SYSCALL(NtUserSetWindowPos_raw, 0x110F)
+DEFINE_NT_SYSCALL(NtUserSetShellWindowEx_raw, 0x1568)
 DEFINE_NT_SYSCALL(NtUserMoveWindow_raw, 0x111D)
 DEFINE_NT_SYSCALL(NtUserDeferWindowPosAndBand_raw, 0x13D7)
 DEFINE_NT_SYSCALL(NtUserPeekMessage_raw, 0x1114)
@@ -85,6 +97,96 @@ static uint64_t send_sync(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp)
     return NtUserMessageCall_raw(hwnd, msg, wp, lp, 0, 0x02b1, 0, 0, 0, 0, 0, 0);
 }
 
+static HANDLE session_semaphore(int create) {
+    static const uint16_t text[] = L"\\BaseNamedObjects\\SessionSemaphore";
+    struct {
+        uint16_t length;
+        uint16_t capacity;
+        const uint16_t* buffer;
+    } name = {sizeof(text) - 2, sizeof(text), text};
+    uint64_t attrs[6] = {sizeof(attrs), 0, (uint64_t)&name, 0x40};
+    HANDLE sem = 0;
+    uint64_t status = create
+        ? NtCreateSemaphore_raw((uint64_t)&sem, 0x1f0003, (uint64_t)attrs, 1, 1, 0, 0, 0, 0, 0, 0, 0)
+        : NtOpenSemaphore_raw((uint64_t)&sem, 0x1f0003, (uint64_t)attrs, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (status || !sem) fail_test(output, "Named session semaphore", 35);
+    return sem;
+}
+
+static ULONG try_wait(HANDLE sem) {
+    int64_t zero = 0;
+    return (ULONG)NtWaitForSingleObject_raw(sem, 0, (uint64_t)&zero, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+static ULONG release(HANDLE sem, int32_t count, int32_t* prev) {
+    return (ULONG)NtReleaseSemaphore_raw(sem, count, (uint64_t)prev, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+static void test_semaphore(uint64_t peer) {
+    HANDLE sem = session_semaphore(1);
+    int32_t prev = -1;
+    if (try_wait(sem) || release(sem, 2, &prev) != 0xc0000047u || prev != -1 ||
+        try_wait(sem) != 0x102 || release(sem, 1, &prev) || prev != 0)
+        fail_test(output, "Shared semaphore limit on empty object", 36);
+    if (send_sync(peer, 0x8004, 0, 0) != 1 || try_wait(sem) || try_wait(sem) != 0x102)
+        fail_test(output, "Peer changed shared semaphore count", 37);
+    NtClose_raw(sem, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    write_msg(output, "[PASS] Shared semaphore limit and previous count\n");
+}
+
+static ULONG session_event(HANDLE* handle, int create) {
+    static const uint16_t text[] = L"\\BaseNamedObjects\\WinDroidSessionEvent";
+    struct {
+        uint16_t length;
+        uint16_t capacity;
+        const uint16_t* buffer;
+    } name = {sizeof(text) - 2, sizeof(text), text};
+    uint64_t attrs[6] = {sizeof(attrs), 0, (uint64_t)&name, 0x40};
+    return create
+        ? NtCreateEvent_raw((uint64_t)handle, 0x1f0003, (uint64_t)attrs, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        : NtOpenEvent_raw((uint64_t)handle, 0x1f0003, (uint64_t)attrs, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+static int event_state(HANDLE handle, uint32_t expected) {
+    uint32_t fields[2] = {7, 9};
+    ULONG len = 0;
+    return !NtQueryEvent_raw(handle, 0, (uint64_t)fields, 8, (uint64_t)&len, 0, 0, 0, 0, 0, 0, 0)
+        && len == 8 && !fields[0] && fields[1] == expected;
+}
+
+static ULONG wait_events(HANDLE first, HANDLE second, ULONG mode) {
+    int64_t zero = 0;
+    HANDLE events[2] = {first, second};
+    return NtWaitForMultipleObjects_raw(2, (uint64_t)events, mode, 0, (uint64_t)&zero,
+        0, 0, 0, 0, 0, 0, 0);
+}
+
+static void test_event(uint64_t peer) {
+    HANDLE event = 0, copy = 0;
+    if (session_event(&event, 1) || !event
+        || NtDuplicateObject_raw(~0ULL, event, ~0ULL, (uint64_t)&copy, 0, 0, 2, 0, 0, 0, 0, 0)
+        || !copy || NtClose_raw(event, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        fail_test(output, "Named event duplicate", 39);
+    HANDLE local = 0;
+    if (NtCreateEvent_raw((uint64_t)&local, 0x1f0003, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        || wait_events(local, copy, 1) != 0x102)
+        fail_test(output, "Unsignaled local and shared events", 43);
+    if (send_sync(peer, 0x8005, 0, 0) != 1 || !event_state(copy, 1) || try_wait(copy) || try_wait(copy))
+        fail_test(output, "Shared manual event", 40);
+    if (wait_events(local, copy, 1) != 1 || wait_events(copy, local, 0) != 0x102
+        || NtSetEvent_raw(local, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        || wait_events(copy, local, 1) || wait_events(local, copy, 0)
+        || try_wait(local) != 0x102 || try_wait(copy)
+        || NtClose_raw(local, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        fail_test(output, "Mixed shared and local event wait", 44);
+    write_msg(output, "[PASS] Shared and local WaitAny and WaitAll\n");
+    event = 0;
+    if (NtClose_raw(copy, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        || session_event(&event, 0) != 0xc0000034u || event)
+        fail_test(output, "Shared event last close", 41);
+    write_msg(output, "[PASS] Shared event duplicate, query and last close\n");
+}
+
 static uint64_t window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
     if (msg == 0x0081) return 1; // WM_NCCREATE
     if (msg == 0x8001) { // The sender is itself waiting inside SendMessage.
@@ -94,6 +196,24 @@ static uint64_t window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t l
     if (msg == 0x8003) {
         // Exit while the other client is inside SendMessage.
         NtTerminateProcess_raw((uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if (msg == 0x8004) {
+        HANDLE sem = session_semaphore(0);
+        int32_t prev = -1;
+        if (release(sem, 1, &prev) != 0xc0000047u || prev != -1 ||
+            release(sem, INT32_MAX, &prev) != 0xc0000047u || prev != -1)
+            fail_test(output, "Shared semaphore limit", 38);
+        NtClose_raw(sem, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        return 1;
+    }
+    if (msg == 0x8005) {
+        HANDLE event = 0;
+        int32_t prev = -1;
+        if (session_event(&event, 0) || !event_state(event, 0)
+            || NtSetEvent_raw(event, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) || prev
+            || NtClose_raw(event, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            fail_test(output, "Shared event signal", 42);
+        return 1;
     }
     if (msg == 0x000c) { // WM_SETTEXT
         const uint16_t* text = (const uint16_t*)lp;
@@ -259,6 +379,13 @@ void GuiTestEntry(void* peb_arg) {
         }
 #endif
         if (msg[1] == 0x10) break; // WM_CLOSE
+        if (msg[1] == 0x111 && (msg[2] == 901 || msg[2] == 902)) {
+            uint64_t after = msg[2] == 901 ? (uint64_t)-1 : (uint64_t)-2;
+            NtUserSetWindowPos_raw(hwnd, after, 0, 0, 0, 0, 0x13, 0, 0, 0, 0, 0);
+        }
+        if (msg[1] == 0x111 && (msg[2] == 903 || msg[2] == 904)) {
+            NtUserSetShellWindowEx_raw(msg[2] == 903 ? hwnd : 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
         if (msg[1] == 0x111 && msg[2] > 0xffff) {
             uint64_t peer = msg[2];
             volatile uint32_t* last_error = (volatile uint32_t*)(teb + 0x68);
@@ -269,6 +396,8 @@ void GuiTestEntry(void* peb_arg) {
                     fail_test(output, "Receiver disconnect did not unblock the call", 25);
                 break;
             }
+            test_semaphore(peer);
+            test_event(peer);
             uint64_t token = 0x1122334455667788ULL;
             if (send_sync(peer, 0x8001, hwnd, token) != ((token ^ 0x123456789abcdef0ULL) + 7))
                 fail_test(output, "Nested cross-process LRESULT", 21);

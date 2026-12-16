@@ -39,7 +39,7 @@ def wait_socket(server, sock):
 
 
 def frame(name):
-    sock = Path.cwd() / (name + ".sock")
+    sock = Path(name + ".sock")
     out = Path(name + ".ppm")
     with subprocess.Popen([*RUN, "--server", sock, "--wait-clients", "1",
                            "--timeout", "8", "--dump-ppm", out]) as server:
@@ -62,7 +62,7 @@ def desktop_test():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    sock = Path.cwd() / "desktop.sock"
+    sock = Path("desktop.sock")
 
     def request(path, method="GET", viewer=False):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
@@ -94,7 +94,7 @@ def desktop_test():
         return bmp[i:i+3][::-1].hex()
 
     if NATIVE and ROOT and (ROOT / "Windows/System32/winver.exe").is_file():
-        launch_sock = Path.cwd() / "launch.sock"
+        launch_sock = Path("launch.sock")
         with subprocess.Popen([*RUN, "--server", launch_sock, "--listen", str(port), "--launcher",
                                "--root", ROOT, TRAP, "--wait-clients", "1", "--timeout", "10"]) as srv:
             try:
@@ -175,6 +175,34 @@ def desktop_test():
         action(hwnd, "activate")
         first_when(lambda w: w["active"])
         assert pixel(request("/frame.bmp")[0], 281, 200) == "00ff00"
+
+        def change_band(command):
+            before = request("/status.json")["rev"]
+            request(f"/input?op=cmd&id={command}", "POST")
+            wait_status(lambda st: st["rev"] > before)
+
+        def activate_other(color):
+            action(other["hwnd"], "activate")
+            wait_status(lambda st: st["windows"][1]["active"])
+            assert pixel(request("/frame.bmp")[0], 281, 200) == color
+
+        change_band(901)
+        activate_other("00ff00")
+        request("/input?op=click&x=281&y=200", "POST")
+        first_when(lambda w: w["active"])
+        change_band(902)
+        activate_other("0078d4")
+        change_band(903)
+        assert pixel(request("/frame.bmp")[0], 281, 200) == "00ff00"
+        request("/input?op=click&x=281&y=200", "POST")
+        first_when(lambda w: w["active"])
+        activate_other("00ff00")
+        change_band(904)
+        assert pixel(request("/frame.bmp")[0], 281, 200) == "0078d4"
+        action(hwnd, "activate")
+        first_when(lambda w: w["active"])
+        print("[PASS] Desktop, normal and topmost ordering and hit testing")
+
         action(hwnd, "minimize")
         wait_status(lambda st: st["windows"][1]["active"])
         assert pixel(request("/frame.bmp")[0], 281, 200) == "0078d4"

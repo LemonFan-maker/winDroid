@@ -66,36 +66,48 @@ typedef struct __attribute__((aligned(16))) {
 DEFINE_NT_SYSCALL(NtWaitForSingleObject_raw, 0x0004)
 DEFINE_NT_SYSCALL(NtReadFile_raw, 0x0006)
 DEFINE_NT_SYSCALL(NtWriteFile_raw, 0x0008)
+DEFINE_NT_SYSCALL(NtReleaseSemaphore_raw, 0x000A)
+DEFINE_NT_SYSCALL(NtSetEvent_raw, 0x000E)
 DEFINE_NT_SYSCALL(NtClose_raw, 0x000F)
 DEFINE_NT_SYSCALL(NtQueryObject_raw, 0x0010)
+DEFINE_NT_SYSCALL(NtQueryInformationFile_raw, 0x0011)
 DEFINE_NT_SYSCALL(NtOpenKey_raw, 0x0012)
 DEFINE_NT_SYSCALL(NtQueryKey_raw, 0x0016)
 DEFINE_NT_SYSCALL(NtQueryValueKey_raw, 0x0017)
 DEFINE_NT_SYSCALL(NtAllocateVirtualMemory_raw, 0x0018)
+DEFINE_NT_SYSCALL(NtQueryInformationProcess_raw, 0x0019)
 DEFINE_NT_SYSCALL(NtSetInformationProcess_raw, 0x001C)
 DEFINE_NT_SYSCALL(NtFreeVirtualMemory_raw, 0x001E)
 DEFINE_NT_SYSCALL(NtQueryInformationToken_raw, 0x0021)
+DEFINE_NT_SYSCALL(NtSetInformationFile_raw, 0x0027)
 DEFINE_NT_SYSCALL(NtMapViewOfSection_raw, 0x0028)
 DEFINE_NT_SYSCALL(NtUnmapViewOfSection_raw, 0x002A)
+DEFINE_NT_SYSCALL(NtFlushVirtualMemory_raw, 0x00F4)
 DEFINE_NT_SYSCALL(NtTerminateProcess_raw, 0x002C)
 DEFINE_NT_SYSCALL(NtOpenProcessTokenEx_raw, 0x0030)
 DEFINE_NT_SYSCALL(NtQueryPerformanceCounter_raw, 0x0031)
 DEFINE_NT_SYSCALL(NtOpenFile_raw, 0x0033)
 DEFINE_NT_SYSCALL(NtDelayExecution_raw, 0x0034)
 DEFINE_NT_SYSCALL(NtQuerySystemInformation_raw, 0x0036)
+DEFINE_NT_SYSCALL(NtFsControlFile_raw, 0x0039)
+DEFINE_NT_SYSCALL(NtDuplicateObject_raw, 0x003C)
 DEFINE_NT_SYSCALL(NtOpenEvent_raw, 0x0040)
 DEFINE_NT_SYSCALL(NtContinue_raw, 0x0043)
+DEFINE_NT_SYSCALL(NtCreateEvent_raw, 0x0048)
 DEFINE_NT_SYSCALL(NtCreateSection_raw, 0x004A)
 DEFINE_NT_SYSCALL(NtTerminateThread_raw, 0x0053)
 DEFINE_NT_SYSCALL(NtCreateFile_raw, 0x0055)
 DEFINE_NT_SYSCALL(NtQuerySystemTime_raw, 0x005A)
+DEFINE_NT_SYSCALL(NtWaitForMultipleObjects_raw, 0x005B)
 DEFINE_NT_SYSCALL(NtAllocateReserveObject_raw, 0x0074)
 DEFINE_NT_SYSCALL(NtAlpcConnectPortEx_raw, 0x007C)
 DEFINE_NT_SYSCALL(NtAlpcCreatePort_raw, 0x007D)
+DEFINE_NT_SYSCALL(NtAlpcConnectPort_raw, 0x007E)
 DEFINE_NT_SYSCALL(NtAlpcSendWaitReceivePort_raw, 0x008A)
 DEFINE_NT_SYSCALL(NtAlpcSetInformation_raw, 0x008F)
 DEFINE_NT_SYSCALL(NtAreMappedFilesTheSame_raw, 0x0090)
 DEFINE_NT_SYSCALL(NtCreateIoCompletion_raw, 0x00B2)
+DEFINE_NT_SYSCALL(NtCreateSemaphore_raw, 0x00C2)
 DEFINE_NT_SYSCALL(NtCreateWorkerFactory_raw, 0x00D5)
 DEFINE_NT_SYSCALL(NtQuerySystemInformationEx_raw, 0x016E)
 DEFINE_NT_SYSCALL(NtReleaseWorkerFactoryWorker_raw, 0x017E)
@@ -224,6 +236,160 @@ static void fail_and_exit(HANDLE h_out, const char* reason, int code) {
     for (;;) {}
 }
 
+static void check_file_sharing(HANDLE out, OBJECT_ATTRIBUTES* oa) {
+    const ULONG conflict = 0xc0000043u;
+    IO_STATUS_BLOCK iosb = {0};
+    HANDLE file = 0;
+    HANDLE duplicate = 0;
+    HANDLE other = 0;
+    if (NtCreateFile_raw((uint64_t)&file, 0xc0100080u, (uint64_t)oa, (uint64_t)&iosb,
+            0, 0, 0, 1, 0, 0, 0) ||
+        NtDuplicateObject_raw((uint64_t)-1, file, (uint64_t)-1, (uint64_t)&duplicate,
+            0, 0, 2, 0, 0, 0, 0)) {
+        fail_and_exit(out, "Exclusive open or duplicate failed", 110);
+    }
+    NtClose_raw(file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if ((ULONG)NtOpenFile_raw((uint64_t)&other, 0x10080, (uint64_t)oa, (uint64_t)&iosb,
+            7, 0, 0, 0, 0, 0, 0) != conflict || other ||
+        (ULONG)NtCreateFile_raw((uint64_t)&other, 0x40000000u, (uint64_t)oa, (uint64_t)&iosb,
+            0, 0, 7, 5, 0, 0, 0) != conflict || other ||
+        (ULONG)NtCreateFile_raw((uint64_t)&other, 0x10000, (uint64_t)oa, (uint64_t)&iosb,
+            0, 0, 7, 0, 0, 0, 0) != conflict || other ||
+        (ULONG)NtOpenFile_raw((uint64_t)&other, 1, (uint64_t)oa, (uint64_t)&iosb,
+            7, 0, 0, 0, 0, 0, 0) != conflict || other) {
+        fail_and_exit(out, "Exclusive file allowed delete, overwrite or read", 111);
+    }
+    static const ULONG metadata[] = {0x80, 0x100000};
+    for (int i = 0; i < 2; ++i) {
+        if (NtOpenFile_raw((uint64_t)&other, metadata[i], (uint64_t)oa, (uint64_t)&iosb,
+                0, 0, 0, 0, 0, 0, 0)) {
+            fail_and_exit(out, "Metadata-only open was blocked", 112);
+        }
+        NtClose_raw(other, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    NtClose_raw(duplicate, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    static const ULONG modes[] = {1, 2, 0x10000};
+    for (int i = 0; i < 3; ++i) {
+        if (NtOpenFile_raw((uint64_t)&file, modes[i], (uint64_t)oa, (uint64_t)&iosb,
+                7, 0, 0, 0, 0, 0, 0) ||
+            (ULONG)NtCreateFile_raw((uint64_t)&other, 1, (uint64_t)oa, (uint64_t)&iosb,
+                0, 0, 7 ^ (1u << i), 1, 0, 0, 0) != conflict) {
+            fail_and_exit(out, "File share check ignored existing access", 113);
+        }
+        NtClose_raw(file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if ((ULONG)NtCreateFile_raw((uint64_t)&other, 2, (uint64_t)oa, (uint64_t)&iosb,
+            0, 0, 7, 0, 0, 0, 0) != 0xc0000022u ||
+        (ULONG)NtCreateFile_raw((uint64_t)&other, 0x10000, (uint64_t)oa, (uint64_t)&iosb,
+            0, 0, 7, 0, 0, 0, 0) != 0xc00000bbu ||
+        (ULONG)NtCreateFile_raw((uint64_t)&other, 4, (uint64_t)oa, (uint64_t)&iosb,
+            0, 0, 7, 4, 0, 0, 0) != 0xc0000022u) {
+        fail_and_exit(out, "Supersede or overwrite access mismatch", 114);
+    }
+    print_stdout(out, "[PASS] File sharing and duplicate lifetime verified\n");
+}
+
+static HANDLE rename_open(HANDLE out, uint16_t* path, ULONG access, ULONG share,
+    ULONG disp, ULONG expected) {
+    USHORT length = 0;
+    while (path[length / 2]) length += 2;
+    UNICODE_STRING name = {length, length, 0, path};
+    OBJECT_ATTRIBUTES oa = {sizeof(oa), 0, 0, &name, 0x40, 0, 0, 0};
+    IO_STATUS_BLOCK iosb = {0};
+    HANDLE file = 0;
+    ULONG st = NtCreateFile_raw((uint64_t)&file, access, (uint64_t)&oa, (uint64_t)&iosb,
+        0, 0x80, share, disp, 0, 0, 0);
+    if (st != expected || (!st && !file)) fail_and_exit(out, "Rename open mismatch", 131);
+    return file;
+}
+
+static void rename_check(HANDLE out, uint16_t* path, char expected) {
+    HANDLE file = rename_open(out, path, 1, 7, 1, 0);
+    IO_STATUS_BLOCK iosb = {0};
+    char byte = 0;
+    if (NtReadFile_raw(file, 0, 0, 0, (uint64_t)&iosb, (uint64_t)&byte, 1, 0, 0, 0, 0) ||
+        byte != expected) fail_and_exit(out, "Rename contents changed", 132);
+    NtClose_raw(file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+static ULONG rename_to(HANDLE file, uint16_t* path, ULONG flags) {
+    static struct {
+        ULONG flags;
+        ULONG pad;
+        HANDLE root;
+        ULONG length;
+        uint16_t name[48];
+    } info;
+    info.flags = flags;
+    ULONG count = 0;
+    while (path[count]) {
+        info.name[count] = path[count];
+        ++count;
+    }
+    info.length = count * 2;
+    IO_STATUS_BLOCK iosb = {0};
+    iosb.Information = 123;
+    ULONG st = NtSetInformationFile_raw(file, (uint64_t)&iosb, (uint64_t)&info,
+        24 + info.length, 65, 0, 0, 0, 0, 0, 0);
+    if (!st && (iosb.Status || iosb.Information)) return 1;
+    return st;
+}
+
+static void check_file_rename(HANDLE out) {
+    static uint16_t src[] = u"\\??\\C:\\wd-stage.tmp";
+    static uint16_t dst[] = u"\\??\\C:\\wd-result.dat";
+    static uint16_t tmp[] = u"\\??\\C:\\wd-next.tmp";
+    static uint16_t bad[] = u"\\??\\C:\\..\\wd-bad.tmp";
+    IO_STATUS_BLOCK iosb = {0};
+    HANDLE file = rename_open(out, src, 0x10003, 7, 5, 0);
+    HANDLE held = rename_open(out, dst, 3, 3, 5, 0);
+    if (NtWriteFile_raw(file, 0, 0, 0, (uint64_t)&iosb, (uint64_t)"a", 1, 0, 0, 0, 0) ||
+        NtWriteFile_raw(held, 0, 0, 0, (uint64_t)&iosb, (uint64_t)"b", 1, 0, 0, 0, 0))
+        fail_and_exit(out, "Rename setup failed", 133);
+    if (rename_to(file, dst, 5) != 0xc0000043u)
+        fail_and_exit(out, "Rename ignored sharing", 134);
+    NtClose_raw(held, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    held = rename_open(out, dst, 0x80, 7, 1, 0);
+    if (rename_to(file, dst, 5) != 0xc0000043u)
+        fail_and_exit(out, "Rename replaced open target", 139);
+    NtClose_raw(held, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    HANDLE limited = 0;
+    if (NtDuplicateObject_raw(-1, file, -1, (uint64_t)&limited, 1, 0, 0, 0, 0, 0, 0) ||
+        rename_to(limited, dst, 5) != 0xc0000022u ||
+        rename_to(file, dst, 2) != 0xc00000bbu ||
+        rename_to(file, dst, 0x80000001u) != 0xc00000bbu ||
+        rename_to(file, dst, 0) != 0xc0000035u ||
+        !rename_to(file, bad, 5))
+        fail_and_exit(out, "Rename accepted invalid request", 135);
+    NtClose_raw(limited, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    rename_check(out, src, 'a');
+    rename_check(out, dst, 'b');
+    HANDLE alias = rename_open(out, src, 0x80, 7, 1, 0);
+    if (rename_to(file, tmp, 0)) fail_and_exit(out, "Rename to new file failed", 136);
+    rename_open(out, src, 1, 7, 1, 0xc0000034u);
+    rename_check(out, tmp, 'a');
+    if (rename_to(file, src, 5)) fail_and_exit(out, "Rename publish failed", 142);
+    rename_open(out, tmp, 1, 7, 1, 0xc0000034u);
+    rename_check(out, src, 'a');
+    if (rename_to(file, dst, 5)) fail_and_exit(out, "Rename replace failed", 137);
+    rename_open(out, src, 1, 7, 1, 0xc0000034u);
+    rename_check(out, dst, 'a');
+    struct { ULONG size; uint16_t name[32]; } actual;
+    if (NtQueryInformationFile_raw(alias, (uint64_t)&iosb, (uint64_t)&actual,
+            sizeof(actual), 9, 0, 0, 0, 0, 0, 0) || actual.size != sizeof(dst) - 14)
+        fail_and_exit(out, "Renamed handle name length", 140);
+    for (ULONG i = 0; i < actual.size / 2; ++i) {
+        if (actual.name[i] != dst[6 + i]) fail_and_exit(out, "Renamed handle name", 141);
+    }
+    NtClose_raw(alias, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    ULONG remove = 3;
+    if (NtSetInformationFile_raw(file, (uint64_t)&iosb, (uint64_t)&remove, 4, 64,
+            0, 0, 0, 0, 0, 0)) fail_and_exit(out, "Renamed handle unlink failed", 138);
+    NtClose_raw(file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    rename_open(out, dst, 1, 7, 1, 0xc0000034u);
+    print_stdout(out, "[PASS] FileRenameInformationEx rename and replace verified\n");
+}
+
 static void* find_export_in_pe(uint8_t* base, const char* target_name) {
     int32_t lfanew = *(int32_t*)(base + 0x3C);
     uint32_t exp_rva = *(uint32_t*)(base + lfanew + 0x88);
@@ -254,6 +420,34 @@ static void after_nt_continue(uint64_t magic64) {
     for (;;) {}
 }
 
+static NTSTATUS wait_pair(HANDLE* events, ULONG mode, int64_t timeout) {
+    return NtWaitForMultipleObjects_raw(2, (uint64_t)events, mode, 0,
+        (uint64_t)&timeout, 0, 0, 0, 0, 0, 0);
+}
+
+static void test_event_waits(HANDLE out) {
+    HANDLE events[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        if (NtCreateEvent_raw((uint64_t)&events[i], 0x1f0003, 0, 1, 0, 0, 0, 0, 0, 0, 0))
+            fail_and_exit(out, "Create auto-reset event", 120);
+    }
+    if (wait_pair(events, 1, 0) != 0x102 || wait_pair(events, 0, -20000) != 0x102)
+        fail_and_exit(out, "Unsignaled event wait did not time out", 116);
+    if (NtSetEvent_raw(events[1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        || wait_pair(events, 0, 0) != 0x102 || wait_pair(events, 1, 0) != 1
+        || wait_pair(events, 1, 0) != 0x102)
+        fail_and_exit(out, "WaitAll consumed a partial signal", 117);
+    for (int i = 0; i < 2; ++i) {
+        if (NtSetEvent_raw(events[i], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            fail_and_exit(out, "Signal auto-reset event", 118);
+    }
+    if (wait_pair(events, 0, 0) || wait_pair(events, 1, 0) != 0x102)
+        fail_and_exit(out, "WaitAll did not reset both events", 119);
+    for (int i = 0; i < 2; ++i)
+        NtClose_raw(events[i], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    print_stdout(out, "[PASS] Event wait timeout, index and auto-reset\n");
+}
+
 void NtProcessStartup(void* peb_arg) {
     uint8_t* teb = 0;
     __asm__ volatile("mov %0, x18" : "=r"(teb));
@@ -269,6 +463,8 @@ void NtProcessStartup(void* peb_arg) {
         fail_and_exit(h_out, "TEB(x18)->PEB mismatch!", 1);
     }
     print_stdout(h_out, "[PASS] x18 TEB -> PEB -> StandardOutput handle verified\n");
+
+    test_event_waits(h_out);
 
     const volatile uint8_t* kusd = (const volatile uint8_t*)0x7FFE0000ULL;
     ULONG nt_build = *(const volatile ULONG*)(kusd + 0x260);
@@ -293,6 +489,30 @@ void NtProcessStartup(void* peb_arg) {
     }
     print_stdout(h_out, "[PASS] SystemRecommendedSharedDataAlignment verified\n");
 
+    struct {
+        ULONG mask;
+        uint8_t type[32];
+    } drives = {0};
+    if ((ULONG)NtQueryInformationProcess_raw((HANDLE)-1, 23, (uint64_t)&drives,
+            sizeof(drives) - 1, (uint64_t)&returned, 0, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        returned != sizeof(drives) || drives.mask != 0 ||
+        (ULONG)NtQueryInformationProcess_raw(h_out, 23, (uint64_t)&drives,
+            sizeof(drives), 0, 0, 0, 0, 0, 0, 0) != 0xc0000008u) {
+        fail_and_exit(h_out, "ProcessDeviceMap validation failed", 103);
+    }
+    returned = 0;
+    if (NtQueryInformationProcess_raw((HANDLE)-1, 23, (uint64_t)&drives,
+            sizeof(drives), (uint64_t)&returned, 0, 0, 0, 0, 0, 0) != 0 ||
+        returned != sizeof(drives) || drives.mask != 4) {
+        fail_and_exit(h_out, "ProcessDeviceMap drive mask failed", 104);
+    }
+    for (ULONG i = 0; i < sizeof(drives.type); ++i) {
+        if (drives.type[i] != (i == 2 ? 3 : 0)) {
+            fail_and_exit(h_out, "ProcessDeviceMap drive type failed", 105);
+        }
+    }
+    print_stdout(h_out, "[PASS] ProcessDeviceMap C: verified\n");
+
     HANDLE token = 0;
     uint64_t label[4] = {0};
     if (NtOpenProcessTokenEx_raw((uint64_t)-1, 8, 0, (uint64_t)&token, 0, 0, 0, 0, 0, 0, 0) ||
@@ -302,7 +522,42 @@ void NtProcessStartup(void* peb_arg) {
             (uint64_t)&returned, 0, 0, 0, 0, 0, 0) || label[0] != (uint64_t)&label[2] ||
         label[1] != 0x60 || label[2] != 0x1000000000000101ULL || label[3] != 0x2000)
         fail_and_exit(h_out, "TokenIntegrityLevel layout mismatch", 43);
+    uint64_t token_user[4] = {0};
+    if (NtQueryInformationToken_raw(token, 1, (uint64_t)token_user, sizeof(token_user),
+            (uint64_t)&returned, 0, 0, 0, 0, 0, 0) || returned != 28 ||
+        token_user[0] != (uint64_t)&token_user[2] ||
+        token_user[2] != 0x0500000000000101ULL || token_user[3] != 18)
+        fail_and_exit(h_out, "TokenUser SID mismatch", 90);
+    uint64_t token_data[5] = {0};
+    for (ULONG cls = 4; cls <= 6; ++cls) {
+        ULONG needed = cls == 6 ? 36 : 20;
+        token_data[0] = 1;
+        if ((uint32_t)NtQueryInformationToken_raw(token, cls, 0, 0, (uint64_t)&returned,
+                0, 0, 0, 0, 0, 0) != 0xc0000023u || returned != needed ||
+            (uint32_t)NtQueryInformationToken_raw(token, cls, (uint64_t)token_data,
+                needed - 1, (uint64_t)&returned, 0, 0, 0, 0, 0, 0) != 0xc0000023u ||
+            returned != needed || token_data[0] != 1)
+            fail_and_exit(h_out, "Token defaults size mismatch", 91);
+        if (NtQueryInformationToken_raw(token, cls, (uint64_t)token_data, needed,
+                (uint64_t)&returned, 0, 0, 0, 0, 0, 0) || returned != needed ||
+            token_data[0] != (uint64_t)&token_data[1])
+            fail_and_exit(h_out, "Token defaults pointer mismatch", 92);
+        if (cls == 6 && (token_data[1] != 0x00000001001c0002ULL ||
+            token_data[2] != 0x1000000000140000ULL))
+            fail_and_exit(h_out, "TokenDefaultDacl ACE mismatch", 93);
+        uint8_t* sid = (uint8_t*)&token_data[cls == 6 ? 3 : 1];
+        for (ULONG i = 0; i < 12; ++i) {
+            if (sid[i] != ((uint8_t*)&token_user[2])[i])
+                fail_and_exit(h_out, "Token defaults SID mismatch", 94);
+        }
+    }
+    if (NtQueryInformationToken_raw((HANDLE)-4, 41, (uint64_t)token_data, 8,
+            (uint64_t)&returned, 0, 0, 0, 0, 0, 0) || returned != 8 || token_data[0])
+        fail_and_exit(h_out, "TokenProcessTrustLevel mismatch", 95);
     NtClose_raw(token, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if ((uint32_t)NtQueryInformationToken_raw(token, 4, (uint64_t)token_data,
+            sizeof(token_data), (uint64_t)&returned, 0, 0, 0, 0, 0, 0) != 0xc0000008u)
+        fail_and_exit(h_out, "TokenOwner accepted closed handle", 96);
 
     uint64_t vm_base = 0;
     SIZE_T vm_size = 65536;
@@ -344,6 +599,8 @@ void NtProcessStartup(void* peb_arg) {
     };
     UNICODE_STRING ustr_upper = { 24 * 2, 25 * 2, 0, nt_file_upper };
     oa.ObjectName = &ustr_upper;
+    check_file_sharing(h_out, &oa);
+    check_file_rename(h_out);
     h_file = 0;
     if (NtOpenFile_raw((uint64_t)&h_file, 0x80000000u, (uint64_t)&oa, (uint64_t)&iosb,
         0, 0, 0, 0, 0, 0, 0) != 0 || !h_file) {
@@ -351,11 +608,142 @@ void NtProcessStartup(void* peb_arg) {
     }
     char readbuf[32] = {0};
     NtReadFile_raw(h_file, 0, 0, 0, (uint64_t)&iosb, (uint64_t)readbuf, 18, 0, 0, 0, 0);
+    const ULONG unsupported_fsctl = 0x00093ffcu;
+    ULONG result = 0x12345678u;
+    st = NtFsControlFile_raw(h_file, 0, 0, 0, (uint64_t)&iosb, unsupported_fsctl,
+        0, 0, (uint64_t)&result, sizeof(result), 0);
+    if ((ULONG)st != 0xc0000010u || result != 0x12345678u) {
+        fail_and_exit(h_out, "NtFsControlFile unsupported request mismatch!", 70);
+    }
     NtClose_raw(h_file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    st = NtFsControlFile_raw(h_file, 0, 0, 0, (uint64_t)&iosb, unsupported_fsctl,
+        0, 0, 0, 0, 0);
+    if ((ULONG)st != 0xc0000008u) {
+        fail_and_exit(h_out, "NtFsControlFile closed handle mismatch!", 71);
+    }
+    print_stdout(h_out, "[PASS] NtFsControlFile unsupported request and closed handle verified\n");
     for (int i = 0; i < 18; ++i) {
         if (readbuf[i] != payload[i]) fail_and_exit(h_out, "NtReadFile mismatch!", 10);
     }
     print_stdout(h_out, "[PASS] NtCreateFile / NtWriteFile / NtOpenFile(CI) / NtReadFile verified\n");
+
+    static uint16_t delete_path[] = {
+        '\\','?','?','\\','C',':','\\','p','o','s','i','x','_','d','e','l','e','t','e','.','b','i','n',0
+    };
+    UNICODE_STRING delete_name = {sizeof(delete_path) - 2, sizeof(delete_path), 0, delete_path};
+    oa.ObjectName = &delete_name;
+    HANDLE reader = 0;
+    HANDLE deleter = 0;
+    for (ULONG i = 0; i < 3; ++i) {
+        ULONG disp = i == 0 ? 0 : i + 3;
+        if (NtCreateFile_raw((uint64_t)&reader, 0xc0010000u, (uint64_t)&oa, (uint64_t)&iosb,
+                0, 0x80, 7, disp, 0, 0, 0) || iosb.Information != (i ? 3 : 2)) {
+            fail_and_exit(h_out, "Created or overwritten file result mismatch", 115);
+        }
+        NtClose_raw(reader, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if (NtCreateFile_raw((uint64_t)&reader, 0xc0000000u, (uint64_t)&oa, (uint64_t)&iosb,
+            0, 0x80, 7, 1, 0, 0, 0) != 0 || iosb.Information != 1 ||
+        NtWriteFile_raw(reader, 0, 0, 0, (uint64_t)&iosb, (uint64_t)payload, 18, 0, 0, 0, 0) != 0 ||
+        NtOpenFile_raw((uint64_t)&deleter, 0x00010000u, (uint64_t)&oa, (uint64_t)&iosb,
+            7, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_and_exit(h_out, "FileDispositionInformationEx setup failed!", 81);
+    }
+    ULONG delete_flags = 3;
+    if ((ULONG)NtSetInformationFile_raw(reader, (uint64_t)&iosb, (uint64_t)&delete_flags,
+            sizeof(delete_flags), 64, 0, 0, 0, 0, 0, 0) != 0xc0000022u ||
+        NtSetInformationFile_raw(deleter, (uint64_t)&iosb, (uint64_t)&delete_flags,
+            sizeof(delete_flags), 64, 0, 0, 0, 0, 0, 0) != 0 || iosb.Status != 0) {
+        fail_and_exit(h_out, "FileDispositionInformationEx access or delete mismatch!", 82);
+    }
+    HANDLE reopened = 0;
+    if ((ULONG)NtOpenFile_raw((uint64_t)&reopened, 0x80000000u, (uint64_t)&oa, (uint64_t)&iosb,
+            7, 0, 0, 0, 0, 0, 0) != 0xc0000034u) {
+        fail_and_exit(h_out, "Deleted file still has a pathname!", 83);
+    }
+    int64_t start = 0;
+    char after_delete = 0;
+    if (NtReadFile_raw(reader, 0, 0, 0, (uint64_t)&iosb, (uint64_t)&after_delete,
+            1, (uint64_t)&start, 0, 0, 0) != 0 || after_delete != payload[0]) {
+        fail_and_exit(h_out, "POSIX deletion broke an existing handle!", 84);
+    }
+    NtClose_raw(deleter, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtClose_raw(reader, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    print_stdout(h_out, "[PASS] FileDispositionInformationEx POSIX deletion verified\n");
+
+    static uint16_t section_path[] = {
+        '\\','?','?','\\','C',':','\\','s','e','c','t','i','o','n','_','e','o','f','.','b','i','n',0
+    };
+    UNICODE_STRING section_name = {sizeof(section_path) - 2, sizeof(section_path), 0, section_path};
+    oa.ObjectName = &section_name;
+    h_file = 0;
+    if (NtCreateFile_raw((uint64_t)&h_file, 0xc0000000u, (uint64_t)&oa, (uint64_t)&iosb,
+        0, 0x80, 0, 5, 0, 0, 0) != 0 || !h_file) {
+        fail_and_exit(h_out, "Section test file creation failed", 72);
+    }
+    HANDLE data_section = 0;
+    uint64_t capacity = 65536;
+    if ((ULONG)NtCreateSection_raw((uint64_t)&data_section, 7, 0, 0,
+        2, 0x08000000, h_file, 0, 0, 0, 0) != 0xc000011eu || data_section ||
+        (ULONG)NtCreateSection_raw((uint64_t)&data_section, 7, 0, (uint64_t)&capacity,
+        2, 0x08000000, h_file, 0, 0, 0, 0) != 0xc0000040u || data_section) {
+        fail_and_exit(h_out, "Empty read-only section was accepted", 73);
+    }
+    if (NtCreateSection_raw((uint64_t)&data_section, 7, 0, (uint64_t)&capacity,
+        4, 0x08000000, h_file, 0, 0, 0, 0) != 0 || !data_section) {
+        fail_and_exit(h_out, "Writable section did not extend empty file", 74);
+    }
+    uint64_t mapped_base = 0;
+    SIZE_T mapped_size = capacity * 2;
+    if ((ULONG)NtMapViewOfSection_raw(data_section, (uint64_t)-1, (uint64_t)&mapped_base,
+        0, 0, 0, (uint64_t)&mapped_size, 1, 0, 2, 0) != 0xc000001fu ||
+        mapped_base || mapped_size != capacity * 2) {
+        fail_and_exit(h_out, "Section accepted a view past its end", 75);
+    }
+    mapped_size = 0;
+    if (NtMapViewOfSection_raw(data_section, (uint64_t)-1, (uint64_t)&mapped_base,
+        0, 0, 0, (uint64_t)&mapped_size, 1, 0, 2, 0) != 0 ||
+        !mapped_base || mapped_size != capacity ||
+        *(const volatile uint8_t*)mapped_base != 0 ||
+        *(const volatile uint8_t*)(mapped_base + capacity - 1) != 0) {
+        fail_and_exit(h_out, "Backed section view could not be read", 76);
+    }
+    NtUnmapViewOfSection_raw((uint64_t)-1, mapped_base, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    mapped_base = 0;
+    mapped_size = 0;
+    if (NtMapViewOfSection_raw(data_section, (uint64_t)-1, (uint64_t)&mapped_base,
+            0, 0, 0, (uint64_t)&mapped_size, 1, 0, 4, 0) != 0 || !mapped_base) {
+        fail_and_exit(h_out, "Section write mapping failed", 85);
+    }
+    *(volatile uint8_t*)(mapped_base + 1) = 0x5a;
+    uint64_t flush_base = mapped_base + 1;
+    SIZE_T flush_size = mapped_size;
+    if ((ULONG)NtFlushVirtualMemory_raw((uint64_t)-1, (uint64_t)&flush_base, (uint64_t)&flush_size,
+            (uint64_t)&iosb, 0, 0, 0, 0, 0, 0, 0) != 0xc000001fu) {
+        fail_and_exit(h_out, "Flushed beyond file view", 86);
+    }
+    flush_size = 0;
+    if (NtFlushVirtualMemory_raw((uint64_t)-1, (uint64_t)&flush_base, (uint64_t)&flush_size,
+            (uint64_t)&iosb, 0, 0, 0, 0, 0, 0, 0) != 0 || iosb.Status != 0 ||
+        flush_base != mapped_base || flush_size != mapped_size) {
+        fail_and_exit(h_out, "File view flush failed", 87);
+    }
+    NtUnmapViewOfSection_raw((uint64_t)-1, mapped_base, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if ((ULONG)NtFlushVirtualMemory_raw((uint64_t)-1, (uint64_t)&flush_base, (uint64_t)&flush_size,
+            (uint64_t)&iosb, 0, 0, 0, 0, 0, 0, 0) != 0xc0000019u) {
+        fail_and_exit(h_out, "Flush accepted an unmapped address", 88);
+    }
+    int64_t byte_one = 1;
+    uint8_t flushed_byte = 0;
+    if (NtReadFile_raw(h_file, 0, 0, 0, (uint64_t)&iosb, (uint64_t)&flushed_byte,
+            1, (uint64_t)&byte_one, 0, 0, 0) != 0 || flushed_byte != 0x5a) {
+        fail_and_exit(h_out, "Flushed byte not in backing file", 89);
+    }
+    print_stdout(h_out, "[PASS] NtFlushVirtualMemory writes back a mapped file view\n");
+
+    NtClose_raw(data_section, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtClose_raw(h_file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    print_stdout(h_out, "[PASS] Empty file sections, writable growth and view limits verified\n");
 
     uint64_t sys_time = 0, qpc = 0, qpf = 0;
     if (NtQuerySystemTime_raw((uint64_t)&sys_time, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0 || !sys_time) {
@@ -543,6 +931,31 @@ void NtProcessStartup(void* peb_arg) {
     }
     NtClose_raw(h_ev_max, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
+    HANDLE sem = 0;
+    int32_t prev = -1;
+    if (NtCreateSemaphore_raw((uint64_t)&sem, 0x1f0003, 0, 1, 2, 0, 0, 0, 0, 0, 0) || !sem) {
+        fail_and_exit(h_out, "NtCreateSemaphore failed", 106);
+    }
+    if ((ULONG)NtReleaseSemaphore_raw(sem, 0, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        (ULONG)NtReleaseSemaphore_raw(sem, -1, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        (ULONG)NtReleaseSemaphore_raw(sem, INT32_MAX, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000047u ||
+        prev != -1) {
+        fail_and_exit(h_out, "NtReleaseSemaphore invalid count changed output", 107);
+    }
+    if (NtReleaseSemaphore_raw(sem, 1, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0) || prev != 1 ||
+        (ULONG)NtReleaseSemaphore_raw(sem, 1, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000047u ||
+        prev != 1) {
+        fail_and_exit(h_out, "NtReleaseSemaphore limit mismatch", 108);
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (NtWaitForSingleObject_raw(sem, 0, (uint64_t)&zero_to, 0, 0, 0, 0, 0, 0, 0, 0) !=
+            (i < 2 ? 0 : 0x102)) {
+            fail_and_exit(h_out, "Semaphore count changed on failure", 109);
+        }
+    }
+    NtClose_raw(sem, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    print_stdout(h_out, "[PASS] NtReleaseSemaphore preserves count and output on failure\n");
+
     HANDLE h_resv = 0;
     if (NtAllocateReserveObject_raw((uint64_t)&h_resv, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0) != 0 || !h_resv) {
         fail_and_exit(h_out, "NtAllocateReserveObject failed!", 59);
@@ -568,6 +981,17 @@ void NtProcessStartup(void* peb_arg) {
     if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, sizeof(fc_in),
         (uint64_t)fc_out, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000225u) {
         fail_and_exit(h_out, "SystemFeatureConfigurationInformation(unknown) mismatch!", 62);
+    }
+
+    static uint16_t rpc_path[] = u"\\RPC Control\\epmapper";
+    UNICODE_STRING rpc_name = {sizeof(rpc_path) - 2, sizeof(rpc_path), 0, rpc_path};
+    OBJECT_ATTRIBUTES rpc_oa = {sizeof(OBJECT_ATTRIBUTES), 0, 0, &rpc_name, 0x40, 0, 0, 0};
+    HANDLE rpc = 0;
+    if ((uint32_t)NtAlpcConnectPort_raw((uint64_t)&rpc, (uint64_t)&rpc_name,
+            0, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000034u || rpc ||
+        (uint32_t)NtAlpcConnectPortEx_raw((uint64_t)&rpc, (uint64_t)&rpc_oa,
+            0, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000034u || rpc) {
+        fail_and_exit(h_out, "Missing RPC endpoint accepted!", 97);
     }
 
     static uint16_t cm_name[] = {

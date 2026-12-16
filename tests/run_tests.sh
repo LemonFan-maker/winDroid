@@ -25,21 +25,23 @@ if [[ ! -x "${NTKERNEL}" ]]; then
   exit 1
 fi
 
-if [[ ! -f "${GUEST_EXE}" || ! -f "${GUEST_DLL}" || ! -f "${GUEST_HIVE}" ]]; then
-  bash --norc --noprofile "${GUEST_DIR}/build.sh"
-fi
+ensure_guest() {
+  local dir="$1" output src
+  shift
+  for output in "$@"; do
+    for src in "$dir"/build.sh "$dir"/*.c "$dir"/*.h "$dir"/*.py; do
+      if [[ ! -s "$output" || "$src" -nt "$output" ]]; then
+        bash --norc --noprofile "$dir/build.sh"
+        return
+      fi
+    done
+  done
+}
 
-if [[ ! -f "${GUI_EXE}" ]]; then
-  bash --norc --noprofile "${GUI_DIR}/build.sh"
-fi
-
-if [[ ! -f "${WB_EXE}" ]]; then
-  bash --norc --noprofile "${WB_DIR}/build.sh"
-fi
-
-if [[ ! -f "${MT_EXE}" ]]; then
-  bash --norc --noprofile "${MT_DIR}/build.sh"
-fi
+ensure_guest "$GUEST_DIR" "$GUEST_EXE" "$GUEST_DLL" "$GUEST_HIVE"
+ensure_guest "$GUI_DIR" "$GUI_EXE"
+ensure_guest "$WB_DIR" "$WB_EXE"
+ensure_guest "$MT_DIR" "$MT_EXE"
 
 mkdir -p "${SANDBOX_DIR}/Windows/System32/config"
 cp "${GUEST_DLL}" "${SANDBOX_DIR}/test_dll.dll"
@@ -57,6 +59,8 @@ if [[ "$(uname -m)" != "aarch64" ]]; then
   fi
 fi
 
+python3 -B "${ROOT_DIR}/tests/host_appx_blocks.py"
+
 echo "[1/5] Running winDroid Milestone-1 Core NT test (${RUNNER:-native aarch64})"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" "${GUEST_EXE}"
 
@@ -72,6 +76,9 @@ cat "${SANDBOX_DIR}/windroid_test.txt"
 echo ""
 
 echo "[2/5] Running winDroid Milestone-2, 3A, and 3B raw Win32k/GDI/Thread/Registry test"
+bash "${ROOT_DIR}/tests/guest_registry_mount/run.sh" "$NTKERNEL"
+bash "${ROOT_DIR}/tests/guest_waitmessage/run.sh" "${NTKERNEL}"
+bash "${ROOT_DIR}/tests/guest_directory_object/run.sh" "${NTKERNEL}"
 OUT_PPM="${SANDBOX_DIR}/gui_out.ppm"
 OUT_BMP="${SANDBOX_DIR}/gui_out.bmp"
 ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" \
@@ -112,6 +119,35 @@ fi
 
 echo ""
 echo "[3/5] Checking winDroid Milestone-3A Win32 Workbench PE32+ suite"
+if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; then
+  (
+    mkdir "$SANDBOX_DIR/token-root"
+    ln -s "$(realpath "$WIN11_ROOT/Windows")" "$SANDBOX_DIR/token-root/Windows"
+    cd "${SANDBOX_DIR}"
+    printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS NtQueryInformationToken NtOpenProcessTokenEx \
+      NtOpenProcessToken NtDuplicateObject NtDuplicateToken \
+      NtCreateUserProcess NtSetInformationProcess \
+      NtClose NtAllocateVirtualMemory NtProtectVirtualMemory NtFreeVirtualMemory NtWriteFile \
+      NtTerminateProcess RtlQueryPackageIdentity RtlQueryTokenHostIdAsUlong64 >nt.def
+    printf '%s\n' 'LIBRARY KernelBase.dll' EXPORTS GetCurrentApplicationUserModelId \
+      GetCurrentPackageFullName GetApplicationUserModelIdFromToken GetPackageFullNameFromToken \
+      CreateProcessAsUserW GetLastError >base.def
+    lld-link /lib /machine:arm64 /def:nt.def /out:nt.lib
+    lld-link /lib /machine:arm64 /def:base.def /out:base.lib
+    clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector -fno-builtin \
+      -mno-stack-arg-probe -Wall -Wextra -Werror -O2 -c "${ROOT_DIR}/tests/guest_token.c" -o token.obj
+    lld-link /subsystem:console /machine:arm64 /entry:Entry /nodefaultlib /fixed:no \
+      token.obj nt.lib base.lib /out:token-root/token.exe
+  )
+  ${RUNNER} "${NTKERNEL}" --root "$SANDBOX_DIR/token-root" --boot-ntdll \
+    "$SANDBOX_DIR/token-root/token.exe"
+  bash "${ROOT_DIR}/tests/guest_token_privileges/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  bash "${ROOT_DIR}/tests/guest_impersonation/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  bash "${ROOT_DIR}/tests/guest_wait_packet/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  bash "${ROOT_DIR}/tests/guest_threadwait/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  bash "${ROOT_DIR}/tests/guest_flush/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  python3 "${ROOT_DIR}/tests/guest_directory_watch/run.py" "$WIN11_ROOT" "$NTKERNEL"
+fi
 if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/user32.dll" ]]; then
   rm -f "${WIN11_ROOT}/stage2_verified.txt"
   WB_BMP="${SANDBOX_DIR}/workbench.bmp"
@@ -143,4 +179,10 @@ fi
 echo ""
 echo "[5/5] Checking multi-process desktop sessions with ARM64 Win32k guests"
 python3 "${ROOT_DIR}/tests/guest_session/run.py" "${NTKERNEL}" "${WIN11_ROOT}"
+python3 "${ROOT_DIR}/tests/guest_alpc/run.py" "${NTKERNEL}" raw
+if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; then
+  for mode in ntdll-iocp ntdll-iocp-ex ntdll-iocp-late ntdll-iocp-queue; do
+    python3 "${ROOT_DIR}/tests/guest_alpc/run.py" "${NTKERNEL}" "$mode" "${WIN11_ROOT}"
+  done
+fi
 echo "[test] All Milestone 1, 2, 3A, 3B and session tests passed."
