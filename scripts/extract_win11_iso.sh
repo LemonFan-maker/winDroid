@@ -2,23 +2,66 @@
 set -euo pipefail
 
 DESKTOP=0
-if [[ ${1:-} == --desktop ]]; then
-  DESKTOP=1
-  shift
-fi
+CHECK_RPC=0
+STARTUP=0
+donor_options=()
+profile=${1:-}
+case $profile in
+  --desktop) DESKTOP=1; shift ;;
+  --startup) DESKTOP=1; STARTUP=1; shift ;;
+  --check-rpc) CHECK_RPC=1; shift ;;
+  --check-startup) CHECK_RPC=1; donor_options=(--startup); shift ;;
+esac
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "Usage: $0 [--desktop] <Win11_ARM64.iso> <output_rootfs_dir> [wim_index=1]"
+  echo "Usage: $0 [--desktop] <Win11_ARM64.iso|install.wim|install.esd> <output_rootfs_dir> [wim_index=1]"
+  echo "       $0 --check-rpc <iso|wim|esd> <existing_desktop_root> [wim_index=1]"
+  echo "       $0 --startup <iso|wim|esd> <new_root> [wim_index=1]"
+  echo "       $0 --check-startup <iso|wim|esd|root> <existing_desktop_root> [wim_index=1]"
   exit 1
 fi
 
-ISO_PATH="$1"
+SOURCE="$(realpath -e -- "$1")"
 OUT_DIR="$2"
 WIM_INDEX="${3:-1}"
+if [[ $profile == --check-startup && -d "$SOURCE" ]]; then
+  exec python3 -B "$(dirname "$0")/check_rpc_donor.py" --startup "$SOURCE" "$OUT_DIR" "$WIM_INDEX"
+fi
+if [[ ! -f "$SOURCE" || ! -s "$SOURCE" || ! "$WIM_INDEX" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Expected a Windows image and a positive WIM index." >&2
+  exit 1
+fi
+
+if (( CHECK_RPC )); then
+  if [[ ! -d "$OUT_DIR" ]] || ! command -v wimextract >/dev/null; then
+    echo "RPC inspection requires an existing reference root and wimextract." >&2
+    exit 1
+  fi
+fi
 
 if (( DESKTOP )); then
   if ! command -v wimextract >/dev/null || ! command -v wimdir >/dev/null; then
     echo "The desktop profile requires wimlib (wimextract and wimdir)." >&2
     exit 1
+  fi
+  if (( STARTUP )); then
+    parent="$(realpath -e -- "$(dirname -- "$OUT_DIR")")"
+    publish="$parent/$(basename -- "$OUT_DIR")"
+    if [[ -z "$OUT_DIR" || -e "$publish" || -L "$publish" ]]; then
+      echo "Startup extraction requires a new directory." >&2
+      exit 1
+    fi
+    ancestor="$parent"
+    while [[ "$ancestor" != / ]]; do
+      if [[ -d "$ancestor/Windows" || -L "$ancestor/Windows" ]]; then
+        echo "Choose a destination outside existing Windows roots." >&2
+        exit 1
+      fi
+      ancestor="$(dirname -- "$ancestor")"
+    done
+    if ! command -v "${CXX:-c++}" >/dev/null || ! python3 -B -c 'import pefile' 2>/dev/null; then
+      echo "Startup extraction requires a host C++20 compiler and Python pefile." >&2
+      exit 1
+    fi
   fi
   if [[ -e "$OUT_DIR" && ( ! -d "$OUT_DIR" || -n "$(ls -A -- "$OUT_DIR")" ) ]]; then
     echo "Choose a new or empty desktop root to avoid mixing Windows builds." >&2
@@ -26,39 +69,92 @@ if (( DESKTOP )); then
   fi
 fi
 
-if ! command -v 7z >/dev/null 2>&1; then
-  echo "Error: '7z' (p7zip) is required. Install with: sudo pacman -S 7zip (or apt install p7zip-full)"
-  exit 1
+case "${SOURCE,,}" in
+  *.wim|*.esd) WIM_FILE="$SOURCE" ;;
+  *) WIM_FILE= ;;
+esac
+if [[ -z "$WIM_FILE" ]] || ! command -v wimextract >/dev/null 2>&1; then
+  if ! command -v 7z >/dev/null 2>&1; then
+    echo "Error: '7z' is required for ISO input or the fallback extractor." >&2
+    exit 1
+  fi
 fi
 
-WORK_TMP="$(mktemp -d)"
-trap 'rm -rf "${WORK_TMP}"' EXIT
+if (( STARTUP )); then
+  umask 077
+  WORK_TMP="$(mktemp -d "$parent/.windroid-startup.XXXXXXXX")"
+  export TMPDIR="$WORK_TMP"
+  OUT_DIR="$WORK_TMP/rootfs"
+elif [[ -z "$WIM_FILE" ]]; then
+  stage="${TMPDIR:-$(dirname -- "$(realpath -e -- "$0")")/..}"
+  stage="$(realpath -e -- "$stage")"
+  kind="$(stat -f -c %T -- "$stage")"
+  case "$kind" in
+    tmpfs|ramfs)
+      echo "Set TMPDIR to a disk-backed directory for ISO staging." >&2
+      exit 1
+      ;;
+  esac
+  WORK_TMP="$(mktemp -d -- "$stage/.windroid-iso.XXXXXXXX")"
+  export TMPDIR="$WORK_TMP"
+else
+  WORK_TMP="$(mktemp -d)"
+fi
+trap 'rm -rf -- "$WORK_TMP"' EXIT
+
+if [[ -z "$WIM_FILE" ]]; then
+  echo "[1/3] Extracting sources/install.wim (or install.esd) from ISO..."
+  7z l -slt -- "$SOURCE" sources/install.wim sources/install.esd >"$WORK_TMP/list"
+  for entry in sources/install.wim sources/install.esd; do
+    if grep -Fqx "Path = $entry" "$WORK_TMP/list"; then
+      7z e -y "$SOURCE" "$entry" -o"$WORK_TMP" >/dev/null
+      WIM_FILE="$WORK_TMP/${entry##*/}"
+      break
+    fi
+  done
+  if [[ -z "$WIM_FILE" || ! -s "$WIM_FILE" ]]; then
+    echo "Error: Could not find sources/install.wim or sources/install.esd inside ISO." >&2
+    exit 1
+  fi
+else
+  echo "[1/3] Using $SOURCE..."
+fi
+
+if (( CHECK_RPC )); then
+  python3 -B "$(dirname "$0")/check_rpc_donor.py" "${donor_options[@]}" "$WIM_FILE" "$OUT_DIR" "$WIM_INDEX"
+  exit 0
+fi
 
 mkdir -p "${OUT_DIR}/Windows/System32/config"
-
-echo "[1/3] Extracting sources/install.wim (or install.esd) from ISO..."
-if 7z l "${ISO_PATH}" sources/install.wim | grep -q "install.wim"; then
-  7z e -y "${ISO_PATH}" sources/install.wim -o"${WORK_TMP}" >/dev/null
-  WIM_FILE="${WORK_TMP}/install.wim"
-elif 7z l "${ISO_PATH}" sources/install.esd | grep -q "install.esd"; then
-  7z e -y "${ISO_PATH}" sources/install.esd -o"${WORK_TMP}" >/dev/null
-  WIM_FILE="${WORK_TMP}/install.esd"
-else
-  echo "Error: Could not find sources/install.wim or sources/install.esd inside ISO."
-  exit 1
-fi
 
 echo "[2/3] Extracting Windows ARM64 System32 DLLs, cmd/winver/notepad/regedit, Branding, Fonts, and Hives..."
 if command -v wimextract >/dev/null 2>&1; then
   if (( DESKTOP )); then
     # Keep the package layout and resources. The common-controls v6
     # selection below must run after the System32 wildcard.
-    echo "Extracting Explorer, Start, ShellExperienceHost and Settings..."
+    echo "Extracting Explorer, shell packages and service hosts..."
+    hosts=(/Windows/System32/{services,svchost,sihost}.exe)
+    if (( STARTUP )); then
+      hosts+=(/Windows/System32/{smss,csrss,wininit,winlogon,userinit}.exe)
+      wimextract "$WIM_FILE" "$WIM_INDEX" "${hosts[@]}" \
+        --nullglob --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
+      missing=0
+      for image in "${hosts[@]}"; do
+        if [[ ! -f "$OUT_DIR$image" || ! -s "$OUT_DIR$image" || -L "$OUT_DIR$image" ]]; then
+          echo "[missing] $image" >&2
+          missing=1
+        fi
+      done
+      if (( missing )); then exit 77; fi
+      hosts=()
+    fi
     wimextract "$WIM_FILE" "$WIM_INDEX" \
       /Windows/explorer.exe /Windows/ImmersiveControlPanel \
+      "${hosts[@]}" \
       /Windows/resources/themes/aero /Windows/Web/Wallpaper/Windows \
       '/Windows/SystemApps/Microsoft.Windows.StartMenuExperienceHost_*' \
       '/Windows/SystemApps/ShellExperienceHost_*' \
+      '/Windows/SystemApps/Microsoft.UI.Xaml.CBS_*' \
       /Windows/Registration /Windows/SystemResources '/Windows/System32/*.dll' \
       /Windows/System32/winspool.drv /Windows/Globalization/Sorting/SortDefault.nls \
       --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
@@ -68,7 +164,10 @@ if command -v wimextract >/dev/null 2>&1; then
     for target in "$OUT_DIR/Windows/explorer.exe" \
         "$OUT_DIR"/Windows/SystemApps/Microsoft.Windows.StartMenuExperienceHost_*/StartMenuExperienceHost.exe \
         "$OUT_DIR"/Windows/SystemApps/ShellExperienceHost_*/ShellExperienceHost.exe \
-        "$OUT_DIR/Windows/ImmersiveControlPanel/SystemSettings.exe"; do
+        "$OUT_DIR"/Windows/SystemApps/Microsoft.UI.Xaml.CBS_*/AppxManifest.xml \
+        "$OUT_DIR/Windows/ImmersiveControlPanel/SystemSettings.exe" \
+        "$OUT_DIR/Windows/System32/services.exe" "$OUT_DIR/Windows/System32/svchost.exe" \
+        "$OUT_DIR/Windows/System32/sihost.exe"; do
       [[ -s "$target" ]] || { echo "Missing desktop component: $target" >&2; exit 1; }
     done
   fi
@@ -133,8 +232,7 @@ if command -v wimextract >/dev/null 2>&1; then
   mkdir -p "${OUT_DIR}/Windows/System32/zh-CN" "${OUT_DIR}/Windows/System32/en-US" \
     "${OUT_DIR}/Windows/zh-CN" "${OUT_DIR}/Windows/en-US" \
     "${OUT_DIR}/Windows/Branding/Basebrd/zh-CN" "${OUT_DIR}/Windows/Branding/Basebrd/en-US" \
-    "${OUT_DIR}/Windows/Branding/ShellBrd" "${OUT_DIR}/Windows/Globalization/Sorting" \
-    "${OUT_DIR}/Windows/Fonts"
+    "${OUT_DIR}/Windows/Globalization/Sorting" "${OUT_DIR}/Windows/Fonts"
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/Globalization/Sorting/SortDefault.nls \
     --nullglob --dest-dir="${OUT_DIR}/Windows/Globalization/Sorting" --no-acls
@@ -185,9 +283,35 @@ if command -v wimextract >/dev/null 2>&1; then
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/Branding/Basebrd/en-US/basebrd.dll.mui \
     --nullglob --dest-dir="${OUT_DIR}/Windows/Branding/Basebrd/en-US" --no-acls
-  wimextract "${WIM_FILE}" "${WIM_INDEX}" \
-    /Windows/Branding/ShellBrd/shellbrd.dll \
-    --nullglob --dest-dir="${OUT_DIR}/Windows/Branding/ShellBrd" --no-acls
+  if (( DESKTOP )); then
+    shell_assets="$(WIMLIB_IMAGEX_IGNORE_CASE=0 wimdir "$WIM_FILE" "$WIM_INDEX" --path=/Windows \
+      | LC_ALL=C awk '
+        $0 == "/Windows/WindowsShell.Manifest" { print }
+        /^\/Windows\/Branding\// &&
+          tolower($0) == "/windows/branding/shellbrd/shellbrd.dll" {
+          if (found++) {
+            print "[ambiguous] ShellBrd paths in source" > "/dev/stderr"
+            exit 1
+          }
+          print
+        }')"
+    if [[ -n "$shell_assets" ]]; then
+      mapfile -t assets <<<"$shell_assets"
+      for asset in "${assets[@]}"; do
+        if [[ -e "$OUT_DIR$asset" || -L "$OUT_DIR$asset" ]]; then
+          echo "[exists] $asset" >&2
+          exit 1
+        fi
+      done
+      WIMLIB_IMAGEX_IGNORE_CASE=0 wimextract "$WIM_FILE" "$WIM_INDEX" "${assets[@]}" \
+        --no-globs --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
+    fi
+  else
+    mkdir -p "$OUT_DIR/Windows/Branding/ShellBrd"
+    wimextract "$WIM_FILE" "$WIM_INDEX" \
+      /Windows/Branding/ShellBrd/shellbrd.dll \
+      --nullglob --dest-dir="$OUT_DIR/Windows/Branding/ShellBrd" --no-acls
+  fi
 else
   echo "Tip: 'wimtools' (wimextract) is faster; using 7z fallback..."
   7z x -y "${WIM_FILE}" \
@@ -208,11 +332,33 @@ else
   cp -a "${WORK_TMP}/wim/${WIM_INDEX}/Windows/." "${OUT_DIR}/Windows/"
 fi
 
+if (( STARTUP )); then
+  tests="$(dirname "$0")/../tests"
+  bash "$tests/rpc_service_preflight.sh" --startup "$OUT_DIR"
+  bash "$tests/start_package_preflight.sh" "$OUT_DIR"
+  mv -nT -- "$OUT_DIR" "$publish"
+  if [[ -d "$OUT_DIR" ]]; then
+    echo "Destination appeared during extraction. Nothing published." >&2
+    exit 1
+  fi
+  echo "[3/3] Offline desktop and startup inputs extracted to: $publish"
+  echo "No services started or applications registered."
+  exit 0
+fi
 if (( DESKTOP )); then
   echo "[3/3] Desktop files extracted to: $OUT_DIR"
   echo "Explorer is experimental. See README.md for native display setup."
   exit 0
 fi
+mkdir -p "${OUT_DIR}/Users/Administrator/Desktop" \
+  "${OUT_DIR}/Users/Administrator/Documents" \
+  "${OUT_DIR}/Users/Administrator/Downloads" \
+  "${OUT_DIR}/Users/Administrator/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
+  "${OUT_DIR}/Users/Administrator/AppData/Local/Microsoft/Windows/Themes" \
+  "${OUT_DIR}/Users/Public/Desktop" \
+  "${OUT_DIR}/Users/Default/Desktop" \
+  "${OUT_DIR}/ProgramData/Microsoft/Windows/Start Menu/Programs" \
+  "${OUT_DIR}/Windows/Temp"
 echo "[3/3] Done. Minimal Windows ARM64 rootfs extracted to: ${OUT_DIR}"
 echo "Try running:"
 echo "  ./build-arm64/ntkernel --root ${OUT_DIR} --ntdll ${OUT_DIR}/Windows/System32/ntdll.dll --boot-ntdll --dump-bmp winver.bmp ${OUT_DIR}/Windows/System32/winver.exe"
