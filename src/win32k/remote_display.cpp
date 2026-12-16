@@ -476,30 +476,6 @@ bool RemoteDisplayServer::consume_quit_request() {
     return true;
 }
 
-static bool get_top_window_outer_rect(Win32Window& win,
-    int fw, int fh,
-    int& out_x, int& out_y,
-    int& out_w, int& out_h,
-    int& out_title_h, int& out_menu_h,
-    int& out_banner_pad) {
-    if (win.parent != 0 || !win.visible || win.minimized) return false;
-    out_banner_pad = 0;
-    const auto* top_menu = (win.hmenu != 0) ? Win32kState::instance().get_menu(win.hmenu) : nullptr;
-    bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
-    bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
-    out_title_h = has_caption ? 34 : 0;
-    out_menu_h = has_menubar ? 28 : 0;
-    out_w = std::max(120, win.w);
-    out_h = out_title_h + out_menu_h + std::max(60, win.h);
-    out_x = win.x;
-    out_y = win.y;
-    if (!win.maximized && win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
-        out_x = std::max(24, (fw - out_w) / 2);
-        out_y = std::max(24, (fh - out_h) / 2);
-    }
-    return true;
-}
-
 static void measure_popup_box(const Win32Menu& sub, int& out_w, int& out_h) {
     int max_w = 156;
     int h = 10;
@@ -553,7 +529,6 @@ void RemoteDisplayServer::handle_hover(int x, int y) {
 void RemoteDisplayServer::handle_click(int x, int y, bool force_dblclick) {
     auto& w32 = Win32kState::instance();
     int fw = static_cast<int>(w32.width());
-    int fh = static_cast<int>(w32.height());
 
     uint64_t now_ms = monotonic_ms();
     bool is_dbl = force_dblclick ||
@@ -592,12 +567,12 @@ void RemoteDisplayServer::handle_click(int x, int y, bool force_dblclick) {
         bump_revision();
     }
 
-    const auto& order = w32.window_order();
+    const auto& order = w32.visible_top_windows_by_band();
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* win = w32.get_window(*it);
         if (!win) continue;
-        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0, bpad = 0;
-        if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, menu_h, bpad)) continue;
+        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0;
+        w32.compute_top_window_rect(*win, ox, oy, ow, oh, &title_h, &menu_h);
 
         if (x < ox || x >= ox + ow || y < oy || y >= oy + oh) continue;
 
@@ -659,15 +634,13 @@ void RemoteDisplayServer::handle_click(int x, int y, bool force_dblclick) {
 
 void RemoteDisplayServer::handle_wheel(int x, int y, int dy) {
     auto& w32 = Win32kState::instance();
-    int fw = static_cast<int>(w32.width());
-    int fh = static_cast<int>(w32.height());
-    const auto& order = w32.window_order();
+    const auto& order = w32.visible_top_windows_by_band();
 
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* win = w32.get_window(*it);
         if (!win) continue;
-        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0, bpad = 0;
-        if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, menu_h, bpad)) continue;
+        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0;
+        w32.compute_top_window_rect(*win, ox, oy, ow, oh, &title_h, &menu_h);
         if (x >= ox && x < ox + ow && y >= oy && y < oy + oh) {
             int cy = std::max(0, y - (oy + title_h + menu_h));
             w32.post_wheel_to_window(win->hwnd, x - ox, cy, x, y, dy);
@@ -695,7 +668,7 @@ void RemoteDisplayServer::handle_text_batch(const std::string& utf8_text) {
 void RemoteDisplayServer::handle_command(uint32_t cmd_id) {
     if (cmd_id == 0) return;
     auto& w32 = Win32kState::instance();
-    const auto& order = w32.window_order();
+    const auto& order = w32.visible_top_windows_by_band();
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* w = w32.get_window(*it);
         if (w && w->parent == 0 && w->visible && !w->minimized) {
@@ -788,12 +761,12 @@ void RemoteDisplayServer::handle_move_window(int x0, int y0, int x1, int y1) {
     int fw = static_cast<int>(w32.width());
     int fh = static_cast<int>(w32.height());
 
-    const auto& order = w32.window_order();
+    const auto& order = w32.visible_top_windows_by_band();
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* win = w32.get_window(*it);
         if (!win) continue;
-        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0, bpad = 0;
-        if (!get_top_window_outer_rect(*win, fw, fh, ox, oy, ow, oh, title_h, menu_h, bpad)) continue;
+        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0;
+        w32.compute_top_window_rect(*win, ox, oy, ow, oh, &title_h, &menu_h);
 
         if (title_h > 0 && x0 >= ox && x0 < ox + ow && y0 >= oy && y0 < oy + title_h) {
             int nx = std::clamp(ox + (x1 - x0), 4, std::max(4, fw - ow - 4));

@@ -3,17 +3,30 @@
 #include "ntkernel/nt_types.hpp"
 #include "ntkernel/png_loader.hpp"
 
+#include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace ntkernel {
+struct GdiClip;
+struct GdiRect;
 struct TrapFrame;
 enum class WindowAction : int32_t;
+struct DesktopFolderView {
+    uint64_t proc = 0;
+    uint64_t parent = 0;
+    uint64_t desktop = 0;
+
+    bool operator==(const DesktopFolderView&) const = default;
+};
+
 struct Win32WindowClass {
     uint16_t atom = 0;
     uint32_t style = 0;
@@ -91,6 +104,7 @@ struct Win32Timer {
     uint64_t proc = 0;
     uint64_t next_fire_ms = 0;
     uint32_t owner_tid = 0;
+    uint64_t sequence = 0;
 };
 
 struct Win32Msg {
@@ -99,6 +113,17 @@ struct Win32Msg {
     uint64_t wparam = 0;
     uint64_t lparam = 0;
     uint32_t target_tid = 0;
+    uint64_t sequence = 0;
+};
+
+struct Win32Callback {
+    enum class Phase { Pending, Running, Reply };
+    Win32Msg msg;
+    uint32_t sender_tid = 0;
+    uint64_t proc = 0;
+    uint64_t data = 0;
+    uint64_t result = 0;
+    Phase phase = Phase::Pending;
 };
 
 struct Win32Window {
@@ -129,6 +154,9 @@ struct Win32Window {
     bool maximized = false;
     bool is_ansi = false;
     bool initial_paint_queued = false;
+    bool erase_pending = false;
+    bool destroyed = false;
+    bool folder_view_at_creation = false;
     uint64_t font_handle = 0;
     std::string class_name;
     std::string title;
@@ -172,6 +200,10 @@ struct GdiObject {
     int32_t vp_org_x = 0;
     int32_t vp_org_y = 0;
     uint64_t dc_attr_va = 0;
+    uint64_t rgn_attr_va = 0;
+    bool retired = false;
+    uint32_t paint_tid = 0;
+    bool internal_paint = false;
     bool bounds_enabled = false;
     int32_t bounds[4] = {0, 0, 0, 0};
     std::string font_name;
@@ -180,13 +212,35 @@ struct GdiObject {
 
     std::vector<uint32_t> pixels;
     uint64_t dib_bits_va = 0;
+    std::shared_ptr<void> dib_mapping;
     int32_t dib_bpp = 32;
     bool dib_top_down = false;
+    bool session_dib = false;
+    bool rgb_dib = false;
 
     void sync_from_dib();
     void sync_to_dib() const;
     void sync_from_dc_attr();
     void sync_to_dc_attr() const;
+    GdiRect surface_bounds() const;
+    void sync_visible_bounds() const;
+    std::shared_ptr<const GdiClip> region() const;
+    void set_region(std::shared_ptr<const GdiClip> next);
+    bool set_region_rect(int32_t l, int32_t t, int32_t r, int32_t b);
+
+    std::shared_ptr<const GdiClip> clip() const {
+        std::lock_guard lock(clip_mutex_);
+        return clip_;
+    }
+
+    void set_clip(std::shared_ptr<const GdiClip> next) {
+        std::lock_guard lock(clip_mutex_);
+        clip_ = std::move(next);
+    }
+
+private:
+    inline static std::mutex clip_mutex_;
+    std::shared_ptr<const GdiClip> clip_;
 };
 
 inline uint32_t colorref_to_argb(uint32_t cr) {
@@ -212,11 +266,20 @@ public:
     uint64_t create_window(const Win32Window& spec, uint64_t pti);
     bool destroy_window(uint64_t hwnd);
     Win32Window* get_window(uint64_t hwnd);
+    uint64_t set_window_proc(uint64_t hwnd, uint64_t proc, bool ansi);
+    uint64_t folder_imagelist_proc(uint64_t hwnd, uint32_t tid) const;
+    DesktopFolderView desktop_folder_view(uint64_t hwnd, uint32_t tid) const;
+    bool is_parentless_progman(uint64_t hwnd) const;
+    bool is_core_messaging_window(uint64_t hwnd, uint32_t owner_tid) const;
     void sync_window_rects(uint64_t hwnd);
+    int system_region(uint64_t hwnd, GdiRect& box) const;
     std::vector<uint64_t> window_order() const {
         std::lock_guard<std::recursive_mutex> lk(state_mu_);
         return window_order_;
     }
+    std::vector<uint64_t> visible_top_windows_by_band() const;
+    void compute_top_window_rect(const Win32Window& win, int& out_x, int& out_y,
+        int& out_w, int& out_h, int* out_title_h = nullptr, int* out_menu_h = nullptr) const;
     bool has_visible_windows() const;
 
     uint64_t create_menu(bool is_popup, uint64_t pti);
@@ -238,8 +301,8 @@ public:
 
     uint64_t focused_hwnd() const { return focused_hwnd_; }
     void set_focus(uint64_t hwnd) { focused_hwnd_ = hwnd; }
-    uint64_t capture_hwnd() const { return capture_hwnd_; }
-    uint64_t set_capture(uint64_t hwnd) { uint64_t prev = capture_hwnd_; capture_hwnd_ = hwnd; return prev; }
+    uint64_t capture_hwnd(uint32_t tid) const;
+    uint64_t set_capture(uint64_t hwnd);
 
     void set_cursor_pos(int32_t x, int32_t y) { cursor_x_ = x; cursor_y_ = y; }
     int32_t cursor_x() const { return cursor_x_; }
@@ -278,22 +341,44 @@ public:
     uint64_t set_timer(uint64_t hwnd, uint64_t id, uint32_t elapse_ms, uint64_t proc, uint32_t caller_tid = 0);
     bool kill_timer(uint64_t hwnd, uint64_t id);
     bool pop_due_timer(Win32Msg& out_msg, bool remove = true, uint32_t filter_tid = 0,
-        uint64_t hwnd_filter = 0, uint32_t msg_min = 0, uint32_t msg_max = 0);
+        uint64_t hwnd_filter = 0, uint32_t msg_min = 0, uint32_t msg_max = 0,
+        uint32_t qs_mask = 0xFFFFu);
 
     void post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam,
         uint32_t target_tid = 0);
+    uint32_t queue_callback(Win32Callback call);
+    void reply_callback(Win32Callback call);
+    void discard_callbacks(uint32_t tid);
+    bool pop_callback(uint32_t tid, Win32Callback& call);
     void post_quit(uint64_t exit_code, uint32_t target_tid = 0);
     bool pop_message(Win32Msg& out_msg, bool remove, uint32_t filter_tid = 0,
-        uint64_t hwnd_filter = 0, uint32_t msg_min = 0, uint32_t msg_max = 0);
+        uint64_t hwnd_filter = 0, uint32_t msg_min = 0, uint32_t msg_max = 0,
+        uint32_t qs_mask = 0xFFFFu);
     bool peek_next_is_char(uint64_t hwnd) const;
-    bool has_queued_messages(uint32_t filter_tid = 0, uint32_t wake_mask = 0xFFFFu) const;
+    bool has_queued_messages(uint32_t filter_tid = 0, uint32_t wake_mask = 0xFFFFu,
+        bool include_seen = true) const;
+    void wait_for_new_message(uint32_t tid);
+    uint32_t query_queue_status(uint32_t filter_tid, uint32_t wake_mask) const;
+    uint32_t take_queue_status(uint32_t filter_tid, uint32_t wake_mask);
     bool quit_posted() const { return quit_posted_; }
     uint64_t quit_code() const { return quit_code_; }
 
     uint64_t create_gdi_object(const GdiObject& spec);
+    bool release_paint_dc(uint64_t hwnd, uint64_t hdc, uint32_t tid, bool internal);
+    void discard_paint_dcs(uint32_t tid, uint64_t hwnd = 0);
+    uint64_t window_from_dc(uint64_t hdc);
     GdiObject* get_gdi_object(uint64_t h);
+    std::shared_ptr<GdiObject> get_bitmap(uint64_t h);
+    uint64_t select_bitmap(uint64_t dc, uint64_t h);
+    uint64_t bitmap_attributes(uint64_t h, uint32_t flags, bool set);
+    bool delete_bitmap(uint64_t h);
+    bool retire_region(uint64_t h);
     uint64_t get_stock_object(int index);
     uint64_t get_sys_color_brush(int index);
+
+    static constexpr uint32_t primary_monitor_slot = 2;
+    static constexpr uint64_t primary_monitor = 0x10000ULL | primary_monitor_slot;
+    static constexpr char16_t display_name[] = u"\\\\.\\DISPLAY1";
 
     uint32_t width() const { return fb_width_; }
     uint32_t height() const { return fb_height_; }
@@ -326,8 +411,9 @@ public:
 private:
     Win32kState() = default;
 
+    void enqueue_locked(Win32Msg msg);
+    bool matches_window_filter(uint64_t hwnd, uint64_t filter);
     void flush_configured_outputs();
-    void compute_top_window_rect(const Win32Window& win, int& out_x, int& out_y, int& out_w, int& out_h) const;
     void composite_top_window(uint32_t* fb, int fw, int fh, const Win32Window& win, int outer_x, int outer_y);
     static std::string lower_ascii(const std::string& s);
 
@@ -341,8 +427,9 @@ private:
     uint64_t desktop_heap_addr_ = 0;
     uint64_t gdi_shared_table_addr_ = 0;
 
-    uint32_t next_hwnd_slot_ = 2;
+    uint32_t next_hwnd_slot_ = primary_monitor_slot + 1;
     uint32_t next_gdi_slot_ = 0x100;
+    std::array<uint32_t, 128> paint_handles_{};
     uint16_t next_class_atom_ = 0xC200;
     uint64_t next_clip_mem_handle_ = 0xC1B00001ULL;
     uint64_t default_cursor_handle_ = 0;
@@ -354,6 +441,7 @@ private:
     std::vector<uint64_t> window_order_;
     std::unordered_map<uint64_t, Win32Menu> menus_;
     std::unordered_map<uint64_t, GdiObject> gdi_objects_;
+    std::unordered_map<uint64_t, std::shared_ptr<GdiObject>> bitmaps_;
     uint64_t stock_objects_[32] = {0};
     uint64_t sys_color_brushes_[31] = {0};
 
@@ -373,7 +461,16 @@ private:
 
     mutable std::recursive_mutex state_mu_;
     mutable std::mutex msg_mu_;
+    std::condition_variable msg_cv_;
+    std::deque<Win32Callback> callback_queue_;
     std::deque<Win32Msg> msg_queue_;
+    uint64_t next_msg_sequence_ = 1;
+    struct QueueSeen {
+        std::array<uint64_t, 16> sequence{};
+        uint64_t timer_ms = 0;
+    };
+    std::unordered_map<uint32_t, QueueSeen> queue_seen_;
+    uint32_t query_queue_status_locked(uint32_t filter_tid, uint32_t wake_mask, uint64_t now) const;
     std::vector<Win32Timer> timers_;
     uint64_t next_timer_id_ = 1000;
     bool quit_posted_ = false;
@@ -392,6 +489,7 @@ private:
     std::vector<uint32_t> fb_;
 };
 
+void flush_dc_batch(TrapFrame& tf, uint64_t hdc);
 void link_syscalls_win32k_user();
 void link_syscalls_win32k_gdi();
 }

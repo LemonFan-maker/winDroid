@@ -7,6 +7,7 @@
 #include <vector>
 
 namespace ntkernel {
+struct GdiClip;
 struct GlyphBitmap {
     int width = 0;
     int height = 0;
@@ -88,7 +89,8 @@ public:
         int pixel_height,
         uint32_t argb_color,
         bool bold = false,
-        bool underline = false);
+        bool underline = false,
+        const GdiClip* clip = nullptr);
 
     void draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
         int bx, int by, int bw, int bh,

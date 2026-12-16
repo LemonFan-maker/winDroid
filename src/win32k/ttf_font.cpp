@@ -1,4 +1,5 @@
 #include "ntkernel/ttf_font.hpp"
+#include "ntkernel/gdi_clip.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -787,7 +788,8 @@ int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
     int pixel_height,
     uint32_t argb_color,
     bool bold,
-    bool underline) {
+    bool underline,
+    const GdiClip* clip) {
     if (!dst || utf8.empty()) return 0;
     if (!initialized_) init("");
 
@@ -807,16 +809,12 @@ int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
             for (int gx = 0; gx < g.width; ++gx) {
                 uint8_t cov = src_row[gx];
                 if (!cov) continue;
-                blend_pixel_argb(dst, dst_w, dst_h,
-                    pen_x + g.x_offset + gx,
-                    baseline_y + g.y_offset + gy,
-                    argb_color, cov);
-                if (bold) {
-                    blend_pixel_argb(dst, dst_w, dst_h,
-                        pen_x + g.x_offset + gx + 1,
-                        baseline_y + g.y_offset + gy,
-                        argb_color, static_cast<uint8_t>(cov * 3 / 4));
-                }
+                int px = pen_x + g.x_offset + gx;
+                int py = baseline_y + g.y_offset + gy;
+                if (!clip || clip->contains(px, py))
+                    blend_pixel_argb(dst, dst_w, dst_h, px, py, argb_color, cov);
+                if (bold && (!clip || clip->contains(px + 1, py)))
+                    blend_pixel_argb(dst, dst_w, dst_h, px + 1, py, argb_color, cov * 3 / 4);
             }
         }
         pen_x += g.advance + (bold ? 1 : 0);
@@ -826,7 +824,8 @@ int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
     if (underline && drawn_w > 0) {
         int uy = baseline_y + 2;
         for (int ux = x; ux < x + drawn_w; ++ux) {
-            blend_pixel_argb(dst, dst_w, dst_h, ux, uy, argb_color, 230);
+            if (!clip || clip->contains(ux, uy))
+                blend_pixel_argb(dst, dst_w, dst_h, ux, uy, argb_color, 230);
         }
     }
     return drawn_w;

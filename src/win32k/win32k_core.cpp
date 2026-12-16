@@ -1,13 +1,18 @@
 #include "ntkernel/win32k.hpp"
+#include "ntkernel/desktop_trace.hpp"
 #include "ntkernel/drm_panthor.hpp"
+#include "ntkernel/gdi_clip.hpp"
 #include "ntkernel/object.hpp"
 #include "ntkernel/regf.hpp"
 #include "ntkernel/session.hpp"
+#include "ntkernel/syscall.hpp"
 #include "ntkernel/ttf_font.hpp"
 #include "ntkernel/vm.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,13 +20,27 @@
 #include <fcntl.h>
 #include <fstream>
 #include <linux/fb.h>
+#include <map>
+#include <string_view>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <tuple>
 #include <unistd.h>
 
 namespace ntkernel {
 namespace {
+struct RgnAttr {
+    uint32_t flags;
+    uint32_t kind;
+    GdiRect box;
+};
+static_assert(sizeof(RgnAttr) == 24);
+
+constexpr uint32_t rgn_dirty = 0x20;
+constexpr size_t rgn_pool = 0x200000;
+constexpr size_t rgn_stride = 32;
+
 inline void blend_px(uint32_t* fb, int fw, int fh, int x, int y, uint32_t argb) {
     if (x < 0 || y < 0 || x >= fw || y >= fh) return;
     uint32_t a = (argb >> 24) & 0xFFu;
@@ -147,6 +166,40 @@ void Win32Window::resize_client(int32_t width, int32_t height) {
     h = height;
 }
 
+std::shared_ptr<const GdiClip> GdiObject::region() const {
+    std::lock_guard lock(clip_mutex_);
+    if (!rgn_attr_va) return clip_;
+    RgnAttr attr{};
+    std::memcpy(&attr, reinterpret_cast<const void*>(rgn_attr_va), sizeof(attr));
+    if (!(attr.flags & rgn_dirty)) return clip_;
+    if (attr.kind == 1) return std::make_shared<const GdiClip>();
+    if (attr.kind != 2 || attr.box.empty() || !valid_region_box(attr.box)) return {};
+    auto next = std::make_shared<GdiClip>();
+    next->add(attr.box);
+    return next;
+}
+
+void GdiObject::set_region(std::shared_ptr<const GdiClip> next) {
+    std::lock_guard lock(clip_mutex_);
+    clip_ = std::move(next);
+    if (!rgn_attr_va) return;
+    auto* dest = reinterpret_cast<void*>(rgn_attr_va);
+    RgnAttr attr{};
+    std::memcpy(&attr.flags, dest, sizeof(attr.flags));
+    attr.flags &= ~rgn_dirty;
+    attr.kind = clip_ ? clip_->complexity(attr.box) : 1;
+    std::memcpy(dest, &attr, sizeof(attr));
+}
+
+bool GdiObject::set_region_rect(int32_t l, int32_t t, int32_t r, int32_t b) {
+    GdiRect rc{std::min(l, r), std::min(t, b), std::max(l, r), std::max(t, b)};
+    if (!valid_region_box(rc)) return false;
+    auto next = std::make_shared<GdiClip>();
+    next->add(rc);
+    set_region(std::move(next));
+    return true;
+}
+
 void GdiObject::sync_from_dib() {
     if (type != 5 || dib_bits_va == 0 || width <= 0 || height <= 0) return;
     size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
@@ -154,7 +207,7 @@ void GdiObject::sync_from_dib() {
 
     const auto* src_bytes = reinterpret_cast<const uint8_t*>(dib_bits_va);
     if (dib_bpp == 32) {
-        bool has_alpha = false;
+        bool has_alpha = dib_mapping != nullptr;
         bool has_rgb = false;
         for (int y = 0; y < height && !has_alpha; ++y) {
             const auto* srow = reinterpret_cast<const uint32_t*>(src_bytes + static_cast<size_t>(y) * width * 4);
@@ -215,6 +268,27 @@ void GdiObject::sync_to_dib() const {
             }
         }
     }
+}
+
+GdiRect GdiObject::surface_bounds() const {
+    auto& state = Win32kState::instance();
+    if (sel_bmp) {
+        auto bmp = state.get_bitmap(sel_bmp);
+        if (bmp && bmp->type == 5) return {0, 0, bmp->width, bmp->height};
+    }
+    if (hwnd) {
+        auto* window = state.get_window(hwnd);
+        if (window) return {0, 0, window->w, window->h};
+    }
+    return {0, 0, width, height};
+}
+
+void GdiObject::sync_visible_bounds() const {
+    if (type != 1 || !dc_attr_va) return;
+    auto box = surface_bounds();
+    int32_t kind = box.empty() ? 1 : 2;
+    std::memcpy(reinterpret_cast<void*>(dc_attr_va + 0x74), &kind, sizeof(kind));
+    std::memcpy(reinterpret_cast<void*>(dc_attr_va + 0x78), &box, sizeof(box));
 }
 
 void GdiObject::sync_from_dc_attr() {
@@ -296,7 +370,8 @@ void Win32kState::ensure_initialized() {
     // win11 24h2 offsets, don't ask
     auto* si = reinterpret_cast<uint8_t*>(server_info_addr_);
     uint32_t srv_flags = 0;
-    uint64_t c_handles = 4096;
+    constexpr uint64_t c_handles = 4096;
+    static_assert(primary_monitor_slot < c_handles);
     std::memcpy(si + 0x00, &srv_flags, 4);
     std::memcpy(si + 0x08, &c_handles, 8);
     for (uint16_t i = 0; i < 25; ++i) {
@@ -348,16 +423,21 @@ void Win32kState::ensure_initialized() {
     std::memcpy(di + 0x58, &c_monitors, 4);
 
     auto* mon = reinterpret_cast<uint8_t*>(primary_mon_addr);
-    uint64_t hmon = 0x10001ULL;
     uint32_t mon_flags = 1;
     int32_t rc_mon[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_)};
     int32_t rc_work[4] = {0, 0, static_cast<int32_t>(fb_width_), static_cast<int32_t>(fb_height_)};
     uint16_t dpi = 96;
-    std::memcpy(mon + 0x00, &hmon, 8);
+    std::memcpy(mon + 0x00, &primary_monitor, 8);
     std::memcpy(mon + 0x18, &mon_flags, 4);
     std::memcpy(mon + 0x1C, rc_mon, 16);
     std::memcpy(mon + 0x2C, rc_work, 16);
     std::memcpy(mon + 0x3C, &dpi, 2);
+
+    auto* monitor_entry = reinterpret_cast<uint8_t*>(handle_table_addr_ + primary_monitor_slot * 32);
+    std::memcpy(monitor_entry, &primary_mon_addr, 8);
+    monitor_entry[0x18] = 12;
+    uint16_t monitor_generation = primary_monitor >> 16;
+    std::memcpy(monitor_entry + 0x1A, &monitor_generation, 2);
 
     auto* desk_info = reinterpret_cast<uint8_t*>(disp_info_addr_ + 0x1800);
     std::memcpy(desk_info + 0x00, &desktop_heap_addr_, 8);
@@ -409,11 +489,10 @@ void Win32kState::ensure_initialized() {
         current_cursor_ = cur_h;
     }
 
-    constexpr size_t kGdiSharedSize = 2 * 1024 * 1024;
+    constexpr size_t kGdiSharedSize = rgn_pool + 65536 * rgn_stride;
     void* gdi_mem = mmap_win_va(kGdiSharedSize, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
     if (gdi_mem != MAP_FAILED) {
-        std::memset(gdi_mem, 0, kGdiSharedSize);
         gdi_shared_table_addr_ = reinterpret_cast<uint64_t>(gdi_mem);
     }
 
@@ -484,8 +563,13 @@ void Win32kState::ensure_initialized() {
 
     if (gdi_shared_table_addr_ != 0) {
         auto* stock_mem = reinterpret_cast<uint64_t*>(gdi_shared_table_addr_ + 0x180000ULL);
-        for (int i = 0; i < 22; ++i) {
+        constexpr int stock_count = 22;
+        for (int i = 0; i < stock_count; ++i) {
             stock_mem[i] = stock_objects_[i];
+            stock_mem[stock_count + i] = stock_objects_[i];
+        }
+        for (int i : {10, 13, 16, 17}) {
+            stock_mem[2 * stock_count + i] = stock_objects_[i];
         }
     }
 
@@ -689,6 +773,45 @@ const std::vector<uint8_t>* Win32kState::find_clipboard_mem(uint64_t handle) con
     return (it != clipboard_blobs_.end()) ? &it->second : nullptr;
 }
 
+static uint32_t msg_to_qs_bit(uint32_t msg) {
+    if (msg == 0x000Fu) return 0x0020u; // QS_PAINT
+    if (msg == 0x0113u) return 0x0010u; // QS_TIMER
+    if (msg >= 0x0100u && msg <= 0x0109u) return 0x0001u | 0x0008u | 0x0100u; // QS_KEY
+    if (msg == 0x0200u) return 0x0002u | 0x0008u | 0x0100u; // QS_MOUSEMOVE
+    if (msg >= 0x0201u && msg <= 0x020Eu) return 0x0004u | 0x0008u | 0x0100u; // QS_MOUSEBUTTON
+    if (msg == 0x0312u) return 0x0080u; // QS_HOTKEY
+    return 0x0008u | 0x0100u; // QS_POSTMESSAGE | QS_ALLPOSTMESSAGE
+}
+
+static void trace_queue_locked(const char* phase, const Win32Msg& m) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("WINDROID_TRACE_QUEUE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled) return;
+
+    using Key = std::tuple<std::string_view, uint32_t, uint64_t, uint32_t>;
+    static std::map<Key, uint64_t> counts;
+    Key key{phase, m.target_tid, m.hwnd, m.message};
+    if (counts.size() >= 512 && !counts.contains(key)) return;
+    uint64_t n = ++counts[key];
+    if (n > 4 && (n & (n - 1))) return;
+    std::fprintf(stderr,
+        "[ntkernel][QUEUE] phase=%s seq=%llu tid=%u hwnd=0x%llx msg=0x%x "
+        "wp=0x%llx lp=0x%llx qs=0x%x n=%llu host_tid=%ld\n",
+        phase, static_cast<unsigned long long>(m.sequence), m.target_tid,
+        static_cast<unsigned long long>(m.hwnd), m.message,
+        static_cast<unsigned long long>(m.wparam), static_cast<unsigned long long>(m.lparam),
+        msg_to_qs_bit(m.message), static_cast<unsigned long long>(n), ::syscall(SYS_gettid));
+}
+
+void Win32kState::enqueue_locked(Win32Msg msg) {
+    msg.sequence = next_msg_sequence_++;
+    msg_queue_.push_back(msg);
+    trace_queue_locked("post", msg);
+    msg_cv_.notify_all();
+}
+
 void Win32kState::post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam,
     uint32_t target_tid) {
     if (target_tid == 0 && hwnd != 0) {
@@ -698,13 +821,66 @@ void Win32kState::post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uin
     }
     {
         std::lock_guard<std::mutex> lk(msg_mu_);
+        if (msg == 0x000Fu) {
+            for (const auto& existing : msg_queue_) {
+                if (existing.message == 0x000Fu && existing.hwnd == hwnd) return;
+            }
+        }
         if (msg == 0x0012u) {
             quit_posted_ = true;
             quit_code_ = wparam;
         }
-        msg_queue_.push_back(Win32Msg{hwnd, msg, wparam, lparam, target_tid});
+        enqueue_locked({hwnd, msg, wparam, lparam, target_tid});
     }
     notify_all_sync_waiters();
+}
+
+uint32_t Win32kState::queue_callback(Win32Callback call) {
+    {
+        std::lock_guard lock(msg_mu_);
+        if (!is_local_guest_thread(call.msg.target_tid)) return 1444;
+        if (callback_queue_.size() >= 10000) return 1816;
+        call.msg.sequence = next_msg_sequence_++;
+        callback_queue_.push_back(call);
+    }
+    msg_cv_.notify_all();
+    notify_all_sync_waiters();
+    return 0;
+}
+
+bool Win32kState::pop_callback(uint32_t tid, Win32Callback& call) {
+    std::lock_guard lock(msg_mu_);
+    for (auto it = callback_queue_.begin(); it != callback_queue_.end(); ++it) {
+        if (it->msg.target_tid != tid || it->phase == Win32Callback::Phase::Running) continue;
+        call = *it;
+        if (call.phase == Win32Callback::Phase::Reply) callback_queue_.erase(it);
+        else it->phase = Win32Callback::Phase::Running;
+        return true;
+    }
+    return false;
+}
+
+void Win32kState::reply_callback(Win32Callback call) {
+    {
+        std::lock_guard lock(msg_mu_);
+        auto it = std::find_if(callback_queue_.begin(), callback_queue_.end(),
+            [&](const auto& item) { return item.msg.sequence == call.msg.sequence; });
+        if (it == callback_queue_.end()) return; // Sender exited
+        callback_queue_.erase(it);
+        call.phase = Win32Callback::Phase::Reply;
+        call.msg.target_tid = call.sender_tid;
+        call.msg.sequence = next_msg_sequence_++;
+        callback_queue_.push_back(call);
+    }
+    msg_cv_.notify_all();
+    notify_all_sync_waiters();
+}
+
+void Win32kState::discard_callbacks(uint32_t tid) {
+    std::lock_guard lock(msg_mu_);
+    std::erase_if(callback_queue_, [tid](const auto& call) {
+        return call.sender_tid == tid || call.msg.target_tid == tid;
+    });
 }
 
 void Win32kState::post_quit(uint64_t exit_code, uint32_t target_tid) {
@@ -712,7 +888,7 @@ void Win32kState::post_quit(uint64_t exit_code, uint32_t target_tid) {
         std::lock_guard<std::mutex> lk(msg_mu_);
         if (target_tid == 0) quit_posted_ = true;
         quit_code_ = exit_code;
-        msg_queue_.push_back(Win32Msg{0, 0x0012u, exit_code, 0, target_tid});
+        enqueue_locked({0, 0x0012u, exit_code, 0, target_tid});
     }
     notify_all_sync_waiters();
 }
@@ -740,10 +916,13 @@ uint64_t Win32kState::set_timer(uint64_t hwnd, uint64_t id, uint32_t elapse_ms, 
             t.proc = proc;
             t.next_fire_ms = due;
             t.owner_tid = otid;
+            t.sequence = 0;
+            msg_cv_.notify_all();
             return tid;
         }
     }
     timers_.push_back(Win32Timer{hwnd, tid, period, proc, due, otid});
+    msg_cv_.notify_all();
     return tid;
 }
 
@@ -752,75 +931,100 @@ bool Win32kState::kill_timer(uint64_t hwnd, uint64_t id) {
     for (auto it = timers_.begin(); it != timers_.end(); ++it) {
         if (it->hwnd == hwnd && it->id == id) {
             timers_.erase(it);
+            msg_cv_.notify_all();
             return true;
         }
+    }
+    return false;
+}
+
+bool Win32kState::matches_window_filter(uint64_t hwnd, uint64_t filter) {
+    if (filter == 0) return true;
+    if (filter == ~0ULL) return hwnd == 0;
+    for (int depth = 0; hwnd && depth < 32; ++depth) {
+        if (hwnd == filter) return true;
+        auto* win = get_window(hwnd);
+        if (!win) break;
+        hwnd = win->parent;
     }
     return false;
 }
 
 bool Win32kState::pop_due_timer(Win32Msg& out_msg, bool remove, uint32_t filter_tid,
-    uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max) {
+    uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max, uint32_t qs_mask) {
+    if ((qs_mask & 0x0010u) == 0) return false;
     if ((msg_min != 0 || msg_max != 0) && (0x0113u < msg_min || (msg_max != 0 && 0x0113u > msg_max))) {
         return false;
     }
+    std::lock_guard<std::recursive_mutex> slk(state_mu_);
     std::lock_guard<std::mutex> lk(msg_mu_);
     if (timers_.empty()) return false;
     uint64_t now = win32k_now_ms();
     for (auto& t : timers_) {
         if (filter_tid != 0 && t.owner_tid != 0 && t.owner_tid != filter_tid) continue;
-        if (hwnd_filter == ~0ULL) {
-            if (t.hwnd != 0) continue;
-        } else if (hwnd_filter != 0 && t.hwnd != hwnd_filter) {
-            continue;
+        if (now < t.next_fire_ms || !matches_window_filter(t.hwnd, hwnd_filter)) continue;
+        out_msg = Win32Msg{t.hwnd, 0x0113u, t.id, t.proc, t.owner_tid};
+        bool first = !t.sequence;
+        if (first) t.sequence = next_msg_sequence_++;
+        out_msg.sequence = t.sequence;
+        if (first) trace_queue_locked("timer", out_msg);
+        trace_queue_locked(remove ? "remove" : "peek", out_msg);
+        if (remove) {
+            t.next_fire_ms = now + t.elapse_ms;
+            t.sequence = 0;
         }
-        if (now >= t.next_fire_ms) {
-            if (remove) t.next_fire_ms = now + t.elapse_ms;
-            out_msg = Win32Msg{t.hwnd, 0x0113u, t.id, t.proc, t.owner_tid};
-            return true;
-        }
+        return true;
     }
     return false;
 }
 
 bool Win32kState::pop_message(Win32Msg& out_msg, bool remove, uint32_t filter_tid,
-    uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max) {
+    uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max, uint32_t qs_mask) {
+    if (qs_mask == 0) return false;
     std::lock_guard<std::recursive_mutex> slk(state_mu_);
     std::lock_guard<std::mutex> lk(msg_mu_);
     if (msg_queue_.empty()) return false;
+    const bool ranged = msg_min || msg_max;
+    auto selected = msg_queue_.end();
     for (auto it = msg_queue_.begin(); it != msg_queue_.end(); ++it) {
         if (filter_tid != 0 && it->target_tid != 0 && it->target_tid != filter_tid) continue;
-        if (hwnd_filter == ~0ULL) {
-            if (it->hwnd != 0) continue;
-        } else if (hwnd_filter != 0 && it->hwnd != hwnd_filter) {
-            bool is_desc = false;
-            uint64_t cur = it->hwnd;
-            for (int depth = 0; depth < 32 && cur != 0; ++depth) {
-                auto* cw = get_window(cur);
-                if (!cw) break;
-                if (cw->parent == hwnd_filter) {
-                    is_desc = true;
-                    break;
-                }
-                cur = cw->parent;
-            }
-            if (!is_desc) continue;
+        if (!(msg_to_qs_bit(it->message) & qs_mask)) continue;
+        if (it->message != 0x0012u && ranged &&
+            (it->message < msg_min || (msg_max && it->message > msg_max))) continue;
+        if (!matches_window_filter(it->hwnd, hwnd_filter)) continue;
+        if (it->message != 0x000Fu) {
+            selected = it;
+            break;
         }
-        if ((msg_min != 0 || msg_max != 0) &&
-            (it->message < msg_min || (msg_max != 0 && it->message > msg_max))) {
-            continue;
-        }
-        out_msg = *it;
-        if (remove) {
-            msg_queue_.erase(it);
-            if (out_msg.message == 0x0100u || out_msg.message == 0x0104u) {
-                set_key_down(static_cast<int>(out_msg.wparam & 0xFFu), true);
-            } else if (out_msg.message == 0x0101u || out_msg.message == 0x0105u) {
-                set_key_down(static_cast<int>(out_msg.wparam & 0xFFu), false);
-            }
-        }
-        return true;
+        if (selected == msg_queue_.end()) selected = it;
     }
-    return false;
+
+    // A range check ages QS_POSTMESSAGE but not QS_ALLPOSTMESSAGE.
+    uint32_t checked = qs_mask & 0xFFFFu;
+    if (ranged || hwnd_filter) {
+        uint32_t matched = selected == msg_queue_.end() ? 0 : msg_to_qs_bit(selected->message);
+        checked &= matched | 0x0008u;
+    }
+    if (ranged) checked &= ~0x0100u;
+    else if (checked & 0x0008u) checked |= 0x0100u;
+    if (checked) {
+        auto& seen = queue_seen_[filter_tid];
+        for (; checked; checked &= checked - 1) {
+            seen.sequence[std::countr_zero(checked)] = next_msg_sequence_ - 1;
+        }
+    }
+    if (selected == msg_queue_.end()) return false;
+    out_msg = *selected;
+    trace_queue_locked(remove ? "remove" : "peek", out_msg);
+    if (remove) {
+        msg_queue_.erase(selected);
+        if (out_msg.message == 0x0100u || out_msg.message == 0x0104u) {
+            set_key_down(static_cast<int>(out_msg.wparam & 0xFFu), true);
+        } else if (out_msg.message == 0x0101u || out_msg.message == 0x0105u) {
+            set_key_down(static_cast<int>(out_msg.wparam & 0xFFu), false);
+        }
+    }
+    return true;
 }
 
 bool Win32kState::peek_next_is_char(uint64_t hwnd) const {
@@ -864,6 +1068,20 @@ void Win32kState::post_click_to_window(uint64_t top_hwnd, int client_x, int clie
     int rx = 0, ry = 0;
     uint64_t target = hit_test_child(top_hwnd, client_x, client_y, rx, ry);
     if (target == 0) return;
+    static std::atomic_uint events{0};
+    if (desktop_trace_enabled() && sample_desktop_trace(events)) {
+        std::lock_guard<std::recursive_mutex> lk(state_mu_);
+        const auto top = windows_.find(top_hwnd);
+        const auto leaf = windows_.find(target);
+        std::fprintf(stderr,
+            "[SHELLINPUT] top=0x%llx top_class='%s' target=0x%llx target_class='%s' "
+            "client=(%d,%d) target_client=(%d,%d) dbl=%d\n",
+            static_cast<unsigned long long>(top_hwnd),
+            top != windows_.end() ? top->second.class_name.c_str() : "",
+            static_cast<unsigned long long>(target),
+            leaf != windows_.end() ? leaf->second.class_name.c_str() : "",
+            client_x, client_y, rx, ry, dblclick);
+    }
     if (auto* w = get_window(top_hwnd)) {
         bool has_cap = (w->style & 0x00C00000u) == 0x00C00000u;
         const auto* m = (w->hmenu != 0) ? get_menu(w->hmenu) : nullptr;
@@ -962,31 +1180,94 @@ uint64_t Win32kState::find_key_target(uint64_t fallback_top) {
     return 0;
 }
 
-static uint32_t msg_to_qs_bit(uint32_t msg) {
-    if (msg == 0x000Fu) return 0x0020u; // QS_PAINT
-    if (msg == 0x0113u) return 0x0010u; // QS_TIMER
-    if (msg >= 0x0100u && msg <= 0x0109u) return 0x0001u | 0x0008u | 0x0100u; // QS_KEY
-    if (msg == 0x0200u) return 0x0002u | 0x0008u | 0x0100u; // QS_MOUSEMOVE
-    if (msg >= 0x0201u && msg <= 0x020Eu) return 0x0004u | 0x0008u | 0x0100u; // QS_MOUSEBUTTON
-    if (msg == 0x0312u) return 0x0080u; // QS_HOTKEY
-    return 0x0008u | 0x0100u; // QS_POSTMESSAGE | QS_ALLPOSTMESSAGE
+uint32_t Win32kState::query_queue_status(uint32_t filter_tid, uint32_t wake_mask) const {
+    if (!wake_mask) return 0;
+    std::lock_guard<std::mutex> lk(msg_mu_);
+    return query_queue_status_locked(filter_tid, wake_mask,
+        (wake_mask & 0x0010u) ? win32k_now_ms() : 0);
 }
 
-bool Win32kState::has_queued_messages(uint32_t filter_tid, uint32_t wake_mask) const {
-    if (wake_mask == 0) return false;
+uint32_t Win32kState::take_queue_status(uint32_t filter_tid, uint32_t wake_mask) {
+    wake_mask &= 0xffffu;
+    if (!wake_mask) return 0;
     std::lock_guard<std::mutex> lk(msg_mu_);
+    const uint64_t now = (wake_mask & 0x0010u) ? win32k_now_ms() : 0;
+    const uint32_t status = query_queue_status_locked(filter_tid, wake_mask, now);
+    auto& seen = queue_seen_[filter_tid];
+    if (wake_mask & 0x0010u) seen.timer_ms = now;
+    for (uint32_t mask = wake_mask; mask; mask &= mask - 1) {
+        seen.sequence[std::countr_zero(mask)] = next_msg_sequence_ - 1;
+    }
+    return status;
+}
+
+uint32_t Win32kState::query_queue_status_locked(uint32_t filter_tid, uint32_t wake_mask,
+    uint64_t now) const {
+    uint32_t bits = 0;
+    uint32_t fresh = 0;
+    auto seen = queue_seen_.find(filter_tid);
     for (const auto& m : msg_queue_) {
         if (filter_tid != 0 && m.target_tid != 0 && m.target_tid != filter_tid) continue;
-        if ((msg_to_qs_bit(m.message) & wake_mask) != 0) return true;
-    }
-    if ((wake_mask & 0x0010u) != 0 && !timers_.empty()) {
-        uint64_t now = win32k_now_ms();
-        for (const auto& t : timers_) {
-            if (filter_tid != 0 && t.owner_tid != 0 && t.owner_tid != filter_tid) continue;
-            if (now >= t.next_fire_ms) return true;
+        uint32_t mask = msg_to_qs_bit(m.message) & wake_mask;
+        bits |= mask;
+        for (mask &= ~fresh; mask; mask &= mask - 1) {
+            auto bit = std::countr_zero(mask);
+            if (seen == queue_seen_.end() || m.sequence > seen->second.sequence[bit]) fresh |= 1u << bit;
         }
     }
-    return false;
+    constexpr uint32_t send = 0x0040u;
+    if (wake_mask & send) {
+        for (const auto& call : callback_queue_) {
+            if (call.phase == Win32Callback::Phase::Running) continue;
+            const auto& msg = call.msg;
+            if (filter_tid && filter_tid != msg.target_tid) continue;
+            bits |= send;
+            if (seen == queue_seen_.end() ||
+                msg.sequence > seen->second.sequence[std::countr_zero(send)]) {
+                fresh |= send;
+                break;
+            }
+        }
+    }
+    if ((wake_mask & 0x0010u) != 0 && !timers_.empty()) {
+        for (const auto& t : timers_) {
+            if (filter_tid != 0 && t.owner_tid != 0 && t.owner_tid != filter_tid) continue;
+            if (now >= t.next_fire_ms) {
+                bits |= 0x0010u;
+                if (!t.sequence && (seen == queue_seen_.end() || t.next_fire_ms > seen->second.timer_ms)) {
+                    fresh |= 0x0010u;
+                }
+            }
+        }
+    }
+    return (bits << 16) | fresh;
+}
+
+bool Win32kState::has_queued_messages(uint32_t filter_tid, uint32_t wake_mask, bool include_seen) const {
+    uint32_t status = query_queue_status(filter_tid, wake_mask);
+    return include_seen ? (status >> 16) != 0 : (status & 0xFFFFu) != 0;
+}
+
+void Win32kState::wait_for_new_message(uint32_t tid) {
+    constexpr uint32_t wake_mask = 0xffffu;
+    std::unique_lock lk(msg_mu_);
+    for (;;) {
+        uint64_t now = win32k_now_ms();
+        if (query_queue_status_locked(tid, wake_mask, now) & wake_mask) {
+            auto& seen = queue_seen_[tid];
+            seen.sequence.fill(next_msg_sequence_ - 1);
+            seen.timer_ms = now;
+            return;
+        }
+
+        uint64_t next = UINT64_MAX;
+        for (const auto& timer : timers_) {
+            if (timer.owner_tid && timer.owner_tid != tid) continue;
+            if (timer.next_fire_ms > now) next = std::min(next, timer.next_fire_ms);
+        }
+        if (next == UINT64_MAX) msg_cv_.wait(lk);
+        else msg_cv_.wait_for(lk, std::chrono::milliseconds(next - now));
+    }
 }
 
 void Win32kState::sync_window_rects(uint64_t hwnd) {
@@ -1028,6 +1309,25 @@ void Win32kState::sync_window_rects(uint64_t hwnd) {
     }
 }
 
+int Win32kState::system_region(uint64_t hwnd, GdiRect& box) const {
+    std::lock_guard lock(state_mu_);
+    box = {0, 0, int32_t(fb_width_), int32_t(fb_height_)};
+    size_t remaining = windows_.size();
+    while (hwnd) {
+        auto it = windows_.find(hwnd);
+        if (!remaining-- || it == windows_.end()) return -1;
+        const auto& win = it->second;
+        if (win.destroyed || !win.wnd_struct) return -1;
+        if (!win.visible || win.minimized) return 0;
+        GdiRect client;
+        std::memcpy(&client, reinterpret_cast<const void*>(win.wnd_struct + 0x68), sizeof(client));
+        box = box.intersect(client);
+        if (box.empty()) return 0;
+        hwnd = win.parent;
+    }
+    return 1;
+}
+
 uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     ensure_initialized();
@@ -1053,6 +1353,8 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
         w.is_ansi = reg_cls->is_ansi;
     }
 
+    w.folder_view_at_creation = w.title == "FolderView" &&
+        (w.class_name == "SysListView32" || w.class_name.ends_with("!SysListView32"));
     if (w.parent == 0 && w.menu_or_id != 0 && get_menu(w.menu_or_id) != nullptr) {
         w.hmenu = w.menu_or_id;
     }
@@ -1153,12 +1455,33 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
     return hwnd;
 }
 
+uint64_t Win32kState::capture_hwnd(uint32_t tid) const {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = windows_.find(capture_hwnd_);
+    return it != windows_.end() && (!tid || it->second.owner_tid == tid) ? capture_hwnd_ : 0;
+}
+
+uint64_t Win32kState::set_capture(uint64_t hwnd) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    const uint64_t prev = capture_hwnd_;
+    capture_hwnd_ = hwnd;
+    if (server_info_addr_) {
+        const uint32_t has_capture = hwnd != 0;
+        std::memcpy(reinterpret_cast<uint8_t*>(server_info_addr_) + 0x1b50, &has_capture, 4);
+    }
+    return prev;
+}
+
 bool Win32kState::destroy_window(uint64_t hwnd) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     auto it = windows_.find(hwnd);
     if (it == windows_.end()) return false;
+    it->second.destroyed = true;
+    it->second.erase_pending = false;
+    discard_paint_dcs(it->second.owner_tid, hwnd);
     bool was_top = (it->second.parent == 0);
     it->second.visible = false;
+    if (capture_hwnd_ == hwnd) set_capture(0);
     if (was_top && SessionClient::instance().is_connected()) {
         SessionClient::instance().destroy_surface(hwnd);
     }
@@ -1242,6 +1565,62 @@ Win32Window* Win32kState::get_window(uint64_t hwnd) {
     return (it != windows_.end()) ? &it->second : nullptr;
 }
 
+uint64_t Win32kState::set_window_proc(uint64_t hwnd, uint64_t proc, bool ansi) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    const auto it = windows_.find(hwnd);
+    if (it == windows_.end()) return 0;
+    auto& win = it->second;
+    const auto original = win.wnd_proc;
+    win.wnd_proc = proc;
+    win.is_ansi = ansi;
+    return original;
+}
+
+uint64_t Win32kState::folder_imagelist_proc(uint64_t hwnd, uint32_t tid) const {
+    if (!tid) return 0;
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    const auto it = windows_.find(hwnd);
+    if (it == windows_.end()) return 0;
+    const auto& win = it->second;
+    if (!win.folder_view_at_creation || win.destroyed || win.owner_tid != tid) return 0;
+    const auto parent = windows_.find(win.parent);
+    if (parent == windows_.end() || parent->second.destroyed ||
+        parent->second.owner_tid != tid || parent->second.class_name != "SHELLDLL_DefView") return 0;
+    return win.wnd_proc;
+}
+
+DesktopFolderView Win32kState::desktop_folder_view(uint64_t hwnd, uint32_t tid) const {
+    if (!tid) return {};
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    const auto it = windows_.find(hwnd);
+    if (it == windows_.end()) return {};
+    const auto& win = it->second;
+    if (!win.folder_view_at_creation || win.destroyed || win.owner_tid != tid || !win.wnd_proc) return {};
+    const auto parent = windows_.find(win.parent);
+    if (parent == windows_.end() || parent->second.destroyed || parent->second.owner_tid != tid ||
+        parent->second.class_name != "SHELLDLL_DefView") return {};
+    const auto desktop = windows_.find(parent->second.parent);
+    if (desktop == windows_.end() || desktop->second.destroyed || desktop->second.parent ||
+        desktop->second.class_name != "Progman") return {};
+    return {win.wnd_proc, parent->first, desktop->first};
+}
+
+bool Win32kState::is_parentless_progman(uint64_t hwnd) const {
+    std::lock_guard lock(state_mu_);
+    const auto it = windows_.find(hwnd);
+    if (it == windows_.end()) return false;
+    const auto& win = it->second;
+    return !win.destroyed && win.parent == 0 && win.class_name == "Progman";
+}
+
+bool Win32kState::is_core_messaging_window(uint64_t hwnd, uint32_t owner_tid) const {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = windows_.find(hwnd);
+    return it != windows_.end() && owner_tid != 0 && it->second.owner_tid == owner_tid &&
+        it->second.parent == static_cast<uint64_t>(-3LL) &&
+        it->second.class_name == "SystemUserAdapterWindowClass";
+}
+
 bool Win32kState::has_visible_windows() const {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     for (uint64_t h : window_order_) {
@@ -1256,11 +1635,30 @@ bool Win32kState::has_visible_windows() const {
 uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     ensure_initialized();
-    uint32_t slot = next_gdi_slot_++;
-    uint64_t handle = (static_cast<uint64_t>(spec.type & 0x7Fu) << 16) | (1ULL << 24) | (slot & 0xFFFFu);
+    const uint32_t first_paint = 0x10000u - paint_handles_.size();
+    uint32_t slot = 0;
+    uint32_t handle = 0;
+    if (spec.paint_tid) {
+        if (spec.paint_tid != static_cast<uint32_t>(::gettid())) return 0;
+        for (size_t i = 0; i < paint_handles_.size(); ++i) {
+            uint32_t previous = paint_handles_[i];
+            if (previous && gdi_objects_.count(previous)) continue;
+            slot = first_paint + i;
+            uint32_t generation = (previous >> 24) % 255 + 1;
+            handle = (generation << 24) | (1u << 16) | slot;
+            paint_handles_[i] = handle;
+            break;
+        }
+        if (!handle) return 0;
+    } else {
+        if (next_gdi_slot_ >= first_paint) return 0;
+        slot = next_gdi_slot_++;
+        handle = ((spec.type & 0x7Fu) << 16) | (1u << 24) | slot;
+    }
     GdiObject obj = spec;
     obj.handle = handle;
-    gdi_objects_[handle] = std::move(obj);
+    if (spec.type == 5) bitmaps_[handle] = std::make_shared<GdiObject>(std::move(obj));
+    else gdi_objects_[handle] = std::move(obj);
 
     if (gdi_shared_table_addr_ != 0 && slot < 65536) {
         auto* ent = reinterpret_cast<uint8_t*>(gdi_shared_table_addr_ + static_cast<uint64_t>(slot) * 24ULL);
@@ -1271,28 +1669,114 @@ uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
         std::memcpy(ent + 0x0C, &upper, 2);
         ent[0x0E] = static_cast<uint8_t>(spec.type);
         if (spec.type == 1) {
-            uint64_t dc_attr_va = gdi_shared_table_addr_ + 0x190000ULL +
-                static_cast<uint64_t>(slot & 0xFFu) * 0x400ULL;
+            // Separate from live GetDC attributes
+            uint64_t offset = spec.paint_tid ? 0x1E0000ULL + (slot - first_paint) * 0x400ULL :
+                0x190000ULL + (slot & 0xFFu) * 0x400ULL;
+            uint64_t dc_attr_va = gdi_shared_table_addr_ + offset;
             std::memset(reinterpret_cast<void*>(dc_attr_va), 0, 0x400);
             gdi_objects_[handle].dc_attr_va = dc_attr_va;
             gdi_objects_[handle].sync_to_dc_attr();
+            gdi_objects_[handle].sync_visible_bounds();
             uint64_t encoded = dc_attr_va ^ 0x40ULL;
             std::memcpy(ent + 0x10, &encoded, 8);
         } else if (spec.type == 4) {
-            // gdi32!CreateRectRgn deletes the region if pUser (RGN_ATTR) is null
-            uint64_t rgn_attr_va = gdi_shared_table_addr_ + 0x1D0000ULL +
-                static_cast<uint64_t>(slot & 0x3FFu) * 0x40ULL;
-            auto* ra = reinterpret_cast<uint8_t*>(rgn_attr_va);
-            std::memset(ra, 0, 0x40);
-            uint32_t cpx = (spec.width > 0 && spec.height > 0) ? 2u : 1u;
-            int32_t rc[4] = {0, 0, std::max(0, spec.width), std::max(0, spec.height)};
-            std::memcpy(ra + 0x04, &cpx, 4);
-            std::memcpy(ra + 0x08, rc, 16);
-            uint64_t encoded = rgn_attr_va ^ 0x40ULL;
+            auto& rgn = gdi_objects_[handle];
+            rgn.rgn_attr_va = gdi_shared_table_addr_ + rgn_pool + slot * rgn_stride;
+            rgn.set_region(spec.clip());
+            uint64_t encoded = rgn.rgn_attr_va ^ 0x40ULL;
             std::memcpy(ent + 0x10, &encoded, 8);
         }
     }
     return handle;
+}
+
+bool Win32kState::release_paint_dc(uint64_t hwnd, uint64_t hdc, uint32_t tid, bool internal) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = gdi_objects_.find(hdc);
+    if (it == gdi_objects_.end()) return false;
+    const auto& dc = it->second;
+    if (dc.type != 1 || dc.hwnd != hwnd || dc.paint_tid != tid ||
+        tid != static_cast<uint32_t>(::gettid()) || dc.internal_paint != internal) return false;
+    if (gdi_shared_table_addr_) {
+        auto entry = gdi_shared_table_addr_ + (hdc & 0xFFFFu) * 24;
+        std::memset(reinterpret_cast<void*>(entry), 0, 24);
+        std::memset(reinterpret_cast<void*>(dc.dc_attr_va), 0, 0x400);
+    }
+    gdi_objects_.erase(it);
+    return true;
+}
+
+void Win32kState::discard_paint_dcs(uint32_t tid, uint64_t hwnd) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    for (uint32_t hdc : paint_handles_) {
+        if (!hdc) continue;
+        auto it = gdi_objects_.find(hdc);
+        if (it == gdi_objects_.end()) continue;
+        const auto& dc = it->second;
+        if (dc.paint_tid == tid && (!hwnd || dc.hwnd == hwnd))
+            release_paint_dc(dc.hwnd, hdc, tid, dc.internal_paint);
+    }
+}
+
+std::shared_ptr<GdiObject> Win32kState::get_bitmap(uint64_t h) {
+    std::lock_guard lock(state_mu_);
+    auto it = bitmaps_.find(h);
+    return it == bitmaps_.end() ? nullptr : it->second;
+}
+
+uint64_t Win32kState::select_bitmap(uint64_t hdc, uint64_t h) {
+    std::lock_guard lock(state_mu_);
+    auto* dc = get_gdi_object(hdc);
+    if (!dc || dc->type != 1 || !bitmaps_.contains(h)) return 0;
+    const uint64_t prev = dc->sel_bmp ? dc->sel_bmp : h;
+    dc->sel_bmp = h;
+    return prev;
+}
+
+constexpr uint64_t bitmap_stock = 0x800000;
+
+uint64_t Win32kState::bitmap_attributes(uint64_t h, uint32_t flags, bool set) {
+    std::lock_guard lock(state_mu_);
+    auto it = bitmaps_.find(h);
+    if (flags > 1 || it == bitmaps_.end() || !it->second->session_dib) return 0;
+    const uint64_t next = set ? h | bitmap_stock : h & ~bitmap_stock;
+    if (!flags || next == h) return h;
+    for (const auto& [key, obj] : gdi_objects_) {
+        if (obj.type == 1 && obj.sel_bmp == h) return 0;
+    }
+    auto node = bitmaps_.extract(it);
+    node.key() = next;
+    node.mapped()->handle = next;
+    bitmaps_.insert(std::move(node));
+    if (gdi_shared_table_addr_) {
+        auto entry = gdi_shared_table_addr_ + (h & 0xffff) * 24;
+        uint16_t upper = static_cast<uint16_t>(next >> 16);
+        std::memcpy(reinterpret_cast<void*>(entry + 12), &upper, sizeof(upper));
+    }
+    return next;
+}
+
+bool Win32kState::delete_bitmap(uint64_t h) {
+    std::lock_guard lock(state_mu_);
+    auto it = bitmaps_.find(h);
+    if (it == bitmaps_.end()) return false;
+    if (!it->second->session_dib) return true;
+    if (h & bitmap_stock) return false;
+    for (const auto& [key, obj] : gdi_objects_) {
+        if (obj.type == 1 && obj.sel_bmp == h) return false;
+    }
+    if (gdi_shared_table_addr_) {
+        auto entry = gdi_shared_table_addr_ + (h & 0xffff) * 24;
+        std::memset(reinterpret_cast<void*>(entry), 0, 24);
+    }
+    bitmaps_.erase(it);
+    return true;
+}
+
+uint64_t Win32kState::window_from_dc(uint64_t hdc) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = gdi_objects_.find(hdc);
+    return it != gdi_objects_.end() && it->second.type == 1 ? it->second.hwnd : 0;
 }
 
 uint64_t Win32kState::get_stock_object(int index) {
@@ -1311,21 +1795,40 @@ uint64_t Win32kState::get_sys_color_brush(int index) {
     return stock_objects_[0];
 }
 
+bool Win32kState::retire_region(uint64_t h) {
+    std::lock_guard lock(state_mu_);
+    auto it = gdi_objects_.find(h);
+    if (it == gdi_objects_.end() || it->second.type != 4 || it->second.retired) return false;
+    it->second.retired = true;
+    if (gdi_shared_table_addr_) {
+        auto addr = gdi_shared_table_addr_ + (h & 0xffffu) * 24;
+        std::memset(reinterpret_cast<void*>(addr), 0, 24);
+    }
+    return true;
+}
+
 GdiObject* Win32kState::get_gdi_object(uint64_t h) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     if ((h & 0x80000000ULL) != 0 && (h & 0x7FFFFFFFULL) < 32) {
         h = get_stock_object(static_cast<int>(h & 0x1FULL));
     }
     auto it = gdi_objects_.find(h);
-    return (it != gdi_objects_.end()) ? &it->second : nullptr;
+    if (it == gdi_objects_.end() || it->second.retired) return nullptr;
+    // Paint pointers stay on the releasing thread
+    if (it->second.paint_tid && it->second.paint_tid != static_cast<uint32_t>(::gettid()))
+        return nullptr;
+    return &it->second;
 }
 
-void Win32kState::compute_top_window_rect(const Win32Window& win, int& out_x, int& out_y, int& out_w, int& out_h) const {
+void Win32kState::compute_top_window_rect(const Win32Window& win, int& out_x, int& out_y,
+    int& out_w, int& out_h, int* out_title_h, int* out_menu_h) const {
     const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
     const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
     const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
     const int title_h = has_caption ? 34 : 0;
     const int menu_h = has_menubar ? 28 : 0;
+    if (out_title_h) *out_title_h = title_h;
+    if (out_menu_h) *out_menu_h = menu_h;
     const int client_w = (win.w > 0) ? win.w : 0;
     const int client_h = (win.h > 0) ? win.h : 0;
     out_w = client_w;
@@ -1656,6 +2159,29 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
         }
 }
 
+static SurfaceBand surface_band(const Win32kState& state, const Win32Window& win) {
+    if (win.hwnd == state.progman_hwnd() || win.hwnd == state.shell_hwnd() ||
+        win.class_name == "Progman") return SurfaceBand::Desktop;
+    return (win.ex_style & 0x00000008u) ? SurfaceBand::Topmost : SurfaceBand::Normal;
+}
+
+std::vector<uint64_t> Win32kState::visible_top_windows_by_band() const {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    std::vector<uint64_t> result;
+    result.reserve(window_order_.size());
+    for (auto band : {SurfaceBand::Desktop, SurfaceBand::Normal, SurfaceBand::Topmost}) {
+        for (uint64_t hwnd : window_order_) {
+            auto it = windows_.find(hwnd);
+            if (it == windows_.end()) continue;
+            const auto& win = it->second;
+            if (win.parent == 0 && win.visible && !win.minimized && surface_band(*this, win) == band) {
+                result.push_back(hwnd);
+            }
+        }
+    }
+    return result;
+}
+
 void Win32kState::sync_session_surfaces() {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     auto& sess = SessionClient::instance();
@@ -1675,15 +2201,16 @@ void Win32kState::sync_session_surfaces() {
             ox = std::clamp<int64_t>(static_cast<int64_t>(ox) + win_off_x_, -ow, fb_width_);
             oy = std::clamp<int64_t>(static_cast<int64_t>(oy) + win_off_y_, -oh, fb_height_);
         }
+        auto band = surface_band(*this, win);
         if (!win.visible || win.minimized) {
             sess.sync_surface(win.hwnd, ox, oy, ow, oh,
-                win.visible, win.style, win.class_name, win.title, nullptr, win.minimized, win.maximized);
+                win.visible, win.style, band, win.class_name, win.title, nullptr, win.minimized, win.maximized);
             continue;
         }
         std::vector<uint32_t> surf_buf(static_cast<size_t>(ow) * static_cast<size_t>(oh), 0xFFF0F0F0u);
         composite_top_window(surf_buf.data(), ow, oh, win, 0, 0);
         sess.sync_surface(win.hwnd, ox, oy, ow, oh,
-            true, win.style, win.class_name, win.title, surf_buf.data(), false, win.maximized);
+            true, win.style, band, win.class_name, win.title, surf_buf.data(), false, win.maximized);
     }
 }
 
@@ -1701,22 +2228,11 @@ void Win32kState::composite_desktop() {
     }
     uint32_t* fb = fb_.data();
 
-    auto band_of = [&](const Win32Window& w) -> int {
-        if (w.hwnd == progman_hwnd_ || w.hwnd == shell_hwnd_ || w.class_name == "Progman") return 0;
-        if ((w.ex_style & 0x00000008u) != 0) return 2;
-        return 1;
-    };
-    for (int band = 0; band <= 2; ++band) {
-        for (uint64_t top_hwnd : window_order_) {
-            auto tit = windows_.find(top_hwnd);
-            if (tit == windows_.end()) continue;
-            const Win32Window& win = tit->second;
-            if (win.parent != 0 || !win.visible || win.minimized) continue;
-            if (band_of(win) != band) continue;
-            int outer_x = 0, outer_y = 0, outer_w = 0, outer_h = 0;
-            compute_top_window_rect(win, outer_x, outer_y, outer_w, outer_h);
-            composite_top_window(fb, fw, fh, win, outer_x, outer_y);
-        }
+    for (uint64_t hwnd : visible_top_windows_by_band()) {
+        const auto& win = windows_.at(hwnd);
+        int outer_x = 0, outer_y = 0, outer_w = 0, outer_h = 0;
+        compute_top_window_rect(win, outer_x, outer_y, outer_w, outer_h);
+        composite_top_window(fb, fw, fh, win, outer_x, outer_y);
     }
 
     if (menu_popup_.sub_hmenu != 0) {
