@@ -16,3 +16,7 @@ refers/
 .vscode/
 .idea/
 .DS_Store
+TODO
+handoff.md
+tasks/
+*.log
