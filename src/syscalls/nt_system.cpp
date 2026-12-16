@@ -351,29 +351,12 @@ NTSTATUS sys_NtQueryLicenseValue(TrapFrame& tf) {
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-NTSTATUS sys_NtQueryWnfStateData(TrapFrame& /*tf*/) {
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
 REGISTER_NT_SYSCALL(NtQuerySystemInformation, 0x0036, sys_NtQuerySystemInformation);
 
 NTSTATUS sys_NtTestAlert(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 NTSTATUS sys_NtQueryDebugFilterState(TrapFrame& /*tf*/) { return 0; /*FALSE*/ }
-NTSTATUS sys_NtQueryWnfStateNameInformation(TrapFrame& tf) {
-    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
-    ULONG len = static_cast<ULONG>(arg_at(tf, 3));
-    if (buf && len >= 4) std::memset(buf, 0, len);
-    return STATUS_SUCCESS;
-}
 NTSTATUS sys_NtSetSystemInformation(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 NTSTATUS sys_NtTraceControl(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
-NTSTATUS sys_NtSetWnfProcessNotificationEvent(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
-NTSTATUS sys_NtSubscribeWnfStateChange(TrapFrame& tf) {
-    auto* out_sub = reinterpret_cast<uint64_t*>(arg_at(tf, 0));
-    if (out_sub) *out_sub = 0x574E4601ULL;
-    return STATUS_SUCCESS;
-}
-NTSTATUS sys_NtUnsubscribeWnfStateChange(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 
 std::mutex g_atom_mu;
 uint16_t g_next_atom = 0xC100u;
@@ -440,22 +423,40 @@ NTSTATUS sys_NtFindAtom(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtPowerInformation(TrapFrame& tf) {
+    ULONG level = static_cast<ULONG>(arg_at(tf, 0));
+    auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    ULONG out_len = static_cast<ULONG>(arg_at(tf, 4));
+    if (out && out_len > 0) std::memset(out, 0, out_len);
+    if (level == 4 && out && out_len >= 76) {
+        out[0] = 1; // PowerButtonPresent
+        out[7] = 1; // SystemS5
+        out[10] = 1; // FullWake
+    } else if (level == 5 && out && out_len >= 32) {
+        out[0] = 1; // AcOnLine
+    } else if (level == 11 && out && out_len >= 24) {
+        ULONG cnt = out_len / 24;
+        for (ULONG i = 0; i < cnt; ++i) {
+            uint32_t rec[6] = {i, 2400, 2400, 2400, 1, 0};
+            std::memcpy(out + i * 24, rec, 24);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS sys_NtDeleteAtom(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 
 REGISTER_NT_SYSCALL(NtAddAtom, 0x0047, sys_NtAddAtom);
 REGISTER_NT_SYSCALL(NtAddAtomEx, 0x0069, sys_NtAddAtomEx);
 REGISTER_NT_SYSCALL(NtDeleteAtom, 0x00D8, sys_NtDeleteAtom);
 REGISTER_NT_SYSCALL(NtFindAtom, 0x00E6, sys_NtFindAtom);
-REGISTER_NT_SYSCALL(NtSetWnfProcessNotificationEvent, 0x01C5, sys_NtSetWnfProcessNotificationEvent);
-REGISTER_NT_SYSCALL(NtSubscribeWnfStateChange, 0x01CD, sys_NtSubscribeWnfStateChange);
 REGISTER_NT_SYSCALL(NtTraceControl, 0x01D6, sys_NtTraceControl);
-REGISTER_NT_SYSCALL(NtUnsubscribeWnfStateChange, 0x01E0, sys_NtUnsubscribeWnfStateChange);
 REGISTER_NT_SYSCALL(NtTestAlert, 0x01D3, sys_NtTestAlert);
 REGISTER_NT_SYSCALL(NtQueryDebugFilterState, 0x014C, sys_NtQueryDebugFilterState);
-REGISTER_NT_SYSCALL(NtQueryWnfStateNameInformation, 0x0171, sys_NtQueryWnfStateNameInformation);
 REGISTER_NT_SYSCALL(NtSetSystemInformation, 0x01BC, sys_NtSetSystemInformation);
 REGISTER_NT_SYSCALL(NtApphelpCacheControl, 0x004C, sys_NtApphelpCacheControl);
 REGISTER_NT_SYSCALL(NtTraceEvent, 0x005E, sys_NtTraceEvent);
+REGISTER_NT_SYSCALL(NtPowerInformation, 0x005F, sys_NtPowerInformation);
 REGISTER_NT_SYSCALL(NtGetMUIRegistryInfo, 0x00FF, sys_NtGetMUIRegistryInfo);
 REGISTER_NT_SYSCALL(NtGetNlsSectionPtr, 0x0102, sys_NtGetNlsSectionPtr);
 REGISTER_NT_SYSCALL(NtInitializeNlsFiles, 0x0108, sys_NtInitializeNlsFiles);
@@ -464,7 +465,6 @@ REGISTER_NT_SYSCALL(NtManageHotPatch, 0x011A, sys_NtManageHotPatch);
 REGISTER_NT_SYSCALL(NtQueryInstallUILanguage, 0x015C, sys_NtQueryInstallUILanguage);
 REGISTER_NT_SYSCALL(NtQueryLicenseValue, 0x0160, sys_NtQueryLicenseValue);
 REGISTER_NT_SYSCALL(NtQuerySystemInformationEx, 0x016E, sys_NtQuerySystemInformationEx);
-REGISTER_NT_SYSCALL(NtQueryWnfStateData, 0x0170, sys_NtQueryWnfStateData);
 }
 
 void link_syscalls_system() {}

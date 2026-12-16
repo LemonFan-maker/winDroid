@@ -1,6 +1,8 @@
 #include "ntkernel/object.hpp"
+#include "ntkernel/pe_loader.hpp"
 #include "ntkernel/session.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/vm.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +24,7 @@ namespace ntkernel {
 namespace {
 constexpr NTSTATUS kStatusObjectNameExists = 0x40000000u;
 constexpr NTSTATUS kStatusObjectNameCollision = 0xC0000035u;
+constexpr NTSTATUS kStatusSemaphoreLimitExceeded = static_cast<NTSTATUS>(0xC0000047u);
 constexpr NTSTATUS kStatusAlerted = 0x00000101u;
 constexpr ULONG kObjOpenIf = 0x00000080u;
 
@@ -29,6 +32,160 @@ std::mutex g_sync_mu;
 std::condition_variable g_sync_cv;
 std::atomic<uint32_t> g_spawned_threads{0};
 std::atomic<uint32_t> g_active_threads{0};
+
+constexpr NTSTATUS kStatusCancelled = static_cast<NTSTATUS>(0xC0000120u);
+constexpr NTSTATUS kStatusObjectTypeMismatch = static_cast<NTSTATUS>(0xC0000024u);
+
+enum class WaitPacketState { Idle, Armed, Queued };
+
+struct WaitPacket final : NtObject {
+    WaitPacketState state = WaitPacketState::Idle;
+    bool closed = false;
+    uint64_t token = 0;
+    uint64_t generation = 0;
+    std::shared_ptr<NtObject> event;
+    std::weak_ptr<NtObject> queue;
+    IoCompletionPacket values;
+    void on_last_handle() override;
+};
+
+struct CompletionOwner final : NtObject {
+    void on_last_handle() override;
+};
+
+std::mutex session_wait_mu;
+uint64_t next_wait_token = 1;
+std::unordered_map<uint64_t, std::weak_ptr<WaitPacket>> session_waits;
+
+bool disarm_session(WaitPacket& wait, bool remove) {
+    if (!wait.token) return true;
+    const bool cancelled = SessionClient::instance().cancel_wait(wait.event->session_sync_id,
+        wait.generation, wait.token);
+    if (!cancelled && !remove) return false;
+    session_waits.erase(wait.token);
+    wait.token = 0;
+    return true;
+}
+
+void forget_timer_unlocked(NtObject* timer);
+
+void unlink_wait_packet(WaitPacket& wait) {
+    if (auto queue = wait.queue.lock()) {
+        if (wait.state == WaitPacketState::Armed) {
+            --queue->iocp_wait_sources;
+        } else if (wait.state == WaitPacketState::Queued) {
+            std::erase_if(queue->iocp_queue,
+                [&](const IoCompletionPacket& packet) { return packet.wait_packet.get() == &wait; });
+            queue->signaled = !queue->iocp_queue.empty();
+        }
+    }
+    if (wait.event) {
+        std::erase_if(wait.event->event_wait_packets, [&](const std::weak_ptr<NtObject>& entry) {
+            auto obj = entry.lock();
+            return !obj || obj.get() == &wait;
+        });
+        if (wait.event->type == NtObjectType::Timer && wait.event->event_wait_packets.empty())
+            forget_timer_unlocked(wait.event.get());
+        wait.event.reset();
+    }
+    wait.queue.reset();
+    wait.state = WaitPacketState::Idle;
+}
+
+void CompletionOwner::on_last_handle() {
+    auto* queue = type == NtObjectType::IoCompletion ? this : wf_iocp.get();
+    if (!queue) return;
+    std::lock_guard serial(session_wait_mu);
+    {
+        std::lock_guard lock(g_sync_mu);
+        auto owner = ObjectManager::instance().completion_consumer(queue);
+        if (owner.get() == queue) queue->iocp_worker_factory.reset();
+        else queue->iocp_worker_factory = owner;
+        if (owner) return;
+    }
+    for (auto it = session_waits.begin(); it != session_waits.end();) {
+        auto wait = (it++)->second.lock();
+        if (!wait || wait->queue.lock().get() != queue) continue;
+        disarm_session(*wait, true);
+        std::lock_guard lock(g_sync_mu);
+        unlink_wait_packet(*wait);
+    }
+}
+
+void WaitPacket::on_last_handle() {
+    std::lock_guard serial(session_wait_mu);
+    disarm_session(*this, true);
+    std::lock_guard lock(g_sync_mu);
+    closed = true;
+    unlink_wait_packet(*this);
+}
+
+IoCompletionPacket take_io_packet(NtObject& queue) {
+    auto packet = std::move(queue.iocp_queue.front());
+    queue.iocp_queue.pop_front();
+    if (packet.wait_packet) {
+        auto& wait = static_cast<WaitPacket&>(*packet.wait_packet);
+        wait.state = WaitPacketState::Idle;
+        wait.queue.reset();
+    }
+    return packet;
+}
+
+void enqueue_wait_packet(const std::shared_ptr<WaitPacket>& wait, NtObject& queue) {
+    auto packet = wait->values;
+    packet.wait_packet = wait;
+    queue.iocp_queue.push_back(std::move(packet));
+    queue.signaled = true;
+    --queue.iocp_wait_sources;
+    wait->event.reset();
+    wait->state = WaitPacketState::Queued;
+}
+
+void maybe_spawn_wf_worker(const std::shared_ptr<NtObject>& wf, uint64_t caller_teb_va);
+
+void signal_wait_packets_unlocked(NtObject& target, bool consume,
+    std::vector<std::shared_ptr<NtObject>>& factories) {
+    auto& pending = target.event_wait_packets;
+    size_t keep = 0;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        auto entry = pending[i].lock();
+        if (!entry) continue;
+        auto wait = std::static_pointer_cast<WaitPacket>(entry);
+        auto queue = wait->queue.lock();
+        if (!queue) {
+            wait->event.reset();
+            wait->state = WaitPacketState::Idle;
+            continue;
+        }
+        if (!target.signaled) {
+            pending[keep++] = wait;
+            continue;
+        }
+        enqueue_wait_packet(wait, *queue);
+        if (consume) target.signaled = false;
+        if (auto wf = queue->iocp_worker_factory.lock()) {
+            if (std::find(factories.begin(), factories.end(), wf) == factories.end())
+                factories.push_back(std::move(wf));
+        }
+    }
+    pending.resize(keep);
+}
+
+bool change_local_event(const std::shared_ptr<NtObject>& event, bool pulse, uint64_t teb,
+    LONG* previous) {
+    if (!event || event->type != NtObjectType::Event || event->session_sync_id) return false;
+    std::vector<std::shared_ptr<NtObject>> factories;
+    {
+        std::lock_guard lock(g_sync_mu);
+        if (previous) *previous = event->signaled ? 1 : 0;
+        event->signaled = true;
+        signal_wait_packets_unlocked(*event, !event->manual_reset, factories);
+        if (pulse) event->signaled = false;
+    }
+    g_sync_cv.notify_all();
+    for (const auto& wf : factories) maybe_spawn_wf_worker(wf, teb);
+    return true;
+}
 
 std::mutex g_alert_mu;
 std::unordered_map<uint32_t, std::unique_ptr<uint32_t>> g_thread_alerts;
@@ -45,9 +202,30 @@ uint32_t* get_thread_alert_word(uint32_t tid) {
 struct ExtractedObjAttr {
     std::string full_name;
     ULONG attributes = 0;
+    NTSTATUS status = STATUS_SUCCESS;
 };
 
-ExtractedObjAttr parse_sync_obj_attr(uint64_t oa_va) {
+NTSTATUS resolve_event_alias(std::string& name, bool ignore_case) {
+    constexpr std::string_view local = R"(\Sessions\1\BaseNamedObjects\)";
+    constexpr std::string_view global = R"(\BaseNamedObjects\)";
+    auto match = [&](std::string_view a, std::string_view b) {
+        return a == b || (ignore_case && ObjectManager::equal_name_ci(a, b));
+    };
+    auto relative = std::string_view(name);
+    if (!match(relative.substr(0, local.size()), local)) return STATUS_SUCCESS;
+    relative.remove_prefix(local.size());
+    const size_t separator = relative.find('\\');
+    if (separator == std::string_view::npos) return STATUS_SUCCESS;
+    auto prefix = relative.substr(0, separator);
+    auto leaf = relative.substr(separator + 1);
+    if (leaf.empty() || leaf.find('\\') != std::string_view::npos) return STATUS_OBJECT_PATH_NOT_FOUND;
+    if (match(prefix, "Global")) name = std::string(global) + std::string(leaf);
+    else if (match(prefix, "Local")) name = std::string(local) + std::string(leaf);
+    else return STATUS_OBJECT_PATH_NOT_FOUND;
+    return STATUS_SUCCESS;
+}
+
+ExtractedObjAttr parse_sync_obj_attr(uint64_t oa_va, bool event = false) {
     ExtractedObjAttr res{};
     if (oa_va < 0x10000ULL) return res;
     const auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(oa_va);
@@ -61,30 +239,127 @@ ExtractedObjAttr parse_sync_obj_attr(uint64_t oa_va) {
 
     if (oa->RootDirectory != 0) {
         auto root = ObjectManager::instance().get(oa->RootDirectory);
+        if (event && (!root || root->type != NtObjectType::Directory || rel.front() == '\\')) {
+            res.status = root ? STATUS_INVALID_PARAMETER : STATUS_INVALID_HANDLE;
+            return res;
+        }
         if (root && !root->name.empty()) {
             res.full_name = root->name;
             if (res.full_name.back() != '\\' && rel.front() != '\\') {
                 res.full_name.push_back('\\');
             }
-            res.full_name += rel;
-            return res;
         }
     }
-    res.full_name = rel;
+    res.full_name += rel;
+    if (event) res.status = resolve_event_alias(res.full_name, res.attributes & 0x40);
     return res;
 }
 
+using TimerClock = std::chrono::steady_clock;
+
+TimerClock::time_point timer_after(TimerClock::time_point now, std::chrono::nanoseconds delay) {
+    auto limit = TimerClock::time_point::max();
+    return delay > limit - now ? limit : now + delay;
+}
+
+void expire_timer(NtObject& timer, TimerClock::time_point now) {
+    refresh_kuser_shared_data_time(reinterpret_cast<KUSER_SHARED_DATA*>(KUSER_SHARED_DATA_ADDR));
+    timer.signaled = true;
+    if (timer.timer_period.count() > 0) {
+        auto late = now - timer.timer_deadline;
+        timer.timer_deadline = timer_after(now, timer.timer_period - late % timer.timer_period);
+    } else {
+        timer.timer_armed = false;
+    }
+}
+
 void refresh_timer_state_unlocked(const std::shared_ptr<NtObject>& obj) {
-    if (!obj || obj->type != NtObjectType::Timer || !obj->timer_armed) return;
-    auto now = std::chrono::steady_clock::now();
-    if (now >= obj->timer_deadline) {
-        obj->signaled = true;
-        if (obj->timer_period_ms > 0) {
-            obj->timer_deadline = now + std::chrono::milliseconds(obj->timer_period_ms);
-        } else {
-            obj->timer_armed = false;
+    if (obj->type != NtObjectType::Timer || !obj->timer_armed || !obj->event_wait_packets.empty())
+        return;
+    auto now = TimerClock::now();
+    if (now >= obj->timer_deadline) expire_timer(*obj, now);
+}
+
+struct TimerDispatcher {
+    std::unordered_map<NtObject*, std::weak_ptr<NtObject>> timers;
+    std::condition_variable changed;
+    std::thread worker;
+    bool stopping = false;
+    bool dispatching = false;
+
+    ~TimerDispatcher() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard lock(g_sync_mu);
+            stopping = true;
+        }
+        changed.notify_one();
+        worker.join();
+    }
+
+    void run() {
+        std::unique_lock lock(g_sync_mu);
+        while (!stopping) {
+            auto next = TimerClock::time_point::max();
+            auto now = TimerClock::now();
+            std::vector<std::shared_ptr<NtObject>> factories;
+            bool expired = false;
+            for (auto i = timers.begin(); i != timers.end();) {
+                auto timer = i->second.lock();
+                if (timer && timer->timer_armed && timer->timer_deadline <= now) {
+                    expire_timer(*timer, now);
+                    signal_wait_packets_unlocked(*timer, !timer->manual_reset, factories);
+                    expired = true;
+                }
+                if (!timer || !timer->timer_armed || timer->event_wait_packets.empty()) {
+                    i = timers.erase(i);
+                } else {
+                    next = std::min(next, timer->timer_deadline);
+                    ++i;
+                }
+            }
+            if (expired) {
+                dispatching = true;
+                lock.unlock();
+                g_sync_cv.notify_all();
+                for (const auto& wf : factories)
+                    maybe_spawn_wf_worker(wf, kernel_launch_config().main_teb_addr);
+                lock.lock();
+                dispatching = false;
+            } else if (next == TimerClock::time_point::max()) {
+                changed.wait(lock);
+            } else {
+                changed.wait_until(lock, next);
+            }
         }
     }
+
+    bool watch(const std::shared_ptr<NtObject>& timer) {
+        if (!worker.joinable()) {
+            try {
+                worker = std::thread(&TimerDispatcher::run, this);
+            } catch (const std::system_error&) {
+                return false;
+            }
+        }
+        timers[timer.get()] = timer;
+        changed.notify_one();
+        return true;
+    }
+
+    bool active() const {
+        return dispatching || !timers.empty();
+    }
+};
+
+TimerDispatcher& timer_dispatcher() {
+    static TimerDispatcher dispatcher;
+    return dispatcher;
+}
+
+void forget_timer_unlocked(NtObject* timer) {
+    auto& dispatcher = timer_dispatcher();
+    if (dispatcher.timers.erase(timer)) dispatcher.changed.notify_one();
 }
 
 NTSTATUS wait_on_child_process(const std::shared_ptr<NtObject>& proc, const int64_t* timeout_ptr) {
@@ -262,9 +537,37 @@ NTSTATUS sys_NtQueryPerformanceCounter(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+struct SessionEvent final : NtObject {
+    uint64_t generation;
+
+    SessionEvent(uint64_t id, uint64_t epoch) : generation(epoch) {
+        type = NtObjectType::Event;
+        session_sync_id = id;
+    }
+
+    NTSTATUS request(EventOp op, uint32_t* state = nullptr) const {
+        return SessionClient::instance().event_request(session_sync_id, generation, op, state);
+    }
+
+    NTSTATUS signal(EventOp op, LONG* previous) const {
+        uint32_t state = 0;
+        NTSTATUS result = request(op, &state);
+        if (result == STATUS_SUCCESS && previous) *previous = state & 1;
+        if (result == STATUS_SUCCESS && op == EventOp::Set) dispatch_session_waits();
+        return result;
+    }
+
+    void on_last_handle() override {
+        request(EventOp::Close);
+    }
+};
+
 NTSTATUS sys_NtCreateEvent(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
-    auto oa = parse_sync_obj_attr(arg_at(tf, 2));
+    const auto access = static_cast<ULONG>(arg_at(tf, 1));
+    auto oa = parse_sync_obj_attr(arg_at(tf, 2), true);
+    if (oa.status != STATUS_SUCCESS) return oa.status;
+    const bool ignore_case = (oa.attributes & 0x40) != 0;
     ULONG event_type = static_cast<ULONG>(arg_at(tf, 3));
     BOOLEAN init_state = static_cast<BOOLEAN>(arg_at(tf, 4));
     if (!out_h) return STATUS_INVALID_PARAMETER;
@@ -273,24 +576,22 @@ NTSTATUS sys_NtCreateEvent(TrapFrame& tf) {
         uint64_t sid = 0;
         uint32_t st = 0;
         bool open_if = (oa.attributes & kObjOpenIf) != 0;
-        if (SessionClient::instance().sync_create(1, oa.full_name, event_type == 0,
-            init_state != 0 ? 1 : 0, 1, open_if, sid, st)) {
-            if (static_cast<NTSTATUS>(st) == kStatusObjectNameCollision || sid == 0) return static_cast<NTSTATUS>(st);
-            auto obj = std::make_shared<NtObject>();
-            obj->type = NtObjectType::Event;
-            obj->name = oa.full_name;
-            obj->manual_reset = (event_type == 0);
-            obj->signaled = (init_state != 0);
-            obj->session_sync_id = sid;
-            *out_h = ObjectManager::instance().insert(std::move(obj));
-            return static_cast<NTSTATUS>(st);
-        }
+        const auto epoch = SessionClient::instance().generation();
+        if (!SessionClient::instance().sync_create(1, oa.full_name, event_type == 0,
+            init_state != 0 ? 1 : 0, 1, open_if, sid, st, ignore_case, epoch)) return STATUS_PORT_DISCONNECTED;
+        if (!sid) return static_cast<NTSTATUS>(st);
+        auto obj = std::make_shared<SessionEvent>(sid, epoch);
+        obj->name = oa.full_name;
+        obj->manual_reset = event_type == 0;
+        obj->signaled = init_state != 0;
+        *out_h = ObjectManager::instance().insert(std::move(obj), access);
+        return static_cast<NTSTATUS>(st);
     }
 
     if (!oa.full_name.empty()) {
-        if (auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Event)) {
+        if (auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Event, ignore_case)) {
             if ((oa.attributes & kObjOpenIf) != 0) {
-                *out_h = ObjectManager::instance().insert(existing);
+                *out_h = ObjectManager::instance().insert(existing, access);
                 return kStatusObjectNameExists;
             }
             return kStatusObjectNameCollision;
@@ -305,29 +606,32 @@ NTSTATUS sys_NtCreateEvent(TrapFrame& tf) {
     if (!oa.full_name.empty()) {
         ObjectManager::instance().register_named(oa.full_name, obj);
     }
-    *out_h = ObjectManager::instance().insert(std::move(obj));
+    *out_h = ObjectManager::instance().insert(std::move(obj), access);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtOpenEvent(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
-    auto oa = parse_sync_obj_attr(arg_at(tf, 2));
+    const auto access = static_cast<ULONG>(arg_at(tf, 1));
+    auto oa = parse_sync_obj_attr(arg_at(tf, 2), true);
+    if (oa.status != STATUS_SUCCESS) return oa.status;
+    const bool ignore_case = (oa.attributes & 0x40) != 0;
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [OpenEvent] '%s'\n", oa.full_name.c_str());
     }
     if (!out_h || oa.full_name.empty()) return STATUS_INVALID_PARAMETER;
     if (SessionClient::instance().is_connected()) {
         uint64_t sid = 0;
-        if (SessionClient::instance().sync_open(1, oa.full_name, sid) && sid != 0) {
-            auto obj = std::make_shared<NtObject>();
-            obj->type = NtObjectType::Event;
+        const auto epoch = SessionClient::instance().generation();
+        if (SessionClient::instance().sync_open(1, oa.full_name, sid, ignore_case, epoch)) {
+            auto obj = std::make_shared<SessionEvent>(sid, epoch);
             obj->name = oa.full_name;
-            obj->session_sync_id = sid;
-            *out_h = ObjectManager::instance().insert(std::move(obj));
+            *out_h = ObjectManager::instance().insert(std::move(obj), access);
             return STATUS_SUCCESS;
         }
+        if (SessionClient::instance().generation() != epoch) return STATUS_PORT_DISCONNECTED;
     }
-    auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Event);
+    auto existing = ObjectManager::instance().find_named(oa.full_name, NtObjectType::Event, ignore_case);
     if (!existing) {
         std::string lower = oa.full_name;
         for (char& c : lower) {
@@ -373,7 +677,7 @@ NTSTATUS sys_NtOpenEvent(TrapFrame& tf) {
         ObjectManager::instance().register_named(oa.full_name, obj);
         existing = std::move(obj);
     }
-    *out_h = ObjectManager::instance().insert(existing);
+    *out_h = ObjectManager::instance().insert(existing, access);
     return STATUS_SUCCESS;
 }
 
@@ -382,18 +686,11 @@ NTSTATUS sys_NtSetEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
-    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
-        int32_t prev = 0;
-        SessionClient::instance().sync_signal(obj->session_sync_id, 1, 0, prev);
-        if (prev_ptr) *prev_ptr = prev;
-        return STATUS_SUCCESS;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_sync_mu);
-        if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
-        obj->signaled = true;
-    }
-    g_sync_cv.notify_all();
+    if (obj->session_sync_id)
+        return static_cast<SessionEvent&>(*obj).signal(EventOp::Set, prev_ptr);
+    LONG previous = 0;
+    if (!signal_local_event(obj, tf.x[18], &previous)) return STATUS_NOT_SUPPORTED;
+    if (prev_ptr) *prev_ptr = previous;
     return STATUS_SUCCESS;
 }
 
@@ -402,12 +699,8 @@ NTSTATUS sys_NtResetEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
-    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
-        int32_t prev = 0;
-        SessionClient::instance().sync_signal(obj->session_sync_id, 2, 0, prev);
-        if (prev_ptr) *prev_ptr = prev;
-        return STATUS_SUCCESS;
-    }
+    if (obj->session_sync_id)
+        return static_cast<SessionEvent&>(*obj).signal(EventOp::Reset, prev_ptr);
     std::lock_guard<std::mutex> lk(g_sync_mu);
     if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
     obj->signaled = false;
@@ -418,11 +711,8 @@ NTSTATUS sys_NtClearEvent(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
-    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
-        int32_t prev = 0;
-        SessionClient::instance().sync_signal(obj->session_sync_id, 2, 0, prev);
-        return STATUS_SUCCESS;
-    }
+    if (obj->session_sync_id)
+        return static_cast<SessionEvent&>(*obj).signal(EventOp::Reset, nullptr);
     std::lock_guard<std::mutex> lk(g_sync_mu);
     obj->signaled = false;
     return STATUS_SUCCESS;
@@ -433,12 +723,9 @@ NTSTATUS sys_NtPulseEvent(TrapFrame& tf) {
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 1));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Event) return STATUS_INVALID_HANDLE;
-    {
-        std::lock_guard<std::mutex> lk(g_sync_mu);
-        if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
-        obj->signaled = false;
-    }
-    g_sync_cv.notify_all();
+    LONG previous = 0;
+    if (!change_local_event(obj, true, tf.x[18], &previous)) return STATUS_NOT_SUPPORTED;
+    if (prev_ptr) *prev_ptr = previous;
     return STATUS_SUCCESS;
 }
 
@@ -453,7 +740,13 @@ NTSTATUS sys_NtQueryEvent(TrapFrame& tf) {
     if (cls != 0 || !buf || len < 8) return STATUS_INVALID_PARAMETER;
     uint32_t ev_type = 0;
     int32_t ev_state = 0;
-    {
+    if (obj->session_sync_id) {
+        uint32_t state = 0;
+        auto status = static_cast<SessionEvent&>(*obj).request(EventOp::Query, &state);
+        if (status != STATUS_SUCCESS) return status;
+        ev_type = (state & 2) ? 0 : 1;
+        ev_state = state & 1;
+    } else {
         std::lock_guard<std::mutex> lk(g_sync_mu);
         ev_type = obj->manual_reset ? 0u : 1u;
         ev_state = obj->signaled ? 1 : 0;
@@ -463,6 +756,19 @@ NTSTATUS sys_NtQueryEvent(TrapFrame& tf) {
     if (ret_len) *ret_len = 8;
     return STATUS_SUCCESS;
 }
+
+struct SessionMutant final : NtObject {
+    uint64_t generation;
+
+    SessionMutant(uint64_t id, uint64_t epoch) : generation(epoch) {
+        type = NtObjectType::Mutant;
+        session_sync_id = id;
+    }
+
+    void on_last_handle() override {
+        SessionClient::instance().close_mutant(session_sync_id, generation);
+    }
+};
 
 NTSTATUS sys_NtCreateMutant(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
@@ -474,14 +780,13 @@ NTSTATUS sys_NtCreateMutant(TrapFrame& tf) {
         uint64_t sid = 0;
         uint32_t st = 0;
         bool open_if = (oa.attributes & kObjOpenIf) != 0;
+        const auto epoch = SessionClient::instance().generation();
         if (SessionClient::instance().sync_create(2, oa.full_name, initial_owner != 0,
-            0, 1, open_if, sid, st)) {
+            0, 1, open_if, sid, st, false, epoch)) {
             if (static_cast<NTSTATUS>(st) == kStatusObjectNameCollision || sid == 0) return static_cast<NTSTATUS>(st);
-            auto obj = std::make_shared<NtObject>();
-            obj->type = NtObjectType::Mutant;
+            auto obj = std::make_shared<SessionMutant>(sid, epoch);
             obj->name = oa.full_name;
             obj->signaled = (initial_owner == 0);
-            obj->session_sync_id = sid;
             *out_h = ObjectManager::instance().insert(std::move(obj));
             return static_cast<NTSTATUS>(st);
         }
@@ -517,11 +822,10 @@ NTSTATUS sys_NtOpenMutant(TrapFrame& tf) {
     if (!out_h || oa.full_name.empty()) return STATUS_INVALID_PARAMETER;
     if (SessionClient::instance().is_connected()) {
         uint64_t sid = 0;
-        if (SessionClient::instance().sync_open(2, oa.full_name, sid) && sid != 0) {
-            auto obj = std::make_shared<NtObject>();
-            obj->type = NtObjectType::Mutant;
+        const auto epoch = SessionClient::instance().generation();
+        if (SessionClient::instance().sync_open(2, oa.full_name, sid, false, epoch)) {
+            auto obj = std::make_shared<SessionMutant>(sid, epoch);
             obj->name = oa.full_name;
-            obj->session_sync_id = sid;
             *out_h = ObjectManager::instance().insert(std::move(obj));
             return STATUS_SUCCESS;
         }
@@ -625,20 +929,24 @@ NTSTATUS sys_NtOpenSemaphore(TrapFrame& tf) {
 NTSTATUS sys_NtReleaseSemaphore(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     int32_t rel_count = static_cast<int32_t>(arg_at(tf, 1));
+    if (rel_count <= 0) return STATUS_INVALID_PARAMETER;
     auto* prev_ptr = reinterpret_cast<LONG*>(arg_at(tf, 2));
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Semaphore) return STATUS_INVALID_HANDLE;
-    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
+    if (obj->session_sync_id != 0) {
         int32_t prev = 0;
-        SessionClient::instance().sync_signal(obj->session_sync_id, 4, rel_count, prev);
+        uint32_t status = 0;
+        if (!SessionClient::instance().sync_signal(obj->session_sync_id, 4, rel_count, prev, &status)) {
+            return static_cast<NTSTATUS>(status);
+        }
         if (prev_ptr) *prev_ptr = prev;
         return STATUS_SUCCESS;
     }
     {
         std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (rel_count > obj->sem_max - obj->sem_count) return kStatusSemaphoreLimitExceeded;
         if (prev_ptr) *prev_ptr = obj->sem_count;
         obj->sem_count += rel_count;
-        if (obj->sem_count > obj->sem_max) obj->sem_count = obj->sem_max;
     }
     g_sync_cv.notify_all();
     return STATUS_SUCCESS;
@@ -694,108 +1002,93 @@ NTSTATUS sys_NtOpenTimer(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtSetTimer(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
-    auto* due_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 1));
-    int32_t period = static_cast<int32_t>(arg_at(tf, 5));
-    auto* prev_ptr = reinterpret_cast<BOOLEAN*>(arg_at(tf, 6));
-    auto obj = ObjectManager::instance().get(h);
-    if (!obj || obj->type != NtObjectType::Timer || !due_ptr) return STATUS_INVALID_HANDLE;
+std::chrono::nanoseconds timer_interval(uint64_t ticks) {
+    using Ns = std::chrono::nanoseconds;
+    if (ticks > static_cast<uint64_t>(Ns::max().count()) / 100) return Ns::max();
+    return Ns(ticks * 100);
+}
 
+std::chrono::nanoseconds timer_delay(int64_t due) {
+    if (due < 0) return timer_interval(0ULL - static_cast<uint64_t>(due));
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    auto ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() / 100
+        + 116444736000000000LL;
+    return timer_interval(due > ticks ? due - ticks : 0);
+}
+
+NTSTATUS set_timer(const std::shared_ptr<NtObject>& obj, int64_t due,
+    std::chrono::nanoseconds period, BOOLEAN* previous, uint64_t teb) {
+    std::vector<std::shared_ptr<NtObject>> factories;
     {
-        std::lock_guard<std::mutex> lk(g_sync_mu);
+        std::lock_guard lock(g_sync_mu);
+        auto delay = timer_delay(due);
+        bool immediate = delay.count() == 0;
+        if (!obj->event_wait_packets.empty() && (!immediate || period.count() > 0)
+            && !timer_dispatcher().watch(obj)) return STATUS_NO_MEMORY;
         refresh_timer_state_unlocked(obj);
-        if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
-
-        int64_t due = *due_ptr;
-        obj->timer_period_ms = std::max(0, period);
-        if (due == 0) {
-            obj->signaled = true;
-            obj->timer_armed = (obj->timer_period_ms > 0);
-            obj->timer_deadline = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(obj->timer_period_ms);
-        } else if (due < 0) {
-            auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
-            obj->signaled = false;
-            obj->timer_armed = true;
-            obj->timer_deadline = std::chrono::steady_clock::now() +
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
-        } else {
-            obj->signaled = true;
-            obj->timer_armed = false;
+        if (previous) *previous = obj->signaled;
+        auto now = TimerClock::now();
+        obj->timer_armed = true;
+        obj->signaled = false;
+        obj->timer_period = period;
+        obj->timer_deadline = timer_after(now, delay);
+        if (immediate) {
+            expire_timer(*obj, now);
+            signal_wait_packets_unlocked(*obj, !obj->manual_reset, factories);
+            if (!obj->timer_armed || obj->event_wait_packets.empty()) forget_timer_unlocked(obj.get());
         }
     }
     g_sync_cv.notify_all();
+    for (const auto& wf : factories) maybe_spawn_wf_worker(wf, teb);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtSetTimer(TrapFrame& tf) {
+    auto obj = ObjectManager::instance().get(arg_at(tf, 0));
+    auto* due = reinterpret_cast<const int64_t*>(arg_at(tf, 1));
+    int32_t period = static_cast<int32_t>(arg_at(tf, 5));
+    auto* previous = reinterpret_cast<BOOLEAN*>(arg_at(tf, 6));
+    if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
+    if (!due || period < 0) return STATUS_INVALID_PARAMETER;
+    return set_timer(obj, *due, std::chrono::milliseconds(period), previous, tf.x[18]);
 }
 
 NTSTATUS sys_NtSetTimer2(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
-    auto* due_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 1));
-    auto* per_ptr = reinterpret_cast<const int64_t*>(arg_at(tf, 2));
-    auto obj = ObjectManager::instance().get(h);
-    if (!obj || obj->type != NtObjectType::Timer || !due_ptr) return STATUS_INVALID_HANDLE;
-
-    {
-        std::lock_guard<std::mutex> lk(g_sync_mu);
-        int64_t due = *due_ptr;
-        int64_t per = per_ptr ? *per_ptr : 0;
-        obj->timer_period_ms = (per > 0) ? static_cast<int32_t>(per / 10000LL) : 0;
-        if (due <= 0) {
-            auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
-            obj->signaled = (due == 0);
-            obj->timer_armed = (due < 0 || obj->timer_period_ms > 0);
-            obj->timer_deadline = std::chrono::steady_clock::now() +
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
-        } else {
-            obj->signaled = true;
-            obj->timer_armed = false;
-        }
-    }
-    g_sync_cv.notify_all();
-    return STATUS_SUCCESS;
+    auto obj = ObjectManager::instance().get(arg_at(tf, 0));
+    auto* due = reinterpret_cast<const int64_t*>(arg_at(tf, 1));
+    auto* period = reinterpret_cast<const int64_t*>(arg_at(tf, 2));
+    if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
+    if (!due || (period && *period < 0)) return STATUS_INVALID_PARAMETER;
+    return set_timer(obj, *due, timer_interval(period ? *period : 0), nullptr, tf.x[18]);
 }
 
 NTSTATUS sys_NtSetTimerEx(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
+    auto obj = ObjectManager::instance().get(arg_at(tf, 0));
     ULONG cls = static_cast<ULONG>(arg_at(tf, 1));
     auto* info = reinterpret_cast<const int64_t*>(arg_at(tf, 2));
     ULONG len = static_cast<ULONG>(arg_at(tf, 3));
+    if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
+    if (cls != 0 || !info || len < 8) return STATUS_INVALID_PARAMETER;
+    return set_timer(obj, info[0], {}, nullptr, tf.x[18]);
+}
+
+NTSTATUS cancel_timer(HANDLE h, BOOLEAN* previous) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
-    if (cls == 0 && info && len >= 8) {
-        std::lock_guard<std::mutex> lk(g_sync_mu);
-        int64_t due = info[0];
-        if (due <= 0) {
-            auto ns = clamp_rel_100ns(due, 3600ULL * 10000000ULL);
-            obj->signaled = (due == 0);
-            obj->timer_armed = (due < 0);
-            obj->timer_deadline = std::chrono::steady_clock::now() +
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(ns);
-        }
-    }
-    g_sync_cv.notify_all();
+    std::lock_guard lock(g_sync_mu);
+    refresh_timer_state_unlocked(obj);
+    if (previous) *previous = obj->signaled;
+    obj->timer_armed = false;
+    forget_timer_unlocked(obj.get());
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtCancelTimer(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
-    auto* prev_ptr = reinterpret_cast<BOOLEAN*>(arg_at(tf, 1));
-    auto obj = ObjectManager::instance().get(h);
-    if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
-    std::lock_guard<std::mutex> lk(g_sync_mu);
-    if (prev_ptr) *prev_ptr = obj->signaled ? 1 : 0;
-    obj->timer_armed = false;
-    return STATUS_SUCCESS;
+    return cancel_timer(arg_at(tf, 0), reinterpret_cast<BOOLEAN*>(arg_at(tf, 1)));
 }
 
 NTSTATUS sys_NtCancelTimer2(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
-    auto obj = ObjectManager::instance().get(h);
-    if (!obj || obj->type != NtObjectType::Timer) return STATUS_INVALID_HANDLE;
-    std::lock_guard<std::mutex> lk(g_sync_mu);
-    obj->timer_armed = false;
-    return STATUS_SUCCESS;
+    return cancel_timer(arg_at(tf, 0), nullptr);
 }
 
 NTSTATUS sys_NtSetTimerResolution(TrapFrame& tf) {
@@ -822,19 +1115,22 @@ NTSTATUS sys_NtWaitForSingleObject(TrapFrame& tf) {
     if (obj->type == NtObjectType::Thread && obj->owner_process) {
         return wait_on_child_process(obj->owner_process, timeout_ptr);
     }
-    if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
-        if (SessionClient::instance().sync_try_acquire(obj->session_sync_id)) {
-            return STATUS_WAIT_0;
-        }
+    if (obj->session_sync_id && (obj->type == NtObjectType::Event || SessionClient::instance().is_connected())) {
+        auto try_acquire = [&]() {
+            if (obj->type == NtObjectType::Event)
+                return static_cast<SessionEvent&>(*obj).request(EventOp::Wait);
+            return SessionClient::instance().sync_try_acquire(obj->session_sync_id) ? STATUS_WAIT_0 : STATUS_TIMEOUT;
+        };
+        NTSTATUS result = try_acquire();
+        if (result != STATUS_TIMEOUT) return result;
         auto budget = compute_wait_budget(timeout_ptr, true);
         if (budget.count() == 0) return STATUS_TIMEOUT;
         auto deadline = std::chrono::steady_clock::now() +
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
         while (std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            if (SessionClient::instance().sync_try_acquire(obj->session_sync_id)) {
-                return STATUS_WAIT_0;
-            }
+            result = try_acquire();
+            if (result != STATUS_TIMEOUT) return result;
         }
         return STATUS_TIMEOUT;
     }
@@ -845,21 +1141,21 @@ NTSTATUS sys_NtWaitForSingleObject(TrapFrame& tf) {
     }
 
     bool can_block = (g_spawned_threads.load(std::memory_order_acquire) > 0) ||
+        timer_dispatcher().active() ||
+        obj->iocp_alpc_sources != 0 || obj->iocp_wait_sources != 0 || obj->pending_io != 0 ||
         (obj->type == NtObjectType::Timer && obj->timer_armed) ||
         (obj->type == NtObjectType::Thread && obj->thread_is_local);
     auto budget = compute_wait_budget(timeout_ptr, can_block);
     if (budget <= std::chrono::nanoseconds(0)) {
         return STATUS_TIMEOUT;
     }
-    if (obj->type == NtObjectType::Timer && g_spawned_threads.load(std::memory_order_acquire) == 0) {
-        budget = std::min<std::chrono::nanoseconds>(budget, std::chrono::milliseconds(50));
-    }
 
     auto deadline = std::chrono::steady_clock::now() +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);
     while (std::chrono::steady_clock::now() < deadline) {
         auto wake_at = deadline;
-        if (obj->type == NtObjectType::Timer && obj->timer_armed && obj->timer_deadline < wake_at) {
+        if (obj->type == NtObjectType::Timer && obj->timer_armed && obj->event_wait_packets.empty()
+            && obj->timer_deadline < wake_at) {
             wake_at = obj->timer_deadline;
         }
         g_sync_cv.wait_until(lk, wake_at);
@@ -868,6 +1164,63 @@ NTSTATUS sys_NtWaitForSingleObject(TrapFrame& tf) {
         }
     }
     return try_consume_object_unlocked(obj) ? STATUS_WAIT_0 : STATUS_TIMEOUT;
+}
+
+NTSTATUS wait_session_events(const std::vector<std::shared_ptr<NtObject>>& objs, bool all,
+    std::chrono::nanoseconds budget) {
+    auto& client = SessionClient::instance();
+    const auto generation = client.generation();
+    for (auto& obj : objs) {
+        if (obj->session_sync_id && static_cast<SessionEvent&>(*obj).generation != generation)
+            return STATUS_PORT_DISCONNECTED;
+    }
+    auto acquire = [&]() -> NTSTATUS {
+        uint64_t ids[64];
+        ULONG positions[64];
+        ULONG count = 0;
+        ULONG local = objs.size();
+        for (ULONG i = 0; i < objs.size(); ++i) {
+            const auto& obj = objs[i];
+            if (obj->session_sync_id) {
+                ids[count] = obj->session_sync_id;
+                positions[count++] = i;
+            } else if (all && !obj->signaled) {
+                return STATUS_TIMEOUT;
+            } else if (!all && obj->signaled) {
+                local = i;
+                break;
+            }
+        }
+        if (count) {
+            auto result = client.wait_events(ids, count, all, generation);
+            if (result == STATUS_TIMEOUT) {
+                if (all || local == objs.size()) return STATUS_TIMEOUT;
+            } else {
+                if (result < 0) return result;
+                if (static_cast<ULONG>(result) >= count) return STATUS_UNSUCCESSFUL;
+                if (!all) return static_cast<NTSTATUS>(STATUS_WAIT_0 + positions[result]);
+            }
+        }
+        if (all) {
+            for (auto& obj : objs) {
+                if (!obj->session_sync_id) try_consume_object_unlocked(obj);
+            }
+            return STATUS_WAIT_0;
+        }
+        if (local == objs.size()) return STATUS_TIMEOUT;
+        try_consume_object_unlocked(objs[local]);
+        return static_cast<NTSTATUS>(STATUS_WAIT_0 + local);
+    };
+
+    auto deadline = std::chrono::steady_clock::now() + budget;
+    std::unique_lock lock(g_sync_mu);
+    for (;;) {
+        auto status = acquire();
+        if (status != STATUS_TIMEOUT) return status;
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return STATUS_TIMEOUT;
+        g_sync_cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(5)));
+    }
 }
 
 NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
@@ -879,9 +1232,12 @@ NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
 
     std::vector<std::shared_ptr<NtObject>> objs(count);
     bool any_timer = false;
+    bool any_alpc = false;
     for (ULONG i = 0; i < count; ++i) {
         objs[i] = ObjectManager::instance().get(handles[i]);
         if (!objs[i]) return STATUS_INVALID_HANDLE;
+        if (objs[i]->iocp_alpc_sources != 0 || objs[i]->iocp_wait_sources != 0 ||
+            objs[i]->pending_io != 0) any_alpc = true;
         if (objs[i]->type == NtObjectType::Process) {
             NTSTATUS st = wait_on_child_process(objs[i], timeout_ptr);
             if (st != STATUS_WAIT_0) return st;
@@ -894,6 +1250,10 @@ NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
             any_timer = true;
         }
     }
+
+    if (std::any_of(objs.begin(), objs.end(), [](const auto& obj) { return obj->session_sync_id; }) &&
+        std::all_of(objs.begin(), objs.end(), [](const auto& obj) { return obj->type == NtObjectType::Event; }))
+        return wait_session_events(objs, wait_type == 0, compute_wait_budget(timeout_ptr, true));
 
     auto check_ready = [&](NTSTATUS& out_status) -> bool {
         if (wait_type == 0) {
@@ -924,10 +1284,20 @@ NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
     NTSTATUS ready_status = STATUS_WAIT_0;
     if (check_ready(ready_status)) return ready_status;
 
-    bool can_block = (g_spawned_threads.load(std::memory_order_acquire) > 0) || any_timer;
+    if (timeout_ptr && std::all_of(objs.begin(), objs.end(), [](const auto& obj) {
+        return obj->type == NtObjectType::Event && !obj->session_sync_id;
+    })) {
+        auto budget = compute_wait_budget(timeout_ptr, true);
+        if (!budget.count()) return STATUS_TIMEOUT;
+        return g_sync_cv.wait_for(lk, budget, [&] { return check_ready(ready_status); })
+            ? ready_status : STATUS_TIMEOUT;
+    }
+
+    bool can_block = g_spawned_threads.load(std::memory_order_acquire) > 0 ||
+        timer_dispatcher().active() || any_timer || any_alpc;
     auto budget = compute_wait_budget(timeout_ptr, can_block);
     if (budget <= std::chrono::nanoseconds(0)) {
-        return (g_spawned_threads.load(std::memory_order_acquire) > 0) ? STATUS_TIMEOUT : STATUS_WAIT_0;
+        return can_block ? STATUS_TIMEOUT : STATUS_WAIT_0;
     }
 
     auto deadline = std::chrono::steady_clock::now() +
@@ -940,6 +1310,7 @@ NTSTATUS sys_NtWaitForMultipleObjects(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtCreateIoCompletion(TrapFrame& tf) {
+    std::lock_guard serial(session_wait_mu);
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
     if (!out_h) return STATUS_INVALID_PARAMETER;
@@ -954,7 +1325,7 @@ NTSTATUS sys_NtCreateIoCompletion(TrapFrame& tf) {
         }
     }
 
-    auto obj = std::make_shared<NtObject>();
+    auto obj = std::make_shared<CompletionOwner>();
     obj->type = NtObjectType::IoCompletion;
     obj->name = oa.full_name.empty() ? "\\IoCompletion" : oa.full_name;
     obj->signaled = false;
@@ -966,6 +1337,7 @@ NTSTATUS sys_NtCreateIoCompletion(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtOpenIoCompletion(TrapFrame& tf) {
+    std::lock_guard serial(session_wait_mu);
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto oa = parse_sync_obj_attr(arg_at(tf, 2));
     if (!out_h || oa.full_name.empty()) return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1006,15 +1378,7 @@ NTSTATUS sys_NtSetIoCompletion(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
 
-    std::shared_ptr<NtObject> wf;
-    {
-        std::lock_guard<std::mutex> lk(g_sync_mu);
-        obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
-        obj->signaled = true;
-        wf = obj->iocp_worker_factory.lock();
-    }
-    g_sync_cv.notify_all();
-    maybe_spawn_wf_worker(wf, tf.x[18]);
+    post_io_completion(obj, {key, apc, status, info}, tf.x[18]);
     return STATUS_SUCCESS;
 }
 
@@ -1027,15 +1391,7 @@ NTSTATUS sys_NtSetIoCompletionEx(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::IoCompletion) return STATUS_INVALID_HANDLE;
 
-    std::shared_ptr<NtObject> wf;
-    {
-        std::lock_guard<std::mutex> lk(g_sync_mu);
-        obj->iocp_queue.push_back(IoCompletionPacket{key, apc, status, info});
-        obj->signaled = true;
-        wf = obj->iocp_worker_factory.lock();
-    }
-    g_sync_cv.notify_all();
-    maybe_spawn_wf_worker(wf, tf.x[18]);
+    post_io_completion(obj, {key, apc, status, info}, tf.x[18]);
     return STATUS_SUCCESS;
 }
 
@@ -1050,7 +1406,8 @@ NTSTATUS sys_NtRemoveIoCompletion(TrapFrame& tf) {
 
     std::unique_lock<std::mutex> lk(g_sync_mu);
     if (obj->iocp_queue.empty()) {
-        bool can_block = g_spawned_threads.load(std::memory_order_acquire) > 0;
+        bool can_block = g_spawned_threads.load(std::memory_order_acquire) > 0 ||
+            obj->iocp_alpc_sources != 0 || obj->iocp_wait_sources != 0 || obj->pending_io != 0;
         auto budget = compute_wait_budget(timeout_ptr, can_block);
         if (budget > std::chrono::nanoseconds(0)) {
             g_sync_cv.wait_for(lk, budget, [&]() { return !obj->iocp_queue.empty(); });
@@ -1061,8 +1418,7 @@ NTSTATUS sys_NtRemoveIoCompletion(TrapFrame& tf) {
         }
     }
 
-    IoCompletionPacket pkt = obj->iocp_queue.front();
-    obj->iocp_queue.pop_front();
+    IoCompletionPacket pkt = take_io_packet(*obj);
     obj->signaled = !obj->iocp_queue.empty();
     lk.unlock();
 
@@ -1093,7 +1449,8 @@ NTSTATUS sys_NtRemoveIoCompletionEx(TrapFrame& tf) {
 
     std::unique_lock<std::mutex> lk(g_sync_mu);
     if (obj->iocp_queue.empty()) {
-        bool can_block = g_spawned_threads.load(std::memory_order_acquire) > 0;
+        bool can_block = g_spawned_threads.load(std::memory_order_acquire) > 0 ||
+            obj->iocp_alpc_sources != 0 || obj->iocp_wait_sources != 0 || obj->pending_io != 0;
         auto budget = compute_wait_budget(timeout_ptr, can_block);
         if (budget > std::chrono::nanoseconds(0)) {
             g_sync_cv.wait_for(lk, budget, [&]() { return !obj->iocp_queue.empty(); });
@@ -1107,8 +1464,7 @@ NTSTATUS sys_NtRemoveIoCompletionEx(TrapFrame& tf) {
 
     ULONG removed = 0;
     while (removed < max_count && !obj->iocp_queue.empty()) {
-        IoCompletionPacket pkt = obj->iocp_queue.front();
-        obj->iocp_queue.pop_front();
+        IoCompletionPacket pkt = take_io_packet(*obj);
         entries[removed].KeyContext = pkt.key_context;
         entries[removed].ApcContext = pkt.apc_context;
         entries[removed].IoStatusBlock.Status = pkt.status;
@@ -1140,20 +1496,108 @@ NTSTATUS sys_NtQueryIoCompletion(TrapFrame& tf) {
 NTSTATUS sys_NtCreateWaitCompletionPacket(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     if (!out_h) return STATUS_INVALID_PARAMETER;
-    auto obj = std::make_shared<NtObject>();
+    if (!writable_user_buffer(out_h, sizeof(*out_h))) return STATUS_ACCESS_VIOLATION;
+    auto obj = std::make_shared<WaitPacket>();
     obj->type = NtObjectType::WaitCompletionPacket;
     obj->name = "\\WaitCompletionPacket";
-    *out_h = ObjectManager::instance().insert(std::move(obj));
+    *out_h = ObjectManager::instance().insert(std::move(obj), static_cast<ULONG>(arg_at(tf, 1)));
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtAssociateWaitCompletionPacket(TrapFrame& tf) {
-    auto* already_signaled = reinterpret_cast<BOOLEAN*>(arg_at(tf, 7));
-    if (already_signaled) *already_signaled = 0;
+    std::unique_lock serial(session_wait_mu);
+    auto& manager = ObjectManager::instance();
+    ULONG access = 0;
+    auto packet = manager.get(arg_at(tf, 0), &access);
+    auto queue = manager.get(arg_at(tf, 1));
+    ULONG target_access = 0;
+    auto event = manager.get(arg_at(tf, 2), &target_access);
+    auto* already = reinterpret_cast<BOOLEAN*>(arg_at(tf, 7));
+    if (!packet || !queue || !event) return STATUS_INVALID_HANDLE;
+    if (packet->type != NtObjectType::WaitCompletionPacket || queue->type != NtObjectType::IoCompletion)
+        return kStatusObjectTypeMismatch;
+    if (!(access & 1)) return STATUS_ACCESS_DENIED;
+    const bool event_target = event->type == NtObjectType::Event;
+    const bool remote = event_target && event->session_sync_id;
+    constexpr ULONG wait_access = 0x00100000u | 0x20000000u | 0x10000000u;
+    if (remote && !(target_access & wait_access)) return STATUS_ACCESS_DENIED;
+    const bool thread_target = event->type == NtObjectType::Thread && event->thread_is_local;
+    const bool timer_target = event->type == NtObjectType::Timer;
+    if (!event_target && !thread_target && !timer_target) return STATUS_NOT_SUPPORTED;
+    if (already && !writable_user_buffer(already, sizeof(*already))) return STATUS_ACCESS_VIOLATION;
+
+    auto wait = std::static_pointer_cast<WaitPacket>(packet);
+    std::shared_ptr<NtObject> wf;
+    {
+        std::unique_lock lock(g_sync_mu);
+        if (wait->closed) return STATUS_INVALID_HANDLE;
+        if (wait->state != WaitPacketState::Idle && wait->queue.expired()) {
+            lock.unlock();
+            disarm_session(*wait, true);
+            lock.lock();
+            unlink_wait_packet(*wait);
+        }
+        if (wait->state != WaitPacketState::Idle) return STATUS_INVALID_PARAMETER;
+        if (timer_target) {
+            refresh_timer_state_unlocked(event);
+            if (!event->signaled && event->timer_armed && !timer_dispatcher().watch(event))
+                return STATUS_NO_MEMORY;
+        }
+        bool ready = thread_target ? event->thread_completion_observed : event->signaled;
+        if (remote) {
+            auto token = next_wait_token++;
+            if (!token) token = next_wait_token++;
+            const auto generation = static_cast<SessionEvent&>(*event).generation;
+            lock.unlock();
+            auto result = SessionClient::instance().arm_wait(event->session_sync_id, generation, token, ready);
+            if (result != STATUS_SUCCESS) return result;
+            if (!ready) {
+                wait->token = token;
+                wait->generation = generation;
+                session_waits.emplace(token, wait);
+            }
+            lock.lock();
+        }
+        wait->state = WaitPacketState::Armed;
+        wait->queue = queue;
+        wait->event = event;
+        wait->values = {arg_at(tf, 3), arg_at(tf, 4), static_cast<NTSTATUS>(arg_at(tf, 5)), arg_at(tf, 6)};
+        ++queue->iocp_wait_sources;
+        if (already) *already = ready ? 1 : 0;
+        if (ready) {
+            enqueue_wait_packet(wait, *queue);
+            if (!remote && !thread_target && !event->manual_reset) event->signaled = false;
+            wf = queue->iocp_worker_factory.lock();
+        } else if (!remote) {
+            event->event_wait_packets.push_back(wait);
+        }
+    }
+    serial.unlock();
+    g_sync_cv.notify_all();
+    if (wf) maybe_spawn_wf_worker(wf, tf.x[18]);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtCancelWaitCompletionPacket(TrapFrame& /*tf*/) {
+NTSTATUS sys_NtCancelWaitCompletionPacket(TrapFrame& tf) {
+    ULONG access = 0;
+    auto packet = ObjectManager::instance().get(arg_at(tf, 0), &access);
+    if (!packet) return STATUS_INVALID_HANDLE;
+    if (packet->type != NtObjectType::WaitCompletionPacket) return kStatusObjectTypeMismatch;
+    if (!(access & 1)) return STATUS_ACCESS_DENIED;
+    auto& wait = static_cast<WaitPacket&>(*packet);
+    std::unique_lock serial(session_wait_mu);
+    const bool remove = (arg_at(tf, 1) & 0xffu) != 0;
+    if (!disarm_session(wait, remove)) {
+        serial.unlock();
+        dispatch_session_waits();
+        return STATUS_PENDING;
+    }
+    std::lock_guard lock(g_sync_mu);
+    if (wait.closed) return STATUS_INVALID_HANDLE;
+    if (wait.state != WaitPacketState::Idle && wait.queue.expired()) unlink_wait_packet(wait);
+    if (wait.state == WaitPacketState::Idle) return kStatusCancelled;
+    if (wait.state == WaitPacketState::Queued && !remove) return STATUS_PENDING;
+    unlink_wait_packet(wait);
     return STATUS_SUCCESS;
 }
 
@@ -1161,7 +1605,7 @@ NTSTATUS sys_NtAllocateReserveObject(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     if (!out_h) return STATUS_INVALID_PARAMETER;
     auto obj = std::make_shared<NtObject>();
-    obj->type = NtObjectType::IoCompletion;
+    obj->type = NtObjectType::ReserveObject;
     obj->name = "\\ReserveObject";
     *out_h = ObjectManager::instance().insert(std::move(obj));
     return STATUS_SUCCESS;
@@ -1179,10 +1623,9 @@ NTSTATUS sys_NtCreateWorkerFactory(TrapFrame& tf) {
     uint64_t stack_commit = arg_at(tf, 9);
     if (!out_h) return STATUS_INVALID_PARAMETER;
 
-    auto obj = std::make_shared<NtObject>();
+    auto obj = std::make_shared<CompletionOwner>();
     obj->type = NtObjectType::WorkerFactory;
     obj->name = oa.full_name.empty() ? "\\WorkerFactory" : oa.full_name;
-    obj->wf_iocp_handle = iocp_h;
     obj->wf_process_handle = proc_h;
     obj->wf_start_routine = start_routine;
     obj->wf_start_parameter = start_parameter;
@@ -1190,9 +1633,11 @@ NTSTATUS sys_NtCreateWorkerFactory(TrapFrame& tf) {
     obj->wf_stack_reserve = stack_reserve;
     obj->wf_stack_commit = stack_commit;
 
+    std::lock_guard serial(session_wait_mu);
     if (auto iocp = ObjectManager::instance().get(iocp_h)) {
         if (iocp->type == NtObjectType::IoCompletion) {
             std::lock_guard<std::mutex> lk(g_sync_mu);
+            obj->wf_iocp = iocp;
             iocp->iocp_worker_factory = obj;
         }
     }
@@ -1292,8 +1737,7 @@ NTSTATUS sys_NtWaitForWorkViaWorkerFactory(TrapFrame& tf) {
     if (!obj || obj->type != NtObjectType::WorkerFactory) return STATUS_INVALID_HANDLE;
     if (!packets || max_count == 0 || !returned_ptr) return STATUS_INVALID_PARAMETER;
 
-    auto iocp = ObjectManager::instance().get(obj->wf_iocp_handle);
-    if (iocp && iocp->type != NtObjectType::IoCompletion) iocp.reset();
+    auto iocp = obj->wf_iocp;
 
     std::unique_lock<std::mutex> lk(g_sync_mu);
     ++obj->wf_waiting_workers;
@@ -1315,8 +1759,7 @@ NTSTATUS sys_NtWaitForWorkViaWorkerFactory(TrapFrame& tf) {
     if (iocp && !iocp->iocp_queue.empty()) {
         ULONG n = 0;
         while (n < max_count && !iocp->iocp_queue.empty()) {
-            IoCompletionPacket pkt = iocp->iocp_queue.front();
-            iocp->iocp_queue.pop_front();
+            IoCompletionPacket pkt = take_io_packet(*iocp);
             packets[n].KeyContext = pkt.key_context;
             packets[n].ApcContext = pkt.apc_context;
             packets[n].IoStatusBlock.Status = pkt.status;
@@ -1390,12 +1833,69 @@ REGISTER_NT_SYSCALL(NtWaitForAlertByThreadId, 0x01E3, sys_NtWaitForAlertByThread
 REGISTER_NT_SYSCALL(NtWaitForWorkViaWorkerFactory, 0x01E6, sys_NtWaitForWorkViaWorkerFactory);
 }
 
+void dispatch_session_waits() {
+    std::vector<std::shared_ptr<NtObject>> factories;
+    {
+        std::lock_guard serial(session_wait_mu);
+        auto notices = SessionClient::instance().take_waits();
+        if (notices.empty()) return;
+        std::lock_guard lock(g_sync_mu);
+        for (auto [token, signaled] : notices) {
+            auto entry = session_waits.extract(token);
+            if (!entry) continue;
+            auto wait = entry.mapped().lock();
+            if (!wait || wait->token != token) continue;
+            wait->token = 0;
+            auto queue = wait->queue.lock();
+            if (!signaled || !queue) {
+                unlink_wait_packet(*wait);
+                continue;
+            }
+            enqueue_wait_packet(wait, *queue);
+            if (auto wf = queue->iocp_worker_factory.lock()) {
+                if (std::find(factories.begin(), factories.end(), wf) == factories.end())
+                    factories.push_back(std::move(wf));
+            }
+        }
+    }
+    g_sync_cv.notify_all();
+    for (const auto& wf : factories) maybe_spawn_wf_worker(wf, kernel_launch_config().main_teb_addr);
+}
+
 std::mutex& global_sync_mutex() {
     return g_sync_mu;
 }
 
 std::condition_variable& global_sync_cv() {
     return g_sync_cv;
+}
+
+void post_io_completion(const std::shared_ptr<NtObject>& queue, IoCompletionPacket packet,
+    uint64_t teb) {
+    std::shared_ptr<NtObject> wf;
+    {
+        std::lock_guard lock(g_sync_mu);
+        queue->iocp_queue.push_back(packet);
+        queue->signaled = true;
+        wf = queue->iocp_worker_factory.lock();
+    }
+    g_sync_cv.notify_all();
+    maybe_spawn_wf_worker(wf, teb);
+}
+
+bool signal_local_event(const std::shared_ptr<NtObject>& event, uint64_t teb, LONG* previous) {
+    return change_local_event(event, false, teb, previous);
+}
+
+void complete_local_thread_waits(const std::shared_ptr<NtObject>& thread, uint64_t teb) {
+    std::vector<std::shared_ptr<NtObject>> factories;
+    {
+        std::lock_guard lock(g_sync_mu);
+        thread->thread_completion_observed = true;
+        signal_wait_packets_unlocked(*thread, false, factories);
+    }
+    g_sync_cv.notify_all();
+    for (const auto& wf : factories) maybe_spawn_wf_worker(wf, teb);
 }
 
 void notify_all_sync_waiters() {

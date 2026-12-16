@@ -1,16 +1,27 @@
 #pragma once
 
+#include "ntkernel/alpc.hpp"
+#include "ntkernel/nt_types.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
+#include <list>
+#include <memory>
+#include <thread>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ntkernel {
 struct TrapFrame;
+struct NtObject;
+void dispatch_session_waits();
 enum class WindowAction : int32_t { Activate, Minimize, Maximize, Restore, Resize, Close, Normal };
 
 enum class SessionOp : uint32_t {
@@ -34,13 +45,28 @@ enum class SessionOp : uint32_t {
     RegPull = 18,
     SendMsg = 19,
     SendMsgReply = 20,
+    AlpcCreate = 21,
+    AlpcConnect = 22,
+    AlpcAccept = 23,
+    AlpcExchange = 24,
+    AlpcClose = 25,
+    AlpcAssociate = 26,
+    SyncEvent = 27,
+    SyncWaitEvents = 28,
+    SyncArmWait = 29,
+    SyncCancelWait = 30,
+    SyncCloseMutant = 31,
     Reply = 50,
     EvPostMsg = 100,
     EvInput = 101,
     EvQuit = 102,
     EvRegSync = 103,
     EvSendMsg = 104,
+    EvAlpcReady = 105,
+    EvWaitReady = 106,
 };
+
+enum class EventOp : uint64_t { Query, Set, Reset, Wait, Close };
 
 enum class SessionInputKind : uint32_t {
     Click = 1,
@@ -63,12 +89,14 @@ struct SessionMsgHdr {
     uint64_t p1 = 0;
 };
 
+enum class SurfaceBand : uint8_t { Desktop, Normal, Topmost };
+
 struct SurfaceMeta {
     int32_t x = 0;
     int32_t y = 0;
     int32_t w = 0;
     int32_t h = 0;
-    enum : uint32_t { Visible = 1, Minimized = 2, Maximized = 4 };
+    enum : uint32_t { Visible = 1, Minimized = 2, Maximized = 4, Desktop = 8, Topmost = 16 };
     uint32_t state = 0;
     uint32_t style = 0;
     int32_t dirty_x = 0;
@@ -127,12 +155,13 @@ public:
     void disconnect();
 
     bool is_connected() const { return fd_ >= 0; }
+    uint64_t generation() const { return generation_; }
     uint32_t client_id() const { return client_id_; }
     const std::string& sock_path() const { return sock_path_; }
     bool quit_requested() const { return quit_requested_; }
 
     void sync_surface(uint64_t hwnd, int x, int y, int w, int h,
-        bool visible, uint32_t style,
+        bool visible, uint32_t style, SurfaceBand band,
         const std::string& cls_name, const std::string& title,
         const uint32_t* pixels, bool minimized = false, bool maximized = false);
     void destroy_surface(uint64_t hwnd);
@@ -146,10 +175,18 @@ public:
 
     bool sync_create(uint32_t kind, const std::string& name, bool flag,
         int32_t init_val, int32_t max_val, bool open_if,
-        uint64_t& out_id, uint32_t& out_status);
-    bool sync_open(uint32_t kind, const std::string& name, uint64_t& out_id);
-    bool sync_signal(uint64_t obj_id, uint32_t op, int32_t count, int32_t& out_prev);
+        uint64_t& out_id, uint32_t& out_status, bool ignore_case = false, uint64_t generation = 0);
+    bool sync_open(uint32_t kind, const std::string& name, uint64_t& out_id, bool ignore_case = false,
+        uint64_t generation = 0);
+    NTSTATUS event_request(uint64_t id, uint64_t generation, EventOp op, uint32_t* state);
+    NTSTATUS arm_wait(uint64_t id, uint64_t generation, uint64_t token, bool& ready);
+    bool cancel_wait(uint64_t id, uint64_t generation, uint64_t token);
+    std::vector<std::pair<uint64_t, bool>> take_waits();
+    NTSTATUS wait_events(const uint64_t* ids, ULONG count, bool all, uint64_t generation);
+    bool sync_signal(uint64_t obj_id, uint32_t op, int32_t count, int32_t& out_prev,
+        uint32_t* status = nullptr);
     bool sync_try_acquire(uint64_t obj_id);
+    void close_mutant(uint64_t id, uint64_t generation);
 
     bool section_create(const std::string& name, uint64_t size, int memfd, bool open_if,
         int& out_fd, uint64_t& out_size, uint32_t& out_status);
@@ -158,6 +195,11 @@ public:
     void reg_mutate(uint32_t op, const std::string& path, const std::string& val_name,
         uint32_t val_type, const uint8_t* data, size_t data_len);
 
+    NTSTATUS alpc_request(SessionOp op, uint64_t endpoint, uint32_t flags,
+        alpc::Request req, const std::string& name, const alpc::Bytes& body,
+        uint64_t& info, alpc::Bytes& output, uint64_t generation);
+    NTSTATUS alpc_associate(uint64_t endpoint, uint64_t generation,
+        std::shared_ptr<NtObject> queue, uint64_t key);
     void pump_once(TrapFrame& tf, int timeout_ms);
 
 private:
@@ -173,26 +215,48 @@ private:
         bool last_minimized = false;
         bool last_maximized = false;
         uint32_t last_style = 0;
+        SurfaceBand last_band = SurfaceBand::Normal;
         std::string last_title;
     };
 
     SessionClient() = default;
     ~SessionClient();
 
+    enum class ReplyMode { Immediate, Deferred };
     bool rpc(SessionOp op, uint64_t p0, uint64_t p1,
         const void* payload, uint32_t payload_len, int send_fd,
         SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload,
-        int* out_recv_fd = nullptr, TrapFrame* waiting = nullptr);
-    void receive_once(int timeout_ms);
+        int* out_recv_fd = nullptr, TrapFrame* waiting = nullptr,
+        ReplyMode mode = ReplyMode::Immediate, uint64_t generation = 0);
+    void enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t> bytes);
+    NTSTATUS ensure_io_thread();
+    void run_alpc_io(std::stop_token stop);
+    void wake_alpc_io();
+    void receive_once(int timeout_ms, int wake_fd = -1);
     void deliver_send(TrapFrame& tf, const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload);
     void reg_pull_initial();
     void handle_async_event(TrapFrame& tf, const SessionMsgHdr& hdr, const std::vector<uint8_t>& payload);
     void dispatch_pending_events(TrapFrame& tf);
 
     std::recursive_mutex io_mutex_;
+    struct AlpcBinding {
+        std::shared_ptr<NtObject> queue;
+        uint64_t key;
+        uint32_t last = 0;
+    };
+    std::unordered_map<uint64_t, AlpcBinding> alpc_bindings_;
+    std::deque<uint64_t> alpc_ready_;
+    std::unordered_set<uint64_t> wait_tokens_;
+    std::vector<std::pair<uint64_t, bool>> wait_ready_;
+    std::condition_variable_any alpc_cv_;
+    std::jthread alpc_thread_;
+    int alpc_wake_ = -1;
+    uint64_t alpc_dispatching_ = 0;
+    std::atomic<uint64_t> generation_{1};
     std::atomic<int> fd_{-1};
     std::atomic<uint32_t> client_id_{0};
     uint32_t next_seq_ = 1;
+    std::unordered_set<uint32_t> waiting_seqs_;
     std::atomic<bool> quit_requested_{false};
     std::string sock_path_;
     std::unordered_map<uint64_t, LocalSurface> surfaces_;
@@ -234,6 +298,7 @@ private:
         uint32_t client_id = 0;
         uint32_t pid = 0;
         bool has_committed = false;
+        std::unordered_map<uint64_t, uint32_t> sync_refs;
     };
 
     struct RemoteSurface {
@@ -250,6 +315,7 @@ private:
         bool minimized = false;
         bool maximized = false;
         uint32_t style = 0;
+        SurfaceBand band = SurfaceBand::Normal;
         bool drawable() const { return visible && !minimized && mapped; }
         bool user_positioned = false;
         int restore_x = 0;
@@ -273,6 +339,9 @@ private:
         int32_t count = 0;
         int32_t max_count = 1;
         uint32_t owner_cid = 0;
+        std::string name;
+        uint64_t refs = 0;
+        std::list<std::pair<uint32_t, uint64_t>> waiters;
     };
 
     struct SharedSectionObj {
@@ -293,6 +362,11 @@ private:
     void handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         const std::vector<uint8_t>& payload, int recv_fd);
     void remove_client(uint32_t client_id);
+    void release_sync(uint64_t id, uint32_t count);
+    NTSTATUS wait_events(const ClientConn& cli, const std::vector<uint8_t>& payload, bool all);
+    void handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
+        const std::vector<uint8_t>& payload, int recv_fd);
+    void flush_alpc();
     void raise_window(uint64_t hwnd);
     void refocus();
     void mark_damage(int x, int y, int w, int h);
@@ -324,6 +398,7 @@ private:
     std::vector<uint64_t> z_order_;
     std::unordered_map<uint32_t, std::vector<uint8_t>> clipboard_;
     std::unordered_map<uint32_t, PendingSend> pending_sends_;
+    alpc::Broker alpc_;
     uint64_t next_sync_id_ = 1;
     std::unordered_map<uint64_t, SharedSyncObj> sync_objs_;
     std::unordered_map<std::string, uint64_t> sync_by_name_;

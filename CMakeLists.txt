@@ -22,16 +22,19 @@ add_executable(ntkernel
     src/kernel/vm.cpp
     src/kernel/regf.cpp
     src/kernel/cng.cpp
+    src/kernel/directory_changes.cpp
     src/kernel/syscall_dispatch.cpp
     src/syscalls/nt_process.cpp
     src/syscalls/nt_vm.cpp
     src/syscalls/nt_file.cpp
+    src/syscalls/nt_notify.cpp
     src/syscalls/nt_section.cpp
     src/syscalls/nt_registry.cpp
     src/syscalls/nt_object.cpp
     src/syscalls/nt_alpc.cpp
     src/syscalls/nt_sync.cpp
     src/syscalls/nt_system.cpp
+    src/syscalls/nt_wnf.cpp
     src/win32k/win32k_core.cpp
     src/win32k/ttf_font.cpp
     src/win32k/png_loader.cpp

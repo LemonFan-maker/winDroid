@@ -390,5 +390,13 @@ int main(int argc, char** argv) {
     Win32kState::instance().present_outputs();
     std::fprintf(stderr, "[ntkernel] Guest returned normally with x0=0x%llx\n",
         static_cast<unsigned long long>(ret));
-    return static_cast<int>(ret & 0xFF);
+    int status = static_cast<int>(ret & 0xFF);
+    if (headless_frames == 0 && listen_spec.empty() && session_sock.empty() &&
+        active_guest_thread_count() != 0) {
+        // Live guest workers.
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(status);
+    }
+    return status;
 }

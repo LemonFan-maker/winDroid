@@ -1,6 +1,8 @@
 #include "ntkernel/syscall.hpp"
 
 #include <cstdio>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace ntkernel {
 SyscallTable::SyscallTable() {
@@ -69,26 +71,27 @@ NTSTATUS SyscallTable::dispatch(TrapFrame& tf) {
         }
     }
 
-    NTSTATUS st = fn(tf);
+    if (!trace_enabled_) return fn(tf);
 
-    if (trace_enabled_) {
-        std::string resolved = "<unknown>";
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = ssn_to_name_.find(tf.ssn);
-            if (it != ssn_to_name_.end()) resolved = it->second;
-        }
-        std::fprintf(stderr,
-            "[ntkernel][TRACE] %-28s (SSN=0x%04x) "
-            "(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0x%08x\n",
-            resolved.c_str(),
-            tf.ssn,
-            static_cast<unsigned long long>(tf.x[0]),
-            static_cast<unsigned long long>(tf.x[1]),
-            static_cast<unsigned long long>(tf.x[2]),
-            static_cast<unsigned long long>(tf.x[3]),
-            static_cast<unsigned int>(st));
+    const uint16_t ssn = tf.ssn;
+    const unsigned long long args[] = {
+        tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5], tf.x[6], tf.x[7],
+    };
+    const auto lr = static_cast<unsigned long long>(tf.x[30]);
+    NTSTATUS st = fn(tf);
+    std::string resolved = "<unknown>";
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = ssn_to_name_.find(ssn);
+        if (it != ssn_to_name_.end()) resolved = it->second;
     }
+    const auto result = static_cast<unsigned long long>(tf.preserve_x0 ? tf.x[0] : st);
+    std::fprintf(stderr,
+        "[ntkernel][TRACE] %s (SSN=0x%04x) "
+        "(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx) "
+        "-> 0x%llx host_tid=%ld lr=0x%llx\n",
+        resolved.c_str(), ssn, args[0], args[1], args[2], args[3], args[4], args[5],
+        args[6], args[7], result, ::syscall(SYS_gettid), lr);
     return st;
 }
 
@@ -106,6 +109,7 @@ extern void link_syscalls_object();
 extern void link_syscalls_alpc();
 extern void link_syscalls_sync();
 extern void link_syscalls_system();
+extern void link_syscalls_wnf();
 extern void link_syscalls_win32k_user();
 extern void link_syscalls_win32k_gdi();
 
@@ -119,6 +123,7 @@ void register_builtin_syscalls() {
     link_syscalls_alpc();
     link_syscalls_sync();
     link_syscalls_system();
+    link_syscalls_wnf();
     link_syscalls_win32k_user();
     link_syscalls_win32k_gdi();
 }

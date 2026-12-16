@@ -330,6 +330,19 @@ NTSTATUS sys_NtWriteVirtualMemory(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtFlushVirtualMemory(TrapFrame& tf) {
+    if (arg_at(tf, 0) != NT_CURRENT_PROCESS) return STATUS_INVALID_HANDLE;
+    auto* base = reinterpret_cast<uint64_t*>(arg_at(tf, 1));
+    auto* size = reinterpret_cast<size_t*>(arg_at(tf, 2));
+    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 3));
+    if (!base || !size || !iosb) return STATUS_ACCESS_VIOLATION;
+
+    const NTSTATUS status = VirtualMemoryManager::instance().flush_view(*base, *size);
+    iosb->Status = status;
+    iosb->Information = status == STATUS_SUCCESS ? *size : 0;
+    return status;
+}
+
 NTSTATUS sys_NtAreMappedFilesTheSame(TrapFrame& tf) {
     return VirtualMemoryManager::instance().are_mapped_files_same(arg_at(tf, 0), arg_at(tf, 1));
 }
@@ -344,6 +357,7 @@ REGISTER_NT_SYSCALL(NtReadVirtualMemory, 0x003F, sys_NtReadVirtualMemory);
 REGISTER_NT_SYSCALL(NtProtectVirtualMemory, 0x0050, sys_NtProtectVirtualMemory);
 REGISTER_NT_SYSCALL(NtAllocateVirtualMemoryEx, 0x0078, sys_NtAllocateVirtualMemoryEx);
 REGISTER_NT_SYSCALL(NtAreMappedFilesTheSame, 0x0090, sys_NtAreMappedFilesTheSame);
+REGISTER_NT_SYSCALL(NtFlushVirtualMemory, 0x00F4, sys_NtFlushVirtualMemory);
 REGISTER_NT_SYSCALL(NtSetInformationVirtualMemory, 0x01B0, sys_NtSetInformationVirtualMemory);
 }
 

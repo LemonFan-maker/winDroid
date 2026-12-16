@@ -5,9 +5,12 @@
 #include "ntkernel/trap.hpp"
 #include "ntkernel/vm.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -17,6 +20,21 @@ namespace ntkernel {
 namespace {
 inline size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
+}
+
+NTSTATUS section_size_result(const char* op, const NtObject& sec, uint64_t size,
+    uint64_t offset, uint64_t length, NTSTATUS status) {
+    static const bool trace = [] {
+        const char* value = std::getenv("WINDROID_TRACE_SECTION");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (trace) {
+        std::fprintf(stderr, "[SECTION] op=%s file_size=%llu offset=%llu length=%llu "
+            "status=0x%08x name='%s'\n", op, static_cast<unsigned long long>(size),
+            static_cast<unsigned long long>(offset), static_cast<unsigned long long>(length),
+            static_cast<ULONG>(status), sec.name.c_str());
+    }
+    return status;
 }
 
 std::string resolve_section_name(uint64_t oa_va, ULONG* out_attrs = nullptr) {
@@ -42,6 +60,7 @@ std::string resolve_section_name(uint64_t oa_va, ULONG* out_attrs = nullptr) {
 }
 
 NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
+    const ULONG access = static_cast<ULONG>(arg_at(tf, 1));
     auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     uint64_t oa_va = arg_at(tf, 2);
     auto* max_size_ptr = reinterpret_cast<const uint64_t*>(arg_at(tf, 3));
@@ -59,6 +78,7 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
     auto sec = std::make_shared<NtObject>();
     sec->type = NtObjectType::Section;
     sec->section_is_image = (alloc_attrs & SEC_IMAGE) != 0;
+    sec->section_protect = static_cast<ULONG>(arg_at(tf, 4));
 
     if (file_handle != 0) {
         auto file_obj = ObjectManager::instance().get(file_handle);
@@ -69,15 +89,45 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
         if (dup_fd < 0) {
             return STATUS_NO_MEMORY;
         }
-        struct stat st{};
-        uint64_t fsize = 0;
-        if (::fstat(dup_fd, &st) == 0 && st.st_size > 0) {
-            fsize = static_cast<uint64_t>(st.st_size);
-        }
         sec->fd = dup_fd;
-        sec->name = file_obj->name;
-        sec->host_path = file_obj->host_path;
-        sec->section_size = (max_size_ptr && *max_size_ptr > 0) ? *max_size_ptr : fsize;
+        const ULONG granted = file_obj->file_access;
+        const bool read = (granted & 0x90000001u) != 0;
+        const bool write = (granted & 0x50000002u) != 0;
+        if (!read || (!write && sec->section_protect == PAGE_READWRITE)) {
+            sec->section_protect = 0;
+        }
+        auto location = file_obj->file_location();
+        sec->name = std::move(location.name);
+        sec->host_path = std::move(location.host_path);
+        struct stat st{};
+        if (::fstat(dup_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+            return STATUS_INVALID_FILE_FOR_SECTION;
+        }
+        const auto fsize = static_cast<uint64_t>(st.st_size);
+        const uint64_t requested = max_size_ptr ? *max_size_ptr : 0;
+        sec->section_size = requested ? requested : fsize;
+        if (!sec->section_is_image) {
+            if (!sec->section_size) {
+                return section_size_result("create", *sec, fsize, 0, requested,
+                    STATUS_MAPPED_FILE_SIZE_ZERO);
+            }
+            if (requested > fsize) {
+                ULONG protect = static_cast<ULONG>(arg_at(tf, 4)) & 0xffu;
+                if (requested > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
+                    (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)) {
+                    return section_size_result("create", *sec, fsize, 0, requested,
+                        STATUS_SECTION_TOO_BIG);
+                }
+                if (::ftruncate(dup_fd, static_cast<off_t>(requested)) != 0) {
+                    const int error = errno;
+                    NTSTATUS status = STATUS_ACCESS_DENIED;
+                    if (error == ENOSPC || error == EDQUOT) status = STATUS_DISK_FULL;
+                    if (error == EFBIG) status = STATUS_SECTION_TOO_BIG;
+                    return section_size_result("extend", *sec, fsize, 0, requested, status);
+                }
+                section_size_result("extend", *sec, fsize, 0, requested, STATUS_SUCCESS);
+            }
+        }
     } else {
         uint64_t size = (max_size_ptr && *max_size_ptr > 0) ? *max_size_ptr : 65536ULL;
         if (!sec_name.empty() && SessionClient::instance().is_connected()) {
@@ -102,14 +152,14 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
             sec->name = sec_name;
             sec->section_size = shared_sz ? shared_sz : size;
             ObjectManager::instance().register_named(sec_name, sec);
-            *handle_out = ObjectManager::instance().insert(std::move(sec));
+            *handle_out = ObjectManager::instance().insert(std::move(sec), access);
             return static_cast<NTSTATUS>(st);
         }
 
         if (!sec_name.empty()) {
             if (auto existing = ObjectManager::instance().find_named(sec_name, NtObjectType::Section)) {
                 if (open_if) {
-                    *handle_out = ObjectManager::instance().insert(existing);
+                    *handle_out = ObjectManager::instance().insert(existing, access);
                     return static_cast<NTSTATUS>(0x40000000u);
                 }
                 return static_cast<NTSTATUS>(0xC0000035u);
@@ -132,11 +182,12 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
         }
     }
 
-    *handle_out = ObjectManager::instance().insert(std::move(sec));
+    *handle_out = ObjectManager::instance().insert(std::move(sec), access);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
+    const ULONG access = static_cast<ULONG>(arg_at(tf, 1));
     auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(arg_at(tf, 2));
     if (!handle_out || !oa || !oa->ObjectName) {
@@ -203,14 +254,14 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
         sec->name = name;
         sec->section_is_image = false;
         sec->section_size = kSharedSize;
-        *handle_out = ObjectManager::instance().insert(std::move(sec));
+        *handle_out = ObjectManager::instance().insert(std::move(sec), access);
         return STATUS_SUCCESS;
     }
 
     std::string full_name = resolve_section_name(arg_at(tf, 2));
     if (!full_name.empty()) {
         if (auto existing = ObjectManager::instance().find_named(full_name, NtObjectType::Section)) {
-            *handle_out = ObjectManager::instance().insert(existing);
+            *handle_out = ObjectManager::instance().insert(existing, access);
             return STATUS_SUCCESS;
         }
         if (SessionClient::instance().is_connected()) {
@@ -224,7 +275,7 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
                 sec->section_is_image = false;
                 sec->section_size = ssz;
                 ObjectManager::instance().register_named(full_name, sec);
-                *handle_out = ObjectManager::instance().insert(std::move(sec));
+                *handle_out = ObjectManager::instance().insert(std::move(sec), access);
                 return STATUS_SUCCESS;
             }
         }
@@ -292,9 +343,19 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
 
     const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     uint64_t off = offset_ptr ? *offset_ptr : 0;
-    size_t len = (*view_size_ptr > 0) ? *view_size_ptr : static_cast<size_t>(sec->section_size);
-    if (len == 0) len = ps;
-    len = align_up(len, ps);
+    struct stat st{};
+    if (::fstat(sec->fd, &st) != 0 || st.st_size < 0) return STATUS_INVALID_FILE_FOR_SECTION;
+    const auto fsize = static_cast<uint64_t>(st.st_size);
+    const uint64_t limit = sec->section_size < fsize ? sec->section_size : fsize;
+    const auto max_size = std::numeric_limits<size_t>::max() - (ps - 1);
+    const uint64_t requested = *view_size_ptr;
+    if (off >= limit || off % ps || sec->section_size > max_size || requested > max_size) {
+        return section_size_result("map", *sec, fsize, off, requested, STATUS_INVALID_VIEW_SIZE);
+    }
+    const size_t len = align_up(static_cast<size_t>(requested ? requested : sec->section_size - off), ps);
+    if (len > align_up(static_cast<size_t>(limit - off), ps)) {
+        return section_size_result("map", *sec, fsize, off, requested, STATUS_INVALID_VIEW_SIZE);
+    }
 
     int prot = VirtualMemoryManager::nt_protect_to_posix(win_protect);
     void* mapped = MAP_FAILED;
@@ -314,11 +375,8 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
 
     *base_ptr = reinterpret_cast<uint64_t>(mapped);
     *view_size_ptr = len;
-    struct stat st{};
-    bool has_id = (sec->fd >= 0 && ::fstat(sec->fd, &st) == 0);
     VirtualMemoryManager::instance().register_view(*base_ptr, len, sec->name,
-        has_id ? static_cast<uint64_t>(st.st_dev) : 0,
-        has_id ? static_cast<uint64_t>(st.st_ino) : 0, has_id);
+        static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino), true);
     return STATUS_SUCCESS;
 }
 

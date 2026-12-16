@@ -2,6 +2,7 @@
 
 #include "ntkernel/nt_types.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +34,19 @@ enum class NtObjectType {
     Timer,
     WindowStation,
     Desktop,
+    AlpcPort,
+    ReserveObject,
+    CmApi,
+};
+
+struct NtObject;
+
+struct DirectoryIo {
+    ULONG options = 0;
+    std::mutex mutex;
+    std::shared_ptr<NtObject> queue;
+    uint64_t key = 0;
+    std::atomic<void (*)(NtObject*)> on_close{nullptr};
 };
 
 struct IoCompletionPacket {
@@ -39,13 +54,29 @@ struct IoCompletionPacket {
     uint64_t apc_context = 0;
     NTSTATUS status = STATUS_SUCCESS;
     uint64_t information = 0;
+    std::shared_ptr<NtObject> wait_packet{};
 };
+
+struct FileLocation {
+    std::string name;
+    std::string host_path;
+};
+
+inline std::mutex file_namespace_mutex;
 
 struct NtObject {
     NtObjectType type;
     int fd = -1;
     std::string name;
     std::string host_path;
+    ULONG file_access = 0;
+    std::shared_ptr<const FileLocation> renamed_file;
+    FileLocation file_location() const {
+        std::lock_guard lock(file_namespace_mutex);
+        return renamed_file ? *renamed_file : FileLocation{name, host_path};
+    }
+    std::unique_ptr<DirectoryIo> directory_io;
+    std::atomic<uint32_t> pending_io{0};
     std::string link_target;
     std::string key_path;
     bool manual_reset = false;
@@ -54,6 +85,7 @@ struct NtObject {
     int32_t sem_max = 1;
     uint64_t session_sync_id = 0;
     bool section_is_image = false;
+    ULONG section_protect = 0;
     uint64_t section_size = 0;
     uint32_t key_hive_id = 0;
     uint32_t key_cell_offset = 0;
@@ -71,6 +103,7 @@ struct NtObject {
     bool thread_owns_mem = false;
     bool thread_suspended = false;
     bool thread_exited = false;
+    bool thread_completion_observed = false;
     bool thread_skip_attach = false;
     uint32_t thread_suspend_count = 0;
     int thread_tid = -1;
@@ -82,7 +115,10 @@ struct NtObject {
     uint64_t thread_start_param = 0;
     std::deque<IoCompletionPacket> iocp_queue;
     std::weak_ptr<NtObject> iocp_worker_factory;
-    HANDLE wf_iocp_handle = 0;
+    std::atomic<uint32_t> iocp_alpc_sources{0};
+    std::atomic<uint32_t> iocp_wait_sources{0};
+    std::vector<std::weak_ptr<NtObject>> event_wait_packets;
+    std::shared_ptr<NtObject> wf_iocp;
     HANDLE wf_process_handle = 0;
     uint64_t wf_start_routine = 0;
     uint64_t wf_start_parameter = 0;
@@ -96,16 +132,23 @@ struct NtObject {
     bool wf_paused = false;
     bool wf_shutdown = false;
     bool timer_armed = false;
-    int32_t timer_period_ms = 0;
+    std::chrono::nanoseconds timer_period{};
     std::chrono::steady_clock::time_point timer_deadline{};
     bool close_fd_on_destroy = true;
 
+    virtual void on_last_handle() {}
     virtual ~NtObject();
 };
 
 std::mutex& global_sync_mutex();
 std::condition_variable& global_sync_cv();
+void post_io_completion(const std::shared_ptr<NtObject>& queue, IoCompletionPacket packet,
+    uint64_t teb);
+bool signal_local_event(const std::shared_ptr<NtObject>& event, uint64_t teb,
+    LONG* previous = nullptr);
 void notify_all_sync_waiters();
+std::shared_ptr<NtObject> current_guest_thread_object();
+void complete_local_thread_waits(const std::shared_ptr<NtObject>& thread, uint64_t teb);
 void on_guest_thread_started();
 void on_guest_thread_exited();
 uint32_t spawned_guest_thread_count();
@@ -118,13 +161,24 @@ public:
 
     void init_standard_handles();
 
-    HANDLE insert(std::shared_ptr<NtObject> obj);
+    HANDLE insert(std::shared_ptr<NtObject> obj, ULONG access = 0);
     HANDLE insert_fixed(HANDLE fixed_handle, std::shared_ptr<NtObject> obj);
-    std::shared_ptr<NtObject> get(HANDLE h);
+    std::shared_ptr<NtObject> get(HANDLE h, ULONG* access = nullptr);
+    ULONG handle_count(const NtObject* obj);
+    HANDLE duplicate(HANDLE h, ULONG mask = ~0u);
     bool close(HANDLE h);
+    std::shared_ptr<NtObject> completion_consumer(const NtObject* queue);
+
+    struct DirectoryEntry {
+        std::string name;
+        std::string type_name;
+    };
 
     void register_named(const std::string& full_name, std::shared_ptr<NtObject> obj);
-    std::shared_ptr<NtObject> find_named(const std::string& full_name, NtObjectType expected_type);
+    std::shared_ptr<NtObject> find_named(const std::string& full_name, NtObjectType expected_type,
+        bool ignore_case = false);
+    std::vector<DirectoryEntry> list_directory(const std::string& dir_path);
+    static bool equal_name_ci(std::string_view a, std::string_view b);
     static std::string normalize_obj_name(const std::string& raw);
 
 private:
@@ -132,7 +186,11 @@ private:
 
     std::mutex mu_;
     HANDLE next_handle_ = 0x100;
-    std::unordered_map<HANDLE, std::shared_ptr<NtObject>> table_;
+    struct HandleEntry {
+        std::shared_ptr<NtObject> object;
+        ULONG access;
+    };
+    std::unordered_map<HANDLE, HandleEntry> table_;
     std::unordered_map<std::string, std::weak_ptr<NtObject>> named_objects_;
 };
 

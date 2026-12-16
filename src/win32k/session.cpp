@@ -3,6 +3,8 @@
 #include "ntkernel/native_display.hpp"
 #endif
 #include "ntkernel/regf.hpp"
+#include "ntkernel/object.hpp"
+#include "ntkernel/syscall.hpp"
 #include "ntkernel/remote_display.hpp"
 #include "ntkernel/win32k.hpp"
 
@@ -14,6 +16,7 @@
 #include <errno.h>
 #include <fstream>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -24,7 +27,7 @@
 
 namespace ntkernel {
 namespace {
-constexpr uint32_t kSessionVersion = 3;
+constexpr uint32_t kSessionVersion = 9;
 constexpr uint32_t kSessionMagic = 0x57445331u;
 constexpr uint32_t kMaxPayload = 16 * 1024 * 1024;
 
@@ -161,9 +164,20 @@ SessionClient& SessionClient::instance() {
 
 SessionClient::~SessionClient() {
     disconnect();
+    if (alpc_thread_.joinable()) {
+        {
+            std::lock_guard lock(io_mutex_);
+            alpc_thread_.request_stop();
+            wake_alpc_io();
+        }
+        alpc_cv_.notify_all();
+        alpc_thread_.join();
+        ::close(alpc_wake_);
+    }
 }
 
 bool SessionClient::connect(const std::string& sock_path) {
+    std::lock_guard lock(io_mutex_);
     if (fd_ >= 0) return true;
     if (sock_path.empty()) return false;
 
@@ -205,6 +219,14 @@ bool SessionClient::connect(const std::string& sock_path) {
 void SessionClient::disconnect() {
     std::lock_guard lock(io_mutex_);
     async_q_.clear();
+    waiting_seqs_.clear();
+    alpc_ready_.clear();
+    for (auto token : wait_tokens_) wait_ready_.emplace_back(token, false);
+    wait_tokens_.clear();
+    for (auto& [id, binding] : alpc_bindings_) --binding.queue->iocp_alpc_sources;
+    alpc_bindings_.clear();
+    wake_alpc_io();
+    ++generation_;
     for (auto& [h, surf] : surfaces_) {
         if (surf.mapped && surf.map_bytes > 0) ::munmap(surf.mapped, surf.map_bytes);
         if (surf.memfd >= 0) ::close(surf.memfd);
@@ -220,12 +242,15 @@ void SessionClient::disconnect() {
 bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
     const void* payload, uint32_t payload_len, int send_fd,
     SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload,
-    int* out_recv_fd, TrapFrame* waiting) {
+    int* out_recv_fd, TrapFrame* waiting, ReplyMode mode, uint64_t generation) {
     std::unique_lock lock(io_mutex_);
     if (out_recv_fd) *out_recv_fd = -1;
-    if (fd_ < 0) return false;
+    if (fd_ < 0 || (generation && generation != generation_)) return false;
+    const bool deferred = mode == ReplyMode::Deferred;
+    if ((deferred && (waiting || quit_requested_)) || ((deferred || waiting) && out_recv_fd))
+        return false;
     uint32_t seq = next_seq_++;
-    if (seq == 0) seq = next_seq_++;
+    while (!seq || waiting_seqs_.contains(seq)) seq = next_seq_++;
 
     SessionMsgHdr req{};
     req.magic = kSessionMagic;
@@ -241,13 +266,13 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
         return false;
     }
 
-    // service reentrant SendMessage while waiting
-    if (waiting) {
-        while (fd_ >= 0 && !quit_requested_) {
-            auto item = std::find_if(async_q_.begin(), async_q_.end(), [seq](const auto& entry) {
+    if (waiting || deferred) {
+        waiting_seqs_.insert(seq);
+        while (fd_ >= 0 && !quit_requested_ && waiting_seqs_.contains(seq)) {
+            auto item = std::find_if(async_q_.begin(), async_q_.end(), [seq, waiting](const auto& entry) {
                 auto kind = static_cast<SessionOp>(entry.first.op);
                 return (kind == SessionOp::Reply && entry.first.seq == seq) ||
-                    kind == SessionOp::EvSendMsg || kind == SessionOp::EvQuit;
+                    (waiting && kind == SessionOp::EvSendMsg) || kind == SessionOp::EvQuit;
             });
             if (item == async_q_.end()) {
                 lock.unlock();
@@ -255,9 +280,11 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
                 lock.lock();
                 continue;
             }
+            if (!waiting && item->first.op == static_cast<uint32_t>(SessionOp::EvQuit)) break;
             auto [header, bytes] = std::move(*item);
             async_q_.erase(item);
             if (header.op == static_cast<uint32_t>(SessionOp::Reply)) {
+                waiting_seqs_.erase(seq);
                 reply_hdr = header;
                 reply_payload = std::move(bytes);
                 return true;
@@ -266,6 +293,7 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
             handle_async_event(*waiting, header, bytes);
             lock.lock();
         }
+        waiting_seqs_.erase(seq);
         return false;
     }
 
@@ -289,12 +317,142 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
             return true;
         }
         if (in_fd >= 0) ::close(in_fd);
-        async_q_.emplace_back(in_hdr, std::move(in_pay));
+        enqueue_event(in_hdr, std::move(in_pay));
     }
 }
 
+void SessionClient::enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t> bytes) {
+    const auto kind = static_cast<SessionOp>(hdr.op);
+    if (kind == SessionOp::EvWaitReady) {
+        if (!bytes.empty() || hdr.seq || hdr.p1 || !wait_tokens_.erase(hdr.p0)) return;
+        wait_ready_.emplace_back(hdr.p0, true);
+        wake_alpc_io();
+        return;
+    }
+    if (kind == SessionOp::EvAlpcReady) {
+        auto it = alpc_bindings_.find(hdr.p0);
+        if (!bytes.empty() || hdr.seq || it == alpc_bindings_.end() ||
+            hdr.p1 <= it->second.last || hdr.p1 > UINT32_MAX) return;
+        it->second.last = static_cast<uint32_t>(hdr.p1);
+        alpc_ready_.push_back(hdr.p0);
+        wake_alpc_io();
+        return;
+    }
+    if (kind != SessionOp::Reply || waiting_seqs_.contains(hdr.seq))
+        async_q_.emplace_back(hdr, std::move(bytes));
+}
+
+void SessionClient::wake_alpc_io() {
+    if (alpc_wake_ < 0 || alpc_thread_.get_id() == std::this_thread::get_id()) return;
+    uint64_t one = 1;
+    while (::write(alpc_wake_, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+void SessionClient::run_alpc_io(std::stop_token stop) {
+    std::unique_lock lock(io_mutex_);
+    while (!stop.stop_requested()) {
+        if (!wait_ready_.empty()) {
+            lock.unlock();
+            dispatch_session_waits();
+            lock.lock();
+            continue;
+        }
+        if (alpc_bindings_.empty() && wait_tokens_.empty()) {
+            alpc_cv_.wait(lock, [&] {
+                return stop.stop_requested() || !alpc_bindings_.empty() ||
+                    !wait_tokens_.empty() || !wait_ready_.empty();
+            });
+            continue;
+        }
+        if (alpc_ready_.empty()) {
+            lock.unlock();
+            receive_once(-1, alpc_wake_);
+            lock.lock();
+            continue;
+        }
+        const auto id = alpc_ready_.front();
+        alpc_ready_.pop_front();
+        auto it = alpc_bindings_.find(id);
+        if (it == alpc_bindings_.end()) continue;
+        const auto binding = it->second;
+        alpc_dispatching_ = id;
+        lock.unlock();
+        post_io_completion(binding.queue, {binding.key, 0, STATUS_SUCCESS, 0},
+            kernel_launch_config().main_teb_addr);
+        lock.lock();
+        alpc_dispatching_ = 0;
+        alpc_cv_.notify_all();
+    }
+}
+
+NTSTATUS SessionClient::ensure_io_thread() {
+    if (!alpc_thread_.joinable()) {
+        alpc_wake_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (alpc_wake_ < 0) return STATUS_NO_MEMORY;
+        try {
+            alpc_thread_ = std::jthread([this](std::stop_token stop) { run_alpc_io(stop); });
+        } catch (const std::system_error&) {
+            ::close(alpc_wake_);
+            alpc_wake_ = -1;
+            return STATUS_NO_MEMORY;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SessionClient::alpc_associate(uint64_t endpoint, uint64_t generation,
+    std::shared_ptr<NtObject> queue, uint64_t key) {
+    std::lock_guard lock(io_mutex_);
+    if (!endpoint || generation != generation_ || fd_ < 0) return STATUS_PORT_DISCONNECTED;
+    if (alpc_bindings_.contains(endpoint)) return STATUS_INVALID_PARAMETER;
+    if (auto status = ensure_io_thread()) return status;
+    uint64_t ignored = 0;
+    alpc::Bytes reply;
+    auto status = alpc_request(SessionOp::AlpcAssociate, endpoint, 0, {}, {}, {},
+        ignored, reply, generation);
+    if (status != STATUS_SUCCESS) return status;
+    alpc_bindings_.emplace(endpoint, AlpcBinding{queue, key});
+    ++queue->iocp_alpc_sources;
+    alpc_cv_.notify_all();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SessionClient::alpc_request(SessionOp op, uint64_t endpoint, uint32_t flags,
+    alpc::Request req, const std::string& name, const alpc::Bytes& body,
+    uint64_t& info, alpc::Bytes& output, uint64_t generation) {
+    std::unique_lock lock(io_mutex_, std::defer_lock);
+    if (op == SessionOp::AlpcClose) {
+        lock.lock();
+        if (generation != generation_) return STATUS_PORT_DISCONNECTED;
+        auto it = alpc_bindings_.find(endpoint);
+        if (it != alpc_bindings_.end()) {
+            --it->second.queue->iocp_alpc_sources;
+            alpc_bindings_.erase(it);
+            if (alpc_bindings_.empty()) wake_alpc_io();
+            std::erase(alpc_ready_, endpoint);
+            alpc_cv_.wait(lock, [&] { return alpc_dispatching_ != endpoint; });
+        }
+    }
+    if (name.size() > 255 || body.size() > alpc::max_total - alpc::header_size)
+        return STATUS_INVALID_PARAMETER;
+    req.tid = static_cast<uint32_t>(::gettid());
+    req.name_size = static_cast<uint32_t>(name.size());
+    alpc::Bytes pay(sizeof(req) + name.size() + body.size());
+    std::memcpy(pay.data(), &req, sizeof(req));
+    if (!name.empty()) std::memcpy(pay.data() + sizeof(req), name.data(), name.size());
+    if (!body.empty()) std::memcpy(pay.data() + sizeof(req) + name.size(), body.data(), body.size());
+    SessionMsgHdr reply{};
+    auto mode = op == SessionOp::AlpcConnect || op == SessionOp::AlpcExchange ?
+        ReplyMode::Deferred : ReplyMode::Immediate;
+    if (!rpc(op, endpoint, flags, pay.data(), pay.size(), -1, reply, output,
+        nullptr, nullptr, mode, generation))
+        return STATUS_PORT_DISCONNECTED;
+    info = reply.p1;
+    return static_cast<NTSTATUS>(reply.p0);
+}
+
 void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
-    bool visible, uint32_t style,
+    bool visible, uint32_t style, SurfaceBand band,
     const std::string& cls_name, const std::string& title,
     const uint32_t* pixels, bool minimized, bool maximized) {
     std::lock_guard lock(io_mutex_);
@@ -364,8 +522,8 @@ void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
         meta.dirty_w = right - left;
         meta.dirty_h = bottom - top;
     } else if (surf.last_x == x && surf.last_y == y && surf.last_visible == visible &&
-               surf.last_minimized == minimized && surf.last_maximized == maximized &&
-               surf.last_style == style && surf.last_title == title) {
+        surf.last_minimized == minimized && surf.last_maximized == maximized &&
+        surf.last_style == style && surf.last_band == band && surf.last_title == title) {
         return;
     }
 
@@ -375,6 +533,7 @@ void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
     surf.last_minimized = minimized;
     surf.last_maximized = maximized;
     surf.last_style = style;
+    surf.last_band = band;
     surf.last_title = title;
 
     meta.x = x;
@@ -384,6 +543,8 @@ void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
     if (visible) meta.state |= SurfaceMeta::Visible;
     if (minimized) meta.state |= SurfaceMeta::Minimized;
     if (maximized) meta.state |= SurfaceMeta::Maximized;
+    if (band == SurfaceBand::Desktop) meta.state |= SurfaceMeta::Desktop;
+    if (band == SurfaceBand::Topmost) meta.state |= SurfaceMeta::Topmost;
     meta.style = style;
     meta.cls_len = static_cast<uint16_t>(std::min<size_t>(cls_name.size(), 256));
     meta.title_len = static_cast<uint16_t>(std::min<size_t>(title.size(), 512));
@@ -533,14 +694,14 @@ uint64_t SessionClient::get_foreground() {
 
 bool SessionClient::sync_create(uint32_t kind, const std::string& name, bool flag,
     int32_t init_val, int32_t max_val, bool open_if,
-    uint64_t& out_id, uint32_t& out_status) {
+    uint64_t& out_id, uint32_t& out_status, bool ignore_case, uint64_t generation) {
     out_id = 0;
     out_status = 0xC0000001u;
     if (fd_ < 0 || name.empty()) return false;
     std::vector<uint8_t> pay(16 + name.size());
     uint32_t meta[4] = {
         kind,
-        (flag ? 1u : 0u) | (open_if ? 2u : 0u),
+        (flag ? 1u : 0u) | (open_if ? 2u : 0u) | (ignore_case ? 4u : 0u),
         static_cast<uint32_t>(init_val),
         static_cast<uint32_t>(max_val),
     };
@@ -548,7 +709,8 @@ bool SessionClient::sync_create(uint32_t kind, const std::string& name, bool fla
     std::memcpy(pay.data() + 16, name.data(), name.size());
     SessionMsgHdr reply{};
     std::vector<uint8_t> rpay;
-    if (!rpc(SessionOp::SyncCreate, 0, 0, pay.data(), static_cast<uint32_t>(pay.size()), -1, reply, rpay)) {
+    if (!rpc(SessionOp::SyncCreate, 0, 0, pay.data(), static_cast<uint32_t>(pay.size()), -1,
+        reply, rpay, nullptr, nullptr, ReplyMode::Immediate, generation)) {
         return false;
     }
     out_id = reply.p0;
@@ -556,27 +718,94 @@ bool SessionClient::sync_create(uint32_t kind, const std::string& name, bool fla
     return true;
 }
 
-bool SessionClient::sync_open(uint32_t kind, const std::string& name, uint64_t& out_id) {
+bool SessionClient::sync_open(uint32_t kind, const std::string& name, uint64_t& out_id,
+    bool ignore_case, uint64_t generation) {
     out_id = 0;
     if (fd_ < 0 || name.empty()) return false;
     SessionMsgHdr reply{};
     std::vector<uint8_t> rpay;
-    if (!rpc(SessionOp::SyncOpen, kind, 0, name.data(), static_cast<uint32_t>(name.size()), -1, reply, rpay)) {
+    if (!rpc(SessionOp::SyncOpen, kind, ignore_case, name.data(), static_cast<uint32_t>(name.size()), -1,
+        reply, rpay, nullptr, nullptr, ReplyMode::Immediate, generation)) {
         return false;
     }
     out_id = reply.p0;
     return out_id != 0;
 }
 
-bool SessionClient::sync_signal(uint64_t obj_id, uint32_t op, int32_t count, int32_t& out_prev) {
-    out_prev = 0;
+NTSTATUS SessionClient::event_request(uint64_t id, uint64_t generation, EventOp op, uint32_t* state) {
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> data;
+    if (!rpc(SessionOp::SyncEvent, id, static_cast<uint64_t>(op), nullptr, 0, -1, reply, data,
+        nullptr, nullptr, ReplyMode::Immediate, generation)) return STATUS_PORT_DISCONNECTED;
+    if (!reply.p0 && state) *state = static_cast<uint32_t>(reply.p1);
+    return static_cast<NTSTATUS>(reply.p0);
+}
+
+NTSTATUS SessionClient::arm_wait(uint64_t id, uint64_t generation, uint64_t token, bool& ready) {
+    std::lock_guard lock(io_mutex_);
+    if (auto status = ensure_io_thread()) return status;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> data;
+    if (!rpc(SessionOp::SyncArmWait, id, token, nullptr, 0, -1, reply, data,
+        nullptr, nullptr, ReplyMode::Immediate, generation)) return STATUS_PORT_DISCONNECTED;
+    if (reply.p0) return static_cast<NTSTATUS>(reply.p0);
+    ready = reply.p1 != 0;
+    if (!ready) {
+        wait_tokens_.insert(token);
+        alpc_cv_.notify_all();
+    }
+    return STATUS_SUCCESS;
+}
+
+bool SessionClient::cancel_wait(uint64_t id, uint64_t generation, uint64_t token) {
+    std::lock_guard lock(io_mutex_);
+    if (wait_tokens_.contains(token)) {
+        SessionMsgHdr reply{};
+        std::vector<uint8_t> data;
+        rpc(SessionOp::SyncCancelWait, id, token, nullptr, 0, -1, reply, data,
+            nullptr, nullptr, ReplyMode::Immediate, generation);
+        wait_tokens_.erase(token);
+        if (wait_tokens_.empty()) wake_alpc_io();
+    }
+    return std::find(wait_ready_.begin(), wait_ready_.end(), std::pair{token, true}) == wait_ready_.end();
+}
+
+std::vector<std::pair<uint64_t, bool>> SessionClient::take_waits() {
+    std::lock_guard lock(io_mutex_);
+    return std::exchange(wait_ready_, {});
+}
+
+NTSTATUS SessionClient::wait_events(const uint64_t* ids, ULONG count, bool all, uint64_t generation) {
+    if (!ids || !count || count > 64) return STATUS_INVALID_PARAMETER;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> data;
+    if (!rpc(SessionOp::SyncWaitEvents, all, 0, ids, count * sizeof(*ids), -1, reply, data,
+        nullptr, nullptr, ReplyMode::Immediate, generation)) return STATUS_PORT_DISCONNECTED;
+    return static_cast<NTSTATUS>(reply.p0);
+}
+
+bool SessionClient::sync_signal(uint64_t obj_id, uint32_t op, int32_t count, int32_t& out_prev,
+    uint32_t* status) {
+    if (status) *status = 0xC0000001u;
     if (fd_ < 0 || obj_id == 0) return false;
     uint64_t p1 = (static_cast<uint64_t>(op) << 32) | static_cast<uint32_t>(count);
     SessionMsgHdr reply{};
     std::vector<uint8_t> rpay;
     if (!rpc(SessionOp::SyncSignal, obj_id, p1, nullptr, 0, -1, reply, rpay)) return false;
+    if (!reply.p0) {
+        if (status) *status = reply.p1 ? static_cast<uint32_t>(reply.p1) : 0xC0000008u;
+        return false;
+    }
+    if (status) *status = 0;
     out_prev = static_cast<int32_t>(reply.p1);
-    return reply.p0 != 0;
+    return true;
+}
+
+void SessionClient::close_mutant(uint64_t id, uint64_t generation) {
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> data;
+    rpc(SessionOp::SyncCloseMutant, id, 0, nullptr, 0, -1, reply, data,
+        nullptr, nullptr, ReplyMode::Immediate, generation);
 }
 
 bool SessionClient::sync_try_acquire(uint64_t obj_id) {
@@ -793,16 +1022,18 @@ void SessionClient::pump_once(TrapFrame& tf, int timeout_ms) {
     dispatch_pending_events(tf);
 }
 
-void SessionClient::receive_once(int timeout_ms) {
-    if (fd_ < 0) return;
-
-    pollfd pfd{};
-    pfd.fd = fd_;
-    pfd.events = POLLIN;
-    int r = ::poll(&pfd, 1, timeout_ms);
-    if (r <= 0) return;
+void SessionClient::receive_once(int timeout_ms, int wake_fd) {
+    const auto epoch = generation();
+    pollfd fds[] = {{fd_.load(), POLLIN, 0}, {wake_fd, POLLIN, 0}};
+    auto& pfd = fds[0];
+    if (pfd.fd < 0 || ::poll(fds, wake_fd < 0 ? 1 : 2, timeout_ms) <= 0) return;
+    if (fds[1].revents & POLLIN) {
+        uint64_t count = 0;
+        while (::read(wake_fd, &count, sizeof(count)) < 0 && errno == EINTR) {}
+        return;
+    }
     std::unique_lock lock(io_mutex_);
-    if (fd_ != pfd.fd || ::poll(&pfd, 1, 0) <= 0) return;
+    if (generation_ != epoch || fd_ != pfd.fd || ::poll(&pfd, 1, 0) <= 0) return;
     if (!(pfd.revents & POLLIN) && (pfd.revents & (POLLHUP | POLLERR))) {
         quit_requested_ = true;
         disconnect();
@@ -818,7 +1049,7 @@ void SessionClient::receive_once(int timeout_ms) {
             return;
         }
         if (in_fd >= 0) ::close(in_fd);
-        async_q_.emplace_back(hdr, std::move(pay));
+        enqueue_event(hdr, std::move(pay));
     }
 }
 
@@ -841,16 +1072,59 @@ void SessionServer::raise_window(uint64_t hwnd) {
     auto sit = surfaces_.find(hwnd);
     if (sit == surfaces_.end() || !sit->second.drawable()) return;
     auto it = std::find(z_order_.begin(), z_order_.end(), hwnd);
-    if (it != z_order_.end() && it + 1 != z_order_.end()) {
-        auto& s = sit->second;
+    const auto& s = sit->second;
+    auto next = it;
+    while (next != z_order_.end() && surfaces_.at(*next).band == s.band) ++next;
+    if (it != next && it + 1 != next) {
         mark_damage(s.x, s.y, s.w, s.h);
-        z_order_.erase(it);
-        z_order_.push_back(hwnd);
+        std::rotate(it, it + 1, next);
     }
     focused_hwnd_ = hwnd;
 }
 
+void SessionServer::release_sync(uint64_t id, uint32_t count) {
+    auto it = sync_objs_.find(id);
+    if (it == sync_objs_.end() || it->second.refs < count) return;
+    auto& obj = it->second;
+    obj.refs -= count;
+    if (!obj.refs && !obj.owner_cid) {
+        sync_by_name_.erase(obj.name);
+        sync_objs_.erase(it);
+    }
+}
+
+NTSTATUS SessionServer::wait_events(const ClientConn& cli, const std::vector<uint8_t>& payload, bool all) {
+    const size_t count = payload.size() / sizeof(uint64_t);
+    if (!count || count > 64 || payload.size() % sizeof(uint64_t)) return STATUS_INVALID_PARAMETER;
+    SharedSyncObj* events[64];
+    size_t ready = 0;
+    size_t first = count;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t id;
+        std::memcpy(&id, payload.data() + i * sizeof(id), sizeof(id));
+        auto it = sync_objs_.find(id);
+        if (!cli.sync_refs.contains(id) || it == sync_objs_.end() || it->second.kind != 1)
+            return STATUS_INVALID_HANDLE;
+        events[i] = &it->second;
+        if (all && std::find(events, events + i, events[i]) != events + i) return STATUS_INVALID_PARAMETER;
+        if (events[i]->signaled) {
+            if (!ready) first = i;
+            ++ready;
+        }
+    }
+    if (!ready || (all && ready != count)) return STATUS_TIMEOUT;
+    for (size_t i = first; i < (all ? count : first + 1); ++i) {
+        if (!events[i]->manual_reset) events[i]->signaled = false;
+    }
+    return static_cast<NTSTATUS>(STATUS_WAIT_0 + first);
+}
+
 void SessionServer::remove_client(uint32_t client_id) {
+    for (auto& [id, obj] : sync_objs_) {
+        std::erase_if(obj.waiters, [client_id](auto pair) { return pair.first == client_id; });
+    }
+    alpc_.disconnect(client_id);
+    flush_alpc();
     for (auto it = pending_sends_.begin(); it != pending_sends_.end();) {
         const auto& pending = it->second;
         if (pending.target_cid == client_id) {
@@ -869,6 +1143,7 @@ void SessionServer::remove_client(uint32_t client_id) {
     }
     auto cit = clients_.find(client_id);
     if (cit != clients_.end()) {
+        for (auto [id, count] : cit->second.sync_refs) release_sync(id, count);
         if (cit->second.fd >= 0) ::close(cit->second.fd);
         clients_.erase(cit);
     }
@@ -901,6 +1176,133 @@ void SessionServer::broadcast_quit() {
     }
 }
 
+static NTSTATUS alpc_status(alpc::Code code) {
+    using enum alpc::Code;
+    switch (code) {
+        case ok: return STATUS_SUCCESS;
+        case pending: return STATUS_PENDING;
+        case collision: return STATUS_OBJECT_NAME_COLLISION;
+        case missing: return STATUS_OBJECT_NAME_NOT_FOUND;
+        case denied: return STATUS_ACCESS_DENIED;
+        case quota: return STATUS_NO_MEMORY;
+        case refused: return STATUS_PORT_CONNECTION_REFUSED;
+        case timeout: return STATUS_TIMEOUT;
+        case closed: return STATUS_PORT_DISCONNECTED;
+        case too_small: return STATUS_BUFFER_TOO_SMALL;
+        case unsupported: return STATUS_NOT_SUPPORTED;
+        default: return STATUS_INVALID_PARAMETER;
+    }
+}
+
+void SessionServer::flush_alpc() {
+    for (const auto& notice : alpc_.notices()) {
+        auto target = clients_.find(notice.client);
+        if (target == clients_.end()) continue;
+        SessionMsgHdr event{};
+        event.op = static_cast<uint32_t>(SessionOp::EvAlpcReady);
+        event.p0 = notice.listener;
+        event.p1 = notice.message;
+        int fd = target->second.fd;
+        if (!send_msg(fd, event, nullptr, 0)) ::shutdown(fd, SHUT_RDWR);
+    }
+    for (auto& item : alpc_.take()) {
+        auto target = clients_.find(item.call.client);
+        if (target == clients_.end()) continue;
+        SessionMsgHdr rep{};
+        rep.op = static_cast<uint32_t>(SessionOp::Reply);
+        rep.seq = item.call.seq;
+        rep.p0 = static_cast<uint32_t>(alpc_status(item.status));
+        if (item.status == alpc::Code::too_small) rep.p1 = item.required;
+        alpc::Bytes bytes;
+        if (item.status == alpc::Code::ok) {
+            auto sender = clients_.find(item.sender);
+            if (sender == clients_.end()) {
+                rep.p0 = static_cast<uint32_t>(STATUS_PORT_DISCONNECTED);
+            } else {
+                alpc::PortMessage msg{};
+                msg.length = static_cast<uint16_t>(item.body.size());
+                msg.total = static_cast<uint16_t>(sizeof(msg) + msg.length);
+                msg.id = item.message;
+                msg.pid = sender->second.pid;
+                msg.tid = item.sender_tid;
+                if (item.event == alpc::Event::accepted) rep.p1 = item.endpoint;
+                msg.type = item.event == alpc::Event::connection ? 10 :
+                    item.event == alpc::Event::request ? 1 : 2;
+                bytes.resize(msg.total);
+                std::memcpy(bytes.data(), &msg, sizeof(msg));
+                if (msg.length) std::memcpy(bytes.data() + sizeof(msg), item.body.data(), msg.length);
+            }
+        }
+        rep.payload_len = static_cast<uint32_t>(bytes.size());
+        int fd = target->second.fd;
+        if (!send_msg(fd, rep, bytes.data(), rep.payload_len)) ::shutdown(fd, SHUT_RDWR);
+    }
+}
+
+void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
+    const std::vector<uint8_t>& payload, int recv_fd) {
+    alpc_.expire(alpc::now());
+    flush_alpc();
+    auto finish = [&](NTSTATUS status, uint64_t endpoint = 0) {
+        SessionMsgHdr rep{};
+        rep.op = static_cast<uint32_t>(SessionOp::Reply);
+        rep.seq = hdr.seq;
+        rep.p0 = static_cast<uint32_t>(status);
+        rep.p1 = endpoint;
+        if (!send_msg(cli.fd, rep, nullptr, 0)) ::shutdown(cli.fd, SHUT_RDWR);
+    };
+    if (recv_fd >= 0) ::close(recv_fd);
+    alpc::Request req{};
+    if (!cli.pid || !hdr.seq || recv_fd >= 0 || payload.size() < sizeof(req)) {
+        return finish(STATUS_INVALID_PARAMETER);
+    }
+    std::memcpy(&req, payload.data(), sizeof(req));
+    if (!req.tid || req.name_size > 255 || req.capacity > alpc::max_total ||
+        sizeof(req) + req.name_size > payload.size() ||
+        payload.size() - sizeof(req) - req.name_size > alpc::max_total - alpc::header_size)
+        return finish(STATUS_INVALID_PARAMETER);
+    const auto op = static_cast<SessionOp>(hdr.op);
+    const auto port = hdr.p0;
+    const auto flags = hdr.p1;
+    const bool named = op == SessionOp::AlpcCreate || op == SessionOp::AlpcConnect;
+    if (named != (req.name_size > 0) || named != (port == 0))
+        return finish(STATUS_INVALID_PARAMETER);
+    std::string name(reinterpret_cast<const char*>(payload.data() + sizeof(req)), req.name_size);
+    name = lower_ascii(name);
+    constexpr char prefix[] = "\\rpc control\\";
+    if (named && (!name.starts_with(prefix) || name.size() < sizeof(prefix) ||
+        name.find(char(0)) != std::string::npos)) return finish(STATUS_INVALID_PARAMETER);
+    alpc::Bytes body(payload.begin() + sizeof(req) + req.name_size, payload.end());
+    alpc::Call call{cli.client_id, hdr.seq, req.tid};
+    alpc::Endpoint endpoint = 0;
+    auto code = alpc::Code::invalid;
+    if (op == SessionOp::AlpcCreate && !flags && body.empty()) {
+        code = alpc_.create(call.client, name, alpc::max_total, endpoint);
+    } else if (op == SessionOp::AlpcConnect && !flags) {
+        code = alpc_.connect(call, name, std::move(body), req.capacity, req.deadline);
+    } else if (op == SessionOp::AlpcAccept && flags <= 1 && req.message) {
+        code = alpc_.accept(call.client, port, req.message, flags != 0, std::move(body),
+            endpoint, call.tid);
+    } else if (op == SessionOp::AlpcExchange) {
+        if (!flags && body.empty() && !req.message) {
+            code = alpc_.receive(call, port, req.capacity, req.deadline);
+        } else if (flags == 0x20000 && !req.message) {
+            code = alpc_.request(call, port, std::move(body), req.capacity, req.deadline);
+        } else if (flags == 1 && req.message && !req.capacity) {
+            code = alpc_.reply(call.client, port, req.message, std::move(body), call.tid);
+        }
+    } else if (op == SessionOp::AlpcAssociate && !flags && body.empty() &&
+        !req.message && !req.capacity) {
+        code = alpc_.associate(call.client, port);
+    } else if (op == SessionOp::AlpcClose && !flags && body.empty()) {
+        code = alpc_.close(call.client, port);
+    }
+    if (code == alpc::Code::missing && !named) code = alpc::Code::closed;
+    if (code != alpc::Code::pending) finish(alpc_status(code), endpoint);
+    alpc_.expire(alpc::now());
+    flush_alpc();
+}
+
 void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
     const std::vector<uint8_t>& payload, int recv_fd) {
     SessionMsgHdr rep{};
@@ -910,16 +1312,30 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
 
     auto op = static_cast<SessionOp>(hdr.op);
     if (op == SessionOp::Hello) {
+        if (recv_fd >= 0) ::close(recv_fd);
         rep.p1 = kSessionVersion;
-        if (hdr.p1 != kSessionVersion) {
+        if (hdr.p1 != kSessionVersion || recv_fd >= 0) {
             std::fprintf(stderr, "[ntserver] Incompatible session protocol, rebuild client and server together\n");
             send_msg(cli.fd, rep, nullptr, 0);
             return;
         }
-        cli.pid = static_cast<uint32_t>(hdr.p0);
+        ucred peer{};
+        socklen_t size = sizeof(peer);
+        if (::getsockopt(cli.fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 ||
+            size != sizeof(peer) || peer.uid != ::getuid() || peer.pid <= 0 ||
+            hdr.p0 != static_cast<uint64_t>(peer.pid) || cli.pid != 0) {
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        cli.pid = static_cast<uint32_t>(peer.pid);
         rep.p0 = cli.client_id;
         send_msg(cli.fd, rep, nullptr, 0);
         std::fprintf(stderr, "[ntserver] Client id=%u connected (pid=%u)\n", cli.client_id, cli.pid);
+        return;
+    }
+
+    if (op >= SessionOp::AlpcCreate && op <= SessionOp::AlpcAssociate) {
+        handle_alpc(cli, hdr, payload, recv_fd);
         return;
     }
 
@@ -965,6 +1381,18 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         bool was_drawable = s.drawable();
         int old_x = s.x, old_y = s.y, old_w = s.w, old_h = s.h;
         bool maximized = meta.state & SurfaceMeta::Maximized;
+        auto band = SurfaceBand::Normal;
+        if (meta.state & SurfaceMeta::Desktop) band = SurfaceBand::Desktop;
+        else if (meta.state & SurfaceMeta::Topmost) band = SurfaceBand::Topmost;
+        bool band_changed = s.band != band;
+        if (is_new || band_changed) {
+            if (!is_new) std::erase(z_order_, hwnd);
+            s.band = band;
+            auto pos = std::find_if(z_order_.begin(), z_order_.end(), [&](uint64_t other) {
+                return surfaces_.at(other).band > band;
+            });
+            z_order_.insert(pos, hwnd);
+        }
         if (is_new) {
             s.hwnd = hwnd;
             s.client_id = cli.client_id;
@@ -986,7 +1414,6 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
             }
             s.x = tx;
             s.y = ty;
-            z_order_.push_back(hwnd);
         } else if (s.maximized && !maximized && s.user_positioned) {
             s.x = s.restore_x;
             s.y = s.restore_y;
@@ -1037,7 +1464,7 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
             mark_damage(old_x, old_y, old_w, old_h);
         }
         if (s.drawable()) {
-            if (changed_bounds || !was_drawable || attach) {
+            if (changed_bounds || !was_drawable || attach || band_changed) {
                 mark_damage(s.x, s.y, s.w, s.h);
             } else if (meta.dirty_w > 0 && meta.dirty_h > 0) {
                 mark_damage(s.x + meta.dirty_x, s.y + meta.dirty_y, meta.dirty_w, meta.dirty_h);
@@ -1252,6 +1679,123 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         return;
     }
 
+    if (op == SessionOp::SyncArmWait || op == SessionOp::SyncCancelWait) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        auto it = sync_objs_.find(hdr.p0);
+        if (!cli.pid || !hdr.seq || recv_fd >= 0 || !hdr.p1 || !payload.empty()) {
+            rep.p0 = STATUS_INVALID_PARAMETER;
+        } else if (it == sync_objs_.end() || it->second.kind != 1) {
+            rep.p0 = STATUS_INVALID_HANDLE;
+        } else {
+            auto& obj = it->second;
+            const auto waiter = std::pair{cli.client_id, hdr.p1};
+            if (op == SessionOp::SyncCancelWait) {
+                std::erase(obj.waiters, waiter);
+            } else if (!cli.sync_refs.contains(hdr.p0)) {
+                rep.p0 = STATUS_INVALID_HANDLE;
+            } else if (obj.signaled) {
+                rep.p1 = 1;
+                if (!obj.manual_reset) obj.signaled = false;
+            } else if (obj.waiters.size() >= 4096) {
+                rep.p0 = STATUS_NO_MEMORY;
+            } else if (std::find(obj.waiters.begin(), obj.waiters.end(), waiter) != obj.waiters.end()) {
+                rep.p0 = STATUS_INVALID_PARAMETER;
+            } else {
+                obj.waiters.push_back(waiter);
+            }
+        }
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::SyncWaitEvents) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        rep.p0 = !cli.pid || !hdr.seq || recv_fd >= 0 || hdr.p0 > 1 || hdr.p1
+            ? STATUS_INVALID_PARAMETER : wait_events(cli, payload, hdr.p0 != 0);
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::SyncEvent || op == SessionOp::SyncCreate || op == SessionOp::SyncOpen) {
+        if (!cli.pid || recv_fd >= 0 || !hdr.seq) {
+            if (recv_fd >= 0) ::close(recv_fd);
+            rep.p0 = op == SessionOp::SyncEvent ? STATUS_INVALID_PARAMETER : 0;
+            rep.p1 = STATUS_INVALID_PARAMETER;
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+    }
+
+    if (op == SessionOp::SyncCloseMutant) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        auto it = sync_objs_.find(hdr.p0);
+        auto ref = cli.sync_refs.find(hdr.p0);
+        if (!cli.pid || !hdr.seq || recv_fd >= 0 || hdr.p1 || !payload.empty()) {
+            rep.p0 = STATUS_INVALID_PARAMETER;
+        } else if (it == sync_objs_.end() || it->second.kind != 2 || ref == cli.sync_refs.end()) {
+            rep.p0 = STATUS_INVALID_HANDLE;
+        } else {
+            if (!--ref->second) cli.sync_refs.erase(ref);
+            release_sync(hdr.p0, 1);
+        }
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    if (op == SessionOp::SyncEvent) {
+        auto it = sync_objs_.find(hdr.p0);
+        auto ref = cli.sync_refs.find(hdr.p0);
+        if (it == sync_objs_.end() || ref == cli.sync_refs.end() || it->second.kind != 1) {
+            rep.p0 = STATUS_INVALID_HANDLE;
+        } else if (!payload.empty()) {
+            rep.p0 = STATUS_INVALID_PARAMETER;
+        } else {
+            auto& obj = it->second;
+            rep.p1 = (obj.signaled ? 1u : 0u) | (obj.manual_reset ? 2u : 0u);
+            switch (static_cast<EventOp>(hdr.p1)) {
+                case EventOp::Query: break;
+                case EventOp::Set:
+                    obj.signaled = true;
+                    while (obj.signaled && !obj.waiters.empty()) {
+                        auto [cid, token] = obj.waiters.front();
+                        obj.waiters.pop_front();
+                        auto target = clients_.find(cid);
+                        if (target == clients_.end()) continue;
+                        SessionMsgHdr event{};
+                        event.op = static_cast<uint32_t>(SessionOp::EvWaitReady);
+                        event.p0 = token;
+                        const int fd = target->second.fd;
+                        if (!send_msg(fd, event, nullptr, 0)) ::shutdown(fd, SHUT_RDWR);
+                        else if (!obj.manual_reset) obj.signaled = false;
+                    }
+                    break;
+                case EventOp::Reset: obj.signaled = false; break;
+                case EventOp::Wait:
+                    if (!obj.signaled) rep.p0 = STATUS_TIMEOUT;
+                    else if (!obj.manual_reset) obj.signaled = false;
+                    break;
+                case EventOp::Close:
+                    if (!--ref->second) cli.sync_refs.erase(ref);
+                    release_sync(hdr.p0, 1);
+                    break;
+                default: rep.p0 = STATUS_INVALID_PARAMETER; break;
+            }
+        }
+        send_msg(cli.fd, rep, nullptr, 0);
+        return;
+    }
+
+    auto sync_lookup = [&](std::string& key, uint32_t kind, bool ignore_case) {
+        if (kind != 1) key = lower_ascii(key);
+        auto it = sync_by_name_.find(key);
+        if (kind == 1 && ignore_case && it == sync_by_name_.end()) {
+            it = std::find_if(sync_by_name_.begin(), sync_by_name_.end(), [&](const auto& entry) {
+                return ObjectManager::equal_name_ci(entry.first, key);
+            });
+        }
+        return it;
+    };
+
     if (op == SessionOp::SyncCreate && payload.size() > 16) {
         uint32_t meta[4] = {};
         std::memcpy(meta, payload.data(), 16);
@@ -1260,12 +1804,15 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         bool open_if = (meta[1] & 2u) != 0;
         int32_t init_val = static_cast<int32_t>(meta[2]);
         int32_t max_val = static_cast<int32_t>(meta[3]);
-        std::string key = lower_ascii(std::string(
-            reinterpret_cast<const char*>(payload.data() + 16), payload.size() - 16));
-        auto it = sync_by_name_.find(key);
+        std::string key(reinterpret_cast<const char*>(payload.data() + 16), payload.size() - 16);
+        auto it = sync_lookup(key, kind, meta[1] & 4);
         if (it != sync_by_name_.end()) {
             auto oit = sync_objs_.find(it->second);
             if (oit != sync_objs_.end() && oit->second.kind == kind && open_if) {
+                if (kind == 1 || kind == 2) {
+                    ++cli.sync_refs[oit->first];
+                    ++oit->second.refs;
+                }
                 rep.p0 = oit->first;
                 rep.p1 = 0x40000000u;
             } else {
@@ -1279,6 +1826,11 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         SharedSyncObj obj{};
         obj.id = oid;
         obj.kind = kind;
+        if (kind == 1 || kind == 2) {
+            obj.name = key;
+            obj.refs = 1;
+            cli.sync_refs[oid] = 1;
+        }
         if (kind == 1) {
             obj.manual_reset = flag;
             obj.signaled = (init_val != 0);
@@ -1299,11 +1851,15 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
 
     if (op == SessionOp::SyncOpen) {
         uint32_t kind = static_cast<uint32_t>(hdr.p0);
-        std::string key = lower_ascii(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
-        auto it = sync_by_name_.find(key);
+        std::string key(reinterpret_cast<const char*>(payload.data()), payload.size());
+        auto it = sync_lookup(key, kind, hdr.p1 != 0);
         if (it != sync_by_name_.end()) {
             auto oit = sync_objs_.find(it->second);
             if (oit != sync_objs_.end() && oit->second.kind == kind) {
+                if (kind == 1 || kind == 2) {
+                    ++cli.sync_refs[oit->first];
+                    ++oit->second.refs;
+                }
                 rep.p0 = oit->first;
             }
         }
@@ -1315,22 +1871,21 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         auto it = sync_objs_.find(hdr.p0);
         uint32_t sop = static_cast<uint32_t>(hdr.p1 >> 32);
         int32_t cnt = static_cast<int32_t>(hdr.p1 & 0xFFFFFFFFu);
-        if (it != sync_objs_.end()) {
+        if (it != sync_objs_.end() && it->second.kind != 1) {
             auto& o = it->second;
             rep.p0 = 1;
-            if (o.kind == 1 && sop == 1) {
-                rep.p1 = o.signaled ? 1 : 0;
-                o.signaled = true;
-            } else if (o.kind == 1 && sop == 2) {
-                rep.p1 = o.signaled ? 1 : 0;
-                o.signaled = false;
-            } else if (o.kind == 2 && sop == 3) {
+            if (o.kind == 2 && sop == 3) {
                 rep.p1 = o.signaled ? 1 : 0;
                 o.signaled = true;
                 o.owner_cid = 0;
             } else if (o.kind == 3 && sop == 4) {
-                rep.p1 = static_cast<uint64_t>(o.count);
-                o.count = std::min(o.max_count, o.count + std::max(0, cnt));
+                if (cnt <= 0 || static_cast<int64_t>(o.count) + cnt > o.max_count) {
+                    rep.p0 = 0;
+                    rep.p1 = cnt <= 0 ? 0xC000000Du : 0xC0000047u;
+                } else {
+                    rep.p1 = static_cast<uint64_t>(o.count);
+                    o.count += cnt;
+                }
             }
         }
         send_msg(cli.fd, rep, nullptr, 0);
@@ -1341,10 +1896,7 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         auto it = sync_objs_.find(hdr.p0);
         if (it != sync_objs_.end()) {
             auto& o = it->second;
-            if (o.kind == 1 && o.signaled) {
-                if (!o.manual_reset) o.signaled = false;
-                rep.p0 = 1;
-            } else if (o.kind == 2 && (o.signaled || o.owner_cid == cli.client_id)) {
+            if (o.kind == 2 && (o.signaled || o.owner_cid == cli.client_id)) {
                 o.signaled = false;
                 o.owner_cid = cli.client_id;
                 rep.p0 = 1;
@@ -1611,13 +2163,21 @@ int SessionServer::run(const Config& cfg) {
             cid_order.push_back(cid);
         }
 
-        int r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 25);
+        int ms = alpc_.poll_timeout(alpc::now());
+        int r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), ms);
+        alpc_.expire(alpc::now());
+        flush_alpc();
         if (r > 0) {
             if (pfds[0].revents & POLLIN) {
                 int cfd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
-                if (cfd >= 0) {
-                    uint32_t cid = next_client_id_++;
-                    if (next_client_id_ >= 0x7FFFu) next_client_id_ = 1;
+                if (cfd >= 0 && clients_.size() >= 0x7ffe) {
+                    ::close(cfd);
+                } else if (cfd >= 0) {
+                    uint32_t cid;
+                    do {
+                        cid = next_client_id_++;
+                        if (next_client_id_ >= 0x7fffu) next_client_id_ = 1;
+                    } while (clients_.contains(cid));
                     ClientConn conn{};
                     conn.fd = cfd;
                     conn.client_id = cid;
@@ -1707,6 +2267,7 @@ int SessionServer::run(const Config& cfg) {
         if (cli.fd >= 0) ::close(cli.fd);
     }
     clients_.clear();
+    alpc_ = {};
     for (auto& [h, s] : surfaces_) {
         if (s.mapped && s.map_bytes > 0) ::munmap(const_cast<uint32_t*>(s.mapped), s.map_bytes);
         if (s.fd >= 0) ::close(s.fd);
