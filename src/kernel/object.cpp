@@ -11,6 +11,15 @@ NtObject::~NtObject() {
     if (close_fd_on_destroy && fd >= 0) {
         ::close(fd);
     }
+    if (child_resume_fd >= 0) {
+        ::close(child_resume_fd);
+    }
+    if (child_state_fd >= 0) {
+        ::close(child_state_fd);
+    }
+    if (child_ctrl_fd >= 0) {
+        ::close(child_ctrl_fd);
+    }
     if (thread_owns_mem && thread_exited) {
         if (thread_stack_limit != 0 && thread_stack_base > thread_stack_limit) {
             auto guard = PendingUserWrite::revoke(thread_stack_limit, thread_stack_base - thread_stack_limit);
@@ -45,6 +54,20 @@ void ObjectManager::init_standard_handles() {
     insert_fixed(STD_INPUT_HANDLE_VAL, mk_console(STDIN_FILENO, "\\Device\\ConDrv\\In"));
     insert_fixed(STD_OUTPUT_HANDLE_VAL, mk_console(STDOUT_FILENO, "\\Device\\ConDrv\\Out"));
     insert_fixed(STD_ERROR_HANDLE_VAL, mk_console(STDERR_FILENO, "\\Device\\ConDrv\\Err"));
+
+    auto security = std::make_shared<NtObject>();
+    security->type = NtObjectType::Directory;
+    security->name = "\\Security";
+    register_named(security->name, security);
+    kernel_objects_.push_back(std::move(security));
+
+    auto ksec = std::make_shared<NtObject>();
+    ksec->type = NtObjectType::Event;
+    ksec->name = "\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED";
+    ksec->manual_reset = true;
+    ksec->signaled = false;
+    register_named(ksec->name, ksec);
+    kernel_objects_.push_back(std::move(ksec));
 }
 
 static ULONG file_access_mask(ULONG mask) {
@@ -60,7 +83,8 @@ static ULONG file_access_mask(ULONG mask) {
 }
 
 HANDLE ObjectManager::insert(std::shared_ptr<NtObject> obj, ULONG access) {
-    if (obj->type == NtObjectType::File || obj->type == NtObjectType::CmApi)
+    if (obj->type == NtObjectType::File || obj->type == NtObjectType::CmApi ||
+        obj->type == NtObjectType::Pipe)
         access = file_access_mask(access);
     std::lock_guard<std::mutex> lk(mu_);
     HANDLE h = next_handle_;
@@ -75,9 +99,14 @@ HANDLE ObjectManager::insert_fixed(HANDLE fixed_handle, std::shared_ptr<NtObject
     return fixed_handle;
 }
 
+// nt object handles ignore low 2 tag bits
+static HANDLE normalize_handle(HANDLE h) {
+    return h & ~HANDLE{3};
+}
+
 std::shared_ptr<NtObject> ObjectManager::get(HANDLE h, ULONG* access) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = table_.find(h);
+    auto it = table_.find(normalize_handle(h));
     if (it == table_.end()) return nullptr;
     if (access) *access = it->second.access;
     return it->second.object;
@@ -91,10 +120,11 @@ ULONG ObjectManager::handle_count(const NtObject* obj) {
 
 HANDLE ObjectManager::duplicate(HANDLE h, ULONG mask) {
     std::lock_guard lk(mu_);
-    auto it = table_.find(h);
+    auto it = table_.find(normalize_handle(h));
     if (it == table_.end()) return 0;
     const auto type = it->second.object->type;
-    if (type == NtObjectType::File || type == NtObjectType::CmApi) mask = file_access_mask(mask);
+    if (type == NtObjectType::File || type == NtObjectType::CmApi ||
+        type == NtObjectType::Pipe) mask = file_access_mask(mask);
     HANDLE dest = next_handle_;
     next_handle_ += 4;
     table_.emplace(dest, HandleEntry{it->second.object, it->second.access & mask});
@@ -106,8 +136,9 @@ bool ObjectManager::close(HANDLE h) {
     void (*cleanup)(NtObject*) = nullptr;
     {
         std::lock_guard lk(mu_);
-        auto it = table_.find(h);
+        auto it = table_.find(normalize_handle(h));
         if (it == table_.end()) return false;
+        if (it->second.protect_from_close) return false;
         obj = std::move(it->second.object);
         table_.erase(it);
         if (obj->directory_io) cleanup = obj->directory_io->on_close.load();
@@ -122,6 +153,24 @@ bool ObjectManager::close(HANDLE h) {
     }
     if (cleanup) cleanup(obj.get());
     else obj->on_last_handle();
+    return true;
+}
+
+bool ObjectManager::get_handle_flags(HANDLE h, bool& inherit, bool& protect_from_close) {
+    std::lock_guard lk(mu_);
+    auto it = table_.find(normalize_handle(h));
+    if (it == table_.end()) return false;
+    inherit = it->second.inherit;
+    protect_from_close = it->second.protect_from_close;
+    return true;
+}
+
+bool ObjectManager::set_handle_flags(HANDLE h, bool inherit, bool protect_from_close) {
+    std::lock_guard lk(mu_);
+    auto it = table_.find(normalize_handle(h));
+    if (it == table_.end()) return false;
+    it->second.inherit = inherit;
+    it->second.protect_from_close = protect_from_close;
     return true;
 }
 
@@ -184,7 +233,7 @@ std::shared_ptr<NtObject> ObjectManager::find_named(const std::string& full_name
     return sp;
 }
 
-static const char* nt_object_type_name(NtObjectType type) {
+const char* ObjectManager::type_name(NtObjectType type) {
     switch (type) {
     case NtObjectType::File: return "File";
     case NtObjectType::Console: return "File";
@@ -207,6 +256,7 @@ static const char* nt_object_type_name(NtObjectType type) {
     case NtObjectType::AlpcPort: return "ALPC Port";
     case NtObjectType::ReserveObject: return "UserApcReserve";
     case NtObjectType::CmApi: return "Key";
+    case NtObjectType::Pipe: return "File";
     }
     return "Object";
 }
@@ -256,7 +306,7 @@ std::vector<ObjectManager::DirectoryEntry> ObjectManager::list_directory(const s
             std::string_view rem(full.data() + rem_off, full.size() - rem_off);
             size_t slash = rem.find('\\');
             if (slash == std::string_view::npos) {
-                add_entry(std::string(rem), nt_object_type_name(sp->type), true);
+                add_entry(std::string(rem), ObjectManager::type_name(sp->type), true);
             } else if (slash > 0) {
                 add_entry(std::string(rem.substr(0, slash)), "Directory", false);
             }

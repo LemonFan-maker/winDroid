@@ -99,6 +99,22 @@ std::string RegfHive::key_name(uint32_t key_cell) const {
     return read_name(nk + 0x4C, name_len, is_ascii);
 }
 
+std::u16string RegfHive::key_class(uint32_t key_cell) const {
+    size_t sz = 0;
+    const uint8_t* nk = cell_data(key_cell, sz);
+    if (!nk || sz < 0x4C || std::memcmp(nk, "nk", 2) != 0) return {};
+    uint32_t cls_off = rd32(nk + 0x30);
+    uint16_t cls_len = rd16(nk + 0x4A);
+    if (cls_len < 2 || cls_off == kInvalidCell) return {};
+    size_t csz = 0;
+    const uint8_t* cptr = cell_data(cls_off, csz);
+    if (!cptr) return {};
+    size_t bytes = std::min<size_t>(cls_len, csz) & ~size_t{1};
+    std::u16string out(bytes / 2, u'\0');
+    if (bytes) std::memcpy(out.data(), cptr, bytes);
+    return out;
+}
+
 bool RegfHive::collect_subkey_cells(uint32_t list_cell, std::vector<uint32_t>& out_cells) const {
     size_t sz = 0;
     const uint8_t* p = cell_data(list_cell, sz);
@@ -154,10 +170,10 @@ bool RegfHive::find_key(uint32_t start_cell, const std::string& subkey_path, uin
     uint32_t cur = start_cell;
     size_t i = 0;
     while (i < subkey_path.size()) {
-        while (i < subkey_path.size() && (subkey_path[i] == '\\' || subkey_path[i] == '/')) ++i;
+        while (i < subkey_path.size() && subkey_path[i] == '\\') ++i;
         if (i >= subkey_path.size()) break;
         size_t j = i;
-        while (j < subkey_path.size() && subkey_path[j] != '\\' && subkey_path[j] != '/') ++j;
+        while (j < subkey_path.size() && subkey_path[j] != '\\') ++j;
         std::string comp = lower_ascii(subkey_path.substr(i, j - i));
         i = j;
 
@@ -325,9 +341,6 @@ std::string RegistryManager::normalize_reg_path(const std::string& parent_path,
         combined = sub_path;
     }
 
-    for (char& ch : combined) {
-        if (ch == '/') ch = '\\';
-    }
     while (!combined.empty() && combined.back() == '\0') combined.pop_back();
 
     std::vector<std::string> raw_parts;
@@ -359,9 +372,6 @@ void RegistryManager::ensure_overlay_chain_unlocked(const std::string& raw_full_
 
     std::vector<std::string> raw_parts;
     std::string clean_raw = raw_full_path;
-    for (char& ch : clean_raw) {
-        if (ch == '/') ch = '\\';
-    }
     size_t i = 0;
     while (i < clean_raw.size()) {
         while (i < clean_raw.size() && clean_raw[i] == '\\') ++i;
@@ -405,6 +415,8 @@ void RegistryManager::ensure_seed_unlocked() {
         "\\Registry\\Machine\\System",
         "\\Registry\\Machine\\Software",
         "\\Registry\\Machine\\Software\\Classes",
+        "\\Registry\\Machine\\Security",
+        "\\Registry\\Machine\\SAM",
         "\\Registry\\User",
         "\\Registry\\User\\.Default",
         "\\Registry\\User\\.Default\\Software",
@@ -707,6 +719,8 @@ void RegistryManager::mount_standard_hives(const std::string& sandbox_root) {
     const Candidate cands[] = {
         {"\\Registry\\Machine\\System", "/Windows/System32/config/SYSTEM", "/windows/system32/config/system"},
         {"\\Registry\\Machine\\Software", "/Windows/System32/config/SOFTWARE", "/windows/system32/config/software"},
+        {"\\Registry\\Machine\\Security", "/Windows/System32/config/SECURITY", "/windows/system32/config/security"},
+        {"\\Registry\\Machine\\SAM", "/Windows/System32/config/SAM", "/windows/system32/config/sam"},
     };
     for (const auto& c : cands) {
         if (!mount_hive(c.nt_prefix, sandbox_root + c.rel1)) {
@@ -729,6 +743,21 @@ std::string RegistryManager::key_display_name(const std::string& normalized_path
     if (it != overlay_.end() && !it->second.display_name.empty())
         return it->second.display_name;
     return normalized_path.substr(normalized_path.find_last_of('\\') + 1);
+}
+
+std::u16string RegistryManager::key_class(const std::string& normalized_path,
+    uint32_t hive_id, uint32_t key_cell) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = overlay_.find(normalized_path);
+    if (it != overlay_.end() && it->second.has_key_class) {
+        return it->second.key_class;
+    }
+    if (hive_id != 0 && hive_id < 0xFFF0u) {
+        for (const auto& mh : hives_) {
+            if (mh.id == hive_id) return mh.hive.key_class(key_cell);
+        }
+    }
+    return {};
 }
 
 bool RegistryManager::open_key_ex(const std::string& parent_path,
@@ -779,7 +808,8 @@ bool RegistryManager::create_key_ex(const std::string& parent_path,
     std::string& out_full_path,
     uint32_t& out_hive_id,
     uint32_t& out_cell,
-    uint32_t& out_disposition) {
+    uint32_t& out_disposition,
+    const std::u16string& key_class) {
     std::unique_lock<std::mutex> lk(mu_);
     ensure_seed_unlocked();
 
@@ -808,6 +838,11 @@ bool RegistryManager::create_key_ex(const std::string& parent_path,
         (in_hive && (it == overlay_.end() || !it->second.deleted));
 
     ensure_overlay_chain_unlocked(raw_combined, norm);
+    if (!existed) {
+        auto& node = overlay_[norm];
+        node.has_key_class = true;
+        node.key_class = key_class;
+    }
     out_full_path = norm;
     out_hive_id = in_hive ? hid : 0xFFF0u;
     out_cell = in_hive ? cell : 0;
@@ -830,6 +865,8 @@ bool RegistryManager::delete_key(const std::string& full_path) {
     auto& node = overlay_[norm];
     node.exists = false;
     node.deleted = true;
+    node.has_key_class = true;
+    node.key_class.clear();
     node.values.clear();
     node.value_order.clear();
 

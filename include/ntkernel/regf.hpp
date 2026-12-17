@@ -25,6 +25,7 @@ public:
     bool list_subkeys(uint32_t key_cell, std::vector<std::string>& out_names) const;
     bool list_values(uint32_t key_cell, std::vector<RegistryValue>& out_vals) const;
     std::string key_name(uint32_t key_cell) const;
+    std::u16string key_class(uint32_t key_cell) const;
 
 private:
     static constexpr uint32_t kInvalidCell = 0xFFFFFFFFu;
@@ -47,7 +48,9 @@ struct MountedHive {
 struct OverlayKeyNode {
     bool exists = false;
     bool deleted = false;
+    bool has_key_class = false;
     std::string display_name;
+    std::u16string key_class;
     std::vector<std::string> child_order;
     std::unordered_set<std::string> child_set;
     std::vector<std::string> value_order;
@@ -63,6 +66,8 @@ public:
     void mount_standard_hives(const std::string& sandbox_root);
     bool mount_hive(const std::string& nt_prefix, const std::string& host_file_path);
     std::string key_display_name(const std::string& normalized_path,
+        uint32_t hive_id, uint32_t key_cell) const;
+    std::u16string key_class(const std::string& normalized_path,
         uint32_t hive_id, uint32_t key_cell) const;
 
     bool open_key(uint32_t parent_hive_id,
@@ -86,7 +91,8 @@ public:
         std::string& out_full_path,
         uint32_t& out_hive_id,
         uint32_t& out_cell,
-        uint32_t& out_disposition);
+        uint32_t& out_disposition,
+        const std::u16string& key_class = {});
 
     bool delete_key(const std::string& full_path);
 

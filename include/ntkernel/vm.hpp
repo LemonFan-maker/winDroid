@@ -86,4 +86,7 @@ private:
     std::vector<std::pair<uint64_t, size_t>> images_;
     std::vector<MappedView> views_;
 };
+
+void start_child_vm_server(int fd);
+void stop_child_vm_server();
 }

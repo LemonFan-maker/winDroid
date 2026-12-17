@@ -1,12 +1,14 @@
 #include "ntkernel/cng.hpp"
 #include "ntkernel/object.hpp"
 #include "ntkernel/regf.hpp"
+#include "ntkernel/syscall.hpp"
 #include "ntkernel/vm.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -157,35 +159,128 @@ static_assert(sizeof(Response) == 96);
 
 NTSTATUS resolve(const uint8_t* in, ULONG len, uint8_t* out, ULONG cap,
     ULONG& bytes) {
+    const bool trace = SyscallTable::instance().trace_enabled();
     if (len < 48 || (cap && !out)) return STATUS_INVALID_PARAMETER;
     uint32_t iface = get<uint32_t>(in + 16);
     uint32_t flags = get<uint32_t>(in + 44);
     uint64_t off = get<uint64_t>(in + 24);
-    if (get<uint64_t>(in + 8) != missing || get<uint64_t>(in + 32) != missing
-        || get<uint32_t>(in + 40) != 1
-        || (flags != 0 && flags != 2)) return STATUS_NOT_SUPPORTED;
-    if (off < 48 || off > len || off % 2) return STATUS_INVALID_PARAMETER;
-    std::string algorithm_name;
-    while (off + 2 <= len) {
-        auto ch = get<uint16_t>(in + off);
-        if (!ch) break;
-        if (algorithm_name.size() >= 64 || ch > 127
-            || (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '-')) return STATUS_NOT_SUPPORTED;
-        algorithm_name += static_cast<char>(ch);
-        off += 2;
+    if (trace) {
+        std::fprintf(stderr, "[CNG] resolve len=%u cap=%u iface=%u flags=%u off=%llu "
+            "f8=%llx f32=%llx f40=%u\n", len, cap, iface, flags,
+            static_cast<unsigned long long>(off),
+            static_cast<unsigned long long>(get<uint64_t>(in + 8)),
+            static_cast<unsigned long long>(get<uint64_t>(in + 32)),
+            get<uint32_t>(in + 40));
+        for (ULONG i = 0; i + 8 <= len; i += 8) {
+            std::fprintf(stderr, "  +%02u: %016llx\n", i,
+                static_cast<unsigned long long>(get<uint64_t>(in + i)));
+        }
     }
-    if (off + 2 > len || algorithm_name.empty()) return STATUS_INVALID_PARAMETER;
-    bool rsa = algorithm_name == "RSA";
-    uint32_t type = rsa ? 3 : 2;
-    if (iface && iface != type) return STATUS_NOT_SUPPORTED;
-    std::string suffix = rsa ? "00000003" : "00000002";
-    std::u16string function(algorithm_name.begin(), algorithm_name.end());
-    std::string context = R"(Configuration\Local\Default\)" + suffix;
-    std::vector<std::u16string> enabled;
-    if (domain_override(suffix) || !list(context, "Functions", enabled)
-        || std::find(enabled.begin(), enabled.end(), function) == enabled.end())
-        return STATUS_NOT_SUPPORTED;
-    context += "\\" + algorithm_name;
+    if (get<uint64_t>(in + 8) != missing || get<uint32_t>(in + 40) != 1
+        || (flags != 0 && flags != 2)) return STATUS_NOT_SUPPORTED;
+    const bool have_function = off != missing;
+    if (!have_function && !iface) return STATUS_INVALID_PARAMETER;
+    if (have_function && (off < 48 || off > len || off % 2))
+        return STATUS_INVALID_PARAMETER;
+    auto read_wide = [&](uint64_t at, std::string& text) {
+        text.clear();
+        while (at + 2 <= len) {
+            auto ch = get<uint16_t>(in + at);
+            if (!ch) break;
+            if (text.size() >= 64 || ch > 127
+                || (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '-'
+                    && ch != ' ')) return STATUS_NOT_SUPPORTED;
+            text += static_cast<char>(ch);
+            at += 2;
+        }
+        return at + 2 <= len ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    };
+    std::string algorithm_name;
+    if (have_function) {
+        const NTSTATUS name_status = read_wide(off, algorithm_name);
+        if (name_status != STATUS_SUCCESS) return name_status;
+    }
+    const uint64_t provider_off = get<uint64_t>(in + 32);
+    std::string requested_provider;
+    if (provider_off != missing) {
+        if (provider_off < 48 || provider_off > len || provider_off % 2)
+            return STATUS_INVALID_PARAMETER;
+        const NTSTATUS provider_status = read_wide(provider_off, requested_provider);
+        if (provider_status != STATUS_SUCCESS) return provider_status;
+    }
+    if (trace) {
+        std::fprintf(stderr, "[CNG] resolve algorithm='%s' provider='%s'\n",
+            algorithm_name.c_str(), requested_provider.c_str());
+    }
+    if (have_function && algorithm_name.empty()) return STATUS_INVALID_PARAMETER;
+    auto& reg = RegistryManager::instance();
+    std::vector<std::string> candidates;
+    if (iface) {
+        char name[9];
+        std::snprintf(name, sizeof(name), "%08x", iface);
+        candidates.emplace_back(name);
+    } else {
+        uint32_t hive = 0;
+        uint32_t cell = 0;
+        std::string path;
+        if (!reg.open_key_ex("", 0, 0, root + R"(Configuration\Local\Default)",
+                path, hive, cell) || !reg.list_subkeys_ex(path, hive, cell, candidates))
+            return STATUS_NOT_SUPPORTED;
+        std::sort(candidates.begin(), candidates.end());
+    }
+    auto parse_hex = [](const std::string& text, uint32_t& value) {
+        if (text.size() != 8) return false;
+        uint32_t v = 0;
+        for (unsigned char c : text) {
+            uint32_t d = 0;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return false;
+            v = (v << 4) | d;
+        }
+        value = v;
+        return true;
+    };
+    uint32_t type = 0;
+    std::string suffix;
+    std::string context;
+    std::u16string function;
+    auto valid_function = [&](const std::string& candidate, const std::u16string& name) {
+        std::string ctx = R"(Configuration\Local\Default\)" + candidate + "\\"
+            + std::string(name.begin(), name.end());
+        RegistryValue opt;
+        if (!query(ctx, "Flags", 4, opt) || opt.data.size() != 4
+            || get<uint32_t>(opt.data.data())) return false;
+        std::vector<std::u16string> prov;
+        return list(ctx, "Providers", prov) && prov.size() == 1
+            && prov.front() == u"Microsoft Primitive Provider";
+    };
+    for (const auto& candidate : candidates) {
+        uint32_t parsed = 0;
+        if (!parse_hex(candidate, parsed) || domain_override(candidate)) continue;
+        std::vector<std::u16string> enabled;
+        if (!list(R"(Configuration\Local\Default\)" + candidate, "Functions", enabled))
+            continue;
+        if (have_function) {
+            std::u16string wanted(algorithm_name.begin(), algorithm_name.end());
+            if (std::find(enabled.begin(), enabled.end(), wanted) == enabled.end())
+                continue;
+            if (!valid_function(candidate, wanted)) continue;
+            function = wanted;
+        } else {
+            auto it = std::find_if(enabled.begin(), enabled.end(),
+                [&](const auto& name) { return valid_function(candidate, name); });
+            if (it == enabled.end()) continue;
+            function = *it;
+        }
+        suffix = candidate;
+        type = parsed;
+        context = R"(Configuration\Local\Default\)" + suffix + "\\"
+            + std::string(function.begin(), function.end());
+        break;
+    }
+    if (suffix.empty()) return STATUS_NOT_SUPPORTED;
     RegistryValue options;
     if (!query(context, "Flags", 4, options) || options.data.size() != 4
         || get<uint32_t>(options.data.data())) return STATUS_NOT_SUPPORTED;
@@ -194,6 +289,10 @@ NTSTATUS resolve(const uint8_t* in, ULONG len, uint8_t* out, ULONG cap,
         || providers.front() != u"Microsoft Primitive Provider")
         return STATUS_NOT_SUPPORTED;
     auto& provider = providers.front();
+    if (provider_off != missing) {
+        const std::string expected(provider.begin(), provider.end());
+        if (requested_provider != expected) return STATUS_NOT_SUPPORTED;
+    }
     std::string um = "Providers\\" + std::string(provider.begin(), provider.end()) + "\\UM";
     auto registration = um + "\\" + suffix;
     std::vector<std::u16string> functions;
@@ -230,9 +329,8 @@ NTSTATUS resolve(const uint8_t* in, ULONG len, uint8_t* out, ULONG cap,
     metadata.function = append(*algorithm);
     metadata.provider = append(provider);
     metadata.image = append(image);
-    if (rsa) {
-        KeyLength property{};
-        if (!key_length(context, property)) return STATUS_NOT_SUPPORTED;
+    KeyLength property{};
+    if (key_length(context, property)) {
         property.name = append(u"KeyLength");
         metadata.properties = 1;
         metadata.props = data.size();
@@ -240,6 +338,8 @@ NTSTATUS resolve(const uint8_t* in, ULONG len, uint8_t* out, ULONG cap,
         property.value = metadata.props + offsetof(KeyLength, bits);
         data.resize(data.size() + sizeof(property));
         std::memcpy(data.data() + metadata.props, &property, sizeof(property));
+    } else if (algorithm_name == "RSA") {
+        return STATUS_NOT_SUPPORTED;
     }
     std::memcpy(data.data(), &metadata, sizeof(metadata));
     if (cap < data.size()) {
@@ -281,6 +381,25 @@ NTSTATUS cng_request(int fd, ULONG code, const uint8_t* in, ULONG len,
         status = STATUS_ACCESS_VIOLATION;
     } else if (code == 0x00390008u && !len) {
         status = entropy(fd, out, cap, bytes);
+    } else if (code == 0x00398000u) {
+        if (!out || cap < 4) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            uint32_t value = 0;
+            std::memcpy(out, &value, 4);
+            bytes = 4;
+            status = STATUS_SUCCESS;
+        }
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [KsecDD] ioctl 0x%08x -> 0x%08x bytes=%u\n",
+                code, static_cast<ULONG>(status), bytes);
+        }
+    } else if (code == 0x0039006au && !len && out && cap >= 8) {
+        status = STATUS_PENDING;
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [KsecDD] ioctl 0x%08x -> pending (no queued kernel SSP calls)\n",
+                code);
+        }
     } else if (code == 0x00390400u) {
         if (len < 8 || get<uint32_t>(in) != 0x1a2b3c4d) {
             status = STATUS_INVALID_PARAMETER;

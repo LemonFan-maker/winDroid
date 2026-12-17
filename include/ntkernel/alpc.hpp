@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <list>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -41,8 +42,16 @@ struct Request {
     uint32_t capacity = 0;
     uint32_t name_size = 0;
     uint32_t message = 0;
+    uint32_t limit = max_total;
+    uint32_t has_work_ticket = 0;
+    uint64_t port_context = 0;
+    uint64_t work_ticket = 0;
+    uint32_t required_sid_len = 0;
+    uint32_t required_sid_pad = 0;
+    uint8_t required_sid[68] = {};
+    uint8_t required_sid_tail[4] = {};
 };
-static_assert(sizeof(Request) == 24);
+static_assert(sizeof(Request) == 128);
 
 inline Deadline now() {
     using namespace std::chrono;
@@ -81,6 +90,8 @@ struct Completion {
     size_t required;
     Bytes body;
     uint32_t sender_tid = 0;
+    uint64_t port_context = 0;
+    std::optional<uint64_t> work_ticket{};
 };
 
 inline Code decode(std::span<const uint8_t> frame, Bytes& body) {
@@ -102,6 +113,9 @@ class Broker {
         size_t limit;
         bool associated = false;
         Message notified = 0;
+        uint64_t context = 0;
+        bool deny_connect = false;
+        std::vector<Bytes> server_sids = {};
     };
     struct Wait {
         Call call;
@@ -115,10 +129,24 @@ class Broker {
         Message id;
         bool delivered;
         Bytes body;
+        size_t limit;
+        std::optional<uint64_t> work_ticket;
+        bool async_reply = false;
+        uint64_t message_context = 0;
+    };
+    struct ClientReply {
+        Endpoint client_port;
+        Message id;
+        Client sender;
+        uint32_t sender_tid;
+        Bytes body;
+        std::optional<uint64_t> work_ticket;
+        uint64_t message_context;
     };
     std::map<Endpoint, Port> ports_;
     std::map<std::string, Endpoint> names_;
     std::list<InFlight> pending_;
+    std::list<ClientReply> client_replies_;
     std::list<Wait> receivers_;
     std::vector<Completion> done_;
     Endpoint next_port_ = 1;
@@ -127,7 +155,7 @@ class Broker {
     Code validate(Call call, size_t capacity) const {
         if (!call.client || !call.seq || capacity > max_total) return Code::invalid;
         if (done_.size() >= max_entries) return Code::quota;
-        for (const auto& p : pending_) if (p.wait.call == call) return Code::collision;
+        for (const auto& p : pending_) if (!p.async_reply && p.wait.call == call) return Code::collision;
         for (const auto& w : receivers_) if (w.call == call) return Code::collision;
         for (const auto& d : done_) if (d.call == call) return Code::collision;
         return Code::ok;
@@ -158,19 +186,42 @@ class Broker {
                 const auto target = p->client_port ? ports_.at(p->client_port).peer : listener;
                 const auto kind = p->client_port ? Event::request : Event::connection;
                 done_.push_back({r->call, Code::ok, kind, target, p->id, p->wait.call.client,
-                    required, std::move(p->body), p->wait.call.tid});
+                    required, std::move(p->body), p->wait.call.tid, ports_.at(target).context,
+                    p->work_ticket});
                 p->delivered = true;
             }
             r = receivers_.erase(r);
         }
     }
 
-    Code submit(Wait wait, Endpoint client, Bytes bytes) {
+    void match_client(Endpoint client_port) {
+        for (auto r = receivers_.begin(); r != receivers_.end();) {
+            if (r->listener != client_port) {
+                ++r;
+                continue;
+            }
+            auto it = std::find_if(client_replies_.begin(), client_replies_.end(),
+                [client_port](const ClientReply& item) { return item.client_port == client_port; });
+            if (it == client_replies_.end()) break;
+            const size_t required = it->body.size() + header_size;
+            if (r->capacity < required) {
+                done_.push_back({r->call, Code::too_small, Event::reply, client_port, 0, 0, required, {}});
+            } else {
+                done_.push_back({r->call, Code::ok, Event::reply, client_port, it->id, it->sender,
+                    required, std::move(it->body), it->sender_tid, it->message_context, it->work_ticket});
+                client_replies_.erase(it);
+            }
+            r = receivers_.erase(r);
+        }
+    }
+
+    Code submit(Wait wait, Endpoint client, Bytes bytes, size_t limit, std::optional<uint64_t> ticket) {
         auto code = validate(wait.call, wait.capacity);
         if (code != Code::ok) return code;
-        if (bytes.size() > ports_.at(wait.listener).limit - header_size) return Code::too_large;
+        if (limit < header_size || limit > max_total) return Code::invalid;
+        if (bytes.size() > limit - header_size) return Code::too_large;
         if (!next_message_ || pending_.size() >= max_entries) return Code::quota;
-        pending_.push_back({wait, client, next_message_++, false, std::move(bytes)});
+        pending_.push_back({wait, client, next_message_++, false, std::move(bytes), limit, ticket});
         match(wait.listener);
         return Code::pending;
     }
@@ -185,8 +236,10 @@ class Broker {
     void abort_if(Code reason, P cancel, W wake) {
         pending_.remove_if([&](const InFlight& p) {
             if (!cancel(p)) return false;
-            done_.push_back({p.wait.call, reason, p.client_port ? Event::reply : Event::accepted,
-                p.client_port, p.id, 0, 0, {}});
+            if (!p.async_reply) {
+                done_.push_back({p.wait.call, reason, p.client_port ? Event::reply : Event::accepted,
+                    p.client_port, p.id, 0, 0, {}});
+            }
             return true;
         });
         receivers_.remove_if([&](const Wait& w) {
@@ -197,30 +250,49 @@ class Broker {
     }
 
 public:
-    Code create(Client owner, const std::string& name, size_t limit, Endpoint& out) {
+    Code create(Client owner, const std::string& name, size_t limit, Endpoint& out, bool deny_connect,
+        std::vector<Bytes> server_sids = {}) {
         if (!owner || name.empty() || name.size() > 255 || name.find(char(0)) != std::string::npos ||
             limit < header_size || limit > max_total) return Code::invalid;
         if (names_.contains(name)) return Code::collision;
         if (ports_.size() >= max_entries || !next_port_) return Code::quota;
         const auto id = next_port_++;
-        ports_.emplace(id, Port{Role::listener, owner, id, 0, limit});
+        Port listener{Role::listener, owner, id, 0, limit};
+        listener.deny_connect = deny_connect;
+        listener.server_sids = std::move(server_sids);
+        ports_.emplace(id, std::move(listener));
         names_.emplace(name, id);
         out = id;
         return Code::ok;
     }
 
-    Code connect(Call call, const std::string& name, Bytes data, size_t cap, Deadline due) {
+    Code connect(Call call, const std::string& name, Bytes data, size_t cap, Deadline due,
+        size_t limit, bool deny_connect, std::span<const uint8_t> required_sid = {}) {
         auto n = names_.find(name);
         if (n == names_.end()) return Code::missing;
-        return submit({call, n->second, cap, due}, 0, std::move(data));
+        const auto& listener = ports_.at(n->second);
+        if (deny_connect || listener.deny_connect) return Code::denied;
+        if (!required_sid.empty()) {
+            bool matched = false;
+            for (const auto& s : listener.server_sids) {
+                if (s.size() == required_sid.size() &&
+                    std::equal(s.begin(), s.end(), required_sid.begin())) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return Code::denied;
+        }
+        return submit({call, n->second, cap, due}, 0, std::move(data), std::min(limit, listener.limit), std::nullopt);
     }
 
-    Code associate(Client owner, Endpoint listener) {
-        auto code = check(owner, listener, Role::listener);
-        if (code != Code::ok) return code;
-        auto& port = ports_.at(listener);
-        if (port.associated) return Code::invalid;
-        port.associated = true;
+    Code associate(Client owner, Endpoint target) {
+        auto it = ports_.find(target);
+        if (it == ports_.end()) return Code::missing;
+        if (it->second.owner != owner) return Code::denied;
+        if (it->second.role != Role::listener && it->second.role != Role::client) return Code::invalid;
+        if (it->second.associated) return Code::invalid;
+        it->second.associated = true;
         return Code::ok;
     }
 
@@ -233,27 +305,39 @@ public:
             result.push_back({port.owner, p.wait.listener, p.id});
             port.notified = p.id;
         }
+        for (const auto& r : client_replies_) {
+            auto it = ports_.find(r.client_port);
+            if (it == ports_.end()) continue;
+            auto& port = it->second;
+            if (!port.associated || r.id <= port.notified) continue;
+            result.push_back({port.owner, r.client_port, r.id});
+            port.notified = r.id;
+        }
         return result;
     }
 
-    Code receive(Call call, Endpoint listener, size_t cap, Deadline due) {
-        auto code = check(call.client, listener, Role::listener);
-        if (code != Code::ok) return code;
-        code = validate(call, cap);
+    Code receive(Call call, Endpoint target, size_t cap, Deadline due) {
+        auto it = ports_.find(target);
+        if (it == ports_.end()) return Code::missing;
+        if (it->second.owner != call.client) return Code::denied;
+        if (it->second.role != Role::listener && it->second.role != Role::client) return Code::invalid;
+        auto code = validate(call, cap);
         if (code != Code::ok) return code;
         if (receivers_.size() >= max_entries) return Code::quota;
-        receivers_.push_back({call, listener, cap, due});
-        match(listener);
+        receivers_.push_back({call, target, cap, due});
+        if (it->second.role == Role::listener) match(target);
+        else match_client(target);
         return Code::pending;
     }
 
     Code accept(Client owner, Endpoint listener, Message id, bool allow, Bytes body, Endpoint& out,
-        uint32_t tid = 0) {
+        uint32_t tid, size_t port_limit, uint64_t context) {
         auto code = check(owner, listener, Role::listener);
         if (code != Code::ok) return code;
         auto p = lookup(id);
         if (p == pending_.end() || p->client_port || p->wait.listener != listener) return Code::stale;
-        const auto limit = ports_.at(listener).limit;
+        const auto limit = std::min(port_limit, p->limit);
+        if (limit < header_size) return Code::invalid;
         if (body.size() > limit - header_size) return Code::too_large;
         const auto call = p->wait.call;
         if (!allow) {
@@ -270,6 +354,7 @@ public:
             const Endpoint server = next_port_++;
             ports_.emplace(client, Port{Role::client, call.client, listener, server, limit});
             ports_.emplace(server, Port{Role::server, owner, listener, client, limit});
+            ports_.at(server).context = context;
             done_.push_back({call, Code::ok, Event::accepted, client, id, owner, needed, std::move(body), tid});
             out = server;
         }
@@ -277,24 +362,54 @@ public:
         return Code::ok;
     }
 
-    Code request(Call call, Endpoint port, Bytes body, size_t cap, Deadline due) {
+    Code request(Call call, Endpoint port, Bytes body, size_t cap, Deadline due, std::optional<uint64_t> ticket) {
         auto code = check(call.client, port, Role::client);
         if (code != Code::ok) return code;
-        return submit({call, ports_.at(port).listener, cap, due}, port, std::move(body));
+        const auto& client = ports_.at(port);
+        return submit({call, client.listener, cap, due}, port, std::move(body), client.limit, ticket);
     }
 
-    Code reply(Client owner, Endpoint server, Message id, Bytes body, uint32_t tid = 0) {
-        auto code = check(owner, server, Role::server);
+    Code request_async(Client owner, Endpoint port, uint32_t tid, Bytes body,
+        std::optional<uint64_t> ticket, uint64_t message_context, Endpoint& out_id) {
+        auto code = check(owner, port, Role::client);
         if (code != Code::ok) return code;
+        const auto& client = ports_.at(port);
+        if (client.limit < header_size || client.limit > max_total) return Code::invalid;
+        if (body.size() > client.limit - header_size) return Code::too_large;
+        if (!next_message_ || pending_.size() >= max_entries) return Code::quota;
+        const Message id = next_message_++;
+        pending_.push_back({{Call{owner, 0, tid}, client.listener, 0, UINT64_MAX},
+            port, id, false, std::move(body), client.limit, ticket, true, message_context});
+        match(client.listener);
+        out_id = id;
+        return Code::ok;
+    }
+
+    Code reply(Client owner, Endpoint server, Message id, Bytes body, uint32_t tid, std::optional<uint64_t> ticket) {
+        auto port = ports_.find(server);
+        if (port == ports_.end()) return Code::missing;
+        if (port->second.owner != owner) return Code::denied;
+        if (port->second.role == Role::client) return Code::invalid;
         auto p = lookup(id);
-        const auto& port = ports_.at(server);
-        if (p == pending_.end() || p->client_port != port.peer) return Code::stale;
-        if (body.size() > port.limit - header_size) return Code::too_large;
+        if (p == pending_.end() || !p->client_port) return Code::stale;
+        // A listener can answer any delivered request on its own connections.
+        if (port->second.role == Role::listener ? p->wait.listener != server : p->client_port != port->second.peer)
+            return Code::stale;
+        if (body.size() > p->limit - header_size) return Code::too_large;
+        if (p->async_reply) {
+            const Endpoint client_port = p->client_port;
+            client_replies_.push_back({client_port, id, owner, tid, std::move(body), ticket,
+                p->message_context});
+            pending_.erase(p);
+            match_client(client_port);
+            return Code::ok;
+        }
         const size_t needed = header_size + body.size();
         if (needed > p->wait.capacity) {
-            done_.push_back({p->wait.call, Code::too_small, Event::reply, port.peer, id, owner, needed, {}});
+            done_.push_back({p->wait.call, Code::too_small, Event::reply, p->client_port, id, owner, needed, {}});
         } else {
-            done_.push_back({p->wait.call, Code::ok, Event::reply, port.peer, id, owner, needed, std::move(body), tid});
+            done_.push_back({p->wait.call, Code::ok, Event::reply, p->client_port, id, owner,
+                needed, std::move(body), tid, 0, ticket});
         }
         pending_.erase(p);
         return Code::ok;
@@ -319,14 +434,25 @@ public:
         if (it->second.owner != owner) return Code::denied;
         const auto port = it->second;
         if (port.role == Role::listener) {
+            std::vector<Endpoint> clients;
+            for (const auto& [ep, info] : ports_) {
+                if (info.listener == id && info.role == Role::client) clients.push_back(ep);
+            }
             abort_if(Code::closed, [id](const InFlight& p) { return p.wait.listener == id; },
-                [id](const Wait& w) { return w.listener == id; });
+                [id, &clients](const Wait& w) {
+                    return w.listener == id ||
+                        std::find(clients.begin(), clients.end(), w.listener) != clients.end();
+                });
+            client_replies_.remove_if([&clients](const ClientReply& r) {
+                return std::find(clients.begin(), clients.end(), r.client_port) != clients.end();
+            });
             std::erase_if(names_, [id](const auto& n) { return n.second == id; });
             std::erase_if(ports_, [id](const auto& p) { return p.second.listener == id; });
         } else {
             const auto client = port.role == Role::client ? id : port.peer;
             abort_if(Code::closed, [client](const InFlight& p) { return p.client_port == client; },
-                [](const Wait&) { return false; });
+                [client](const Wait& w) { return w.listener == client; });
+            client_replies_.remove_if([client](const ClientReply& r) { return r.client_port == client; });
             ports_.erase(port.peer);
             ports_.erase(id);
         }

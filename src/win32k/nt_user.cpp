@@ -4129,7 +4129,7 @@ REGISTER_NT_SYSCALL(NtUserValidateTimerCallback, 0x1014, sys_NtUserValidateTimer
 REGISTER_NT_SYSCALL(NtUserTranslateAccelerator, 0x100F, sys_NtUserTranslateAccelerator);
 REGISTER_NT_SYSCALL(NtUserSelectPalette, 0x101B, sys_NtUserSelectPalette);
 REGISTER_NT_SYSCALL(NtUserGetUpdateRect, 0x104B, sys_NtUserGetUpdateRect);
-REGISTER_NT_SYSCALL(NtUserValidateRect, 0x10CA, sys_NtUserValidateRect);
+REGISTER_NT_SYSCALL(NtUserValidateRect, 0xFFFF, sys_NtUserValidateRect);
 REGISTER_NT_SYSCALL(NtUserEndDeferWindowPosEx, 0x1023, sys_NtUserEndDeferWindowPosEx);
 REGISTER_NT_SYSCALL(NtUserGetKeyboardLayoutList, 0x1053, sys_NtUserGetKeyboardLayoutList);
 REGISTER_NT_SYSCALL(NtUserGetDoubleClickTime, 0x10A8, sys_NtUserGetDoubleClickTime);

@@ -1,10 +1,12 @@
 #include "ntkernel/object.hpp"
 #include "ntkernel/regf.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/token.hpp"
 #include "ntkernel/vm.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 namespace ntkernel {
 namespace {
@@ -33,8 +35,9 @@ static_assert(sizeof(Delivery) == 48);
 
 uint64_t last_id = 0;
 uint64_t next_order = 0;
-bool published = false;
+uint64_t next_temp_tag = 1;
 std::unordered_map<uint64_t, State> states;
+std::unordered_map<uint64_t, ULONG> created_names;
 
 template<class T> T read(const void* p) {
     T value;
@@ -43,6 +46,14 @@ template<class T> T read(const void* p) {
 }
 
 NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum) {
+    {
+        std::lock_guard lock(wnf_mutex);
+        auto it = created_names.find(name);
+        if (it != created_names.end()) {
+            maximum = it->second;
+            return STATUS_SUCCESS;
+        }
+    }
     // Nonpersistent well-known names
     constexpr uint64_t key = 0x41C64E6DA3BC0074ULL;
     const auto decoded = name ^ key;
@@ -63,8 +74,6 @@ NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum) {
     if (!reg.open_key(0, 0, path, hive, cell)) return STATUS_NOT_SUPPORTED;
     if (!reg.query_value(hive, cell, field, value)) return STATUS_OBJECT_NAME_NOT_FOUND;
 
-    // Public allow ACEs only
-    constexpr uint8_t world[] = {1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
     const auto* sd = value.data.data();
     const auto size = value.data.size();
     if (value.type != 3 || size < 32 || read<ULONG>(sd) != 0x80040001 ||
@@ -82,7 +91,7 @@ NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum) {
         if (read<USHORT>(ace) || ace[8] != 1 || ace[9] > 15 ||
             length != 16 + 4 * ace[9] || length > end - pos)
             return STATUS_NOT_SUPPORTED;
-        if (length == 8 + sizeof(world) && !std::memcmp(ace + 8, world, sizeof(world)))
+        if (caller_has_sid(ace + 8))
             granted |= read<ULONG>(ace + 4);
         pos += length;
     }
@@ -189,37 +198,38 @@ NTSTATUS sys_NtQueryWnfStateNameInformation(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
-    std::lock_guard lock(wnf_mutex);
-    if (!published) return STATUS_OBJECT_NAME_NOT_FOUND;
     uint64_t name;
     if (auto error = input_name(tf, name)) return error;
-    auto it = states.find(name);
-    if (it == states.end() || !it->second.stamp) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (arg_at(tf, 1) || arg_at(tf, 2)) return STATUS_NOT_SUPPORTED;
-    const auto& state = it->second;
+    ULONG maximum;
+    if (auto error = public_access(name, 1, maximum)) return error;
     auto* stamp = reinterpret_cast<void*>(arg_at(tf, 3));
     auto* buffer = reinterpret_cast<void*>(arg_at(tf, 4));
     auto* count = reinterpret_cast<void*>(arg_at(tf, 5));
     if (!writable_user_buffer(stamp, 4) || !readable_user_buffer(count, 4) ||
         !writable_user_buffer(count, 4)) return STATUS_ACCESS_VIOLATION;
-    const auto size = static_cast<ULONG>(state.data.size());
+    // A readable well-known name exists before its first publication.
+    std::lock_guard lock(wnf_mutex);
+    auto it = states.find(name);
+    const State* state = it == states.end() ? nullptr : &it->second;
+    const ULONG size = state ? static_cast<ULONG>(state->data.size()) : 0;
+    const ULONG change = state ? state->stamp : 0;
     if (read<ULONG>(count) < size) {
         std::memcpy(count, &size, sizeof(size));
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (size && !writable_user_buffer(buffer, size)) return STATUS_ACCESS_VIOLATION;
-    if (size) std::memcpy(buffer, state.data.data(), size);
+    if (size) std::memcpy(buffer, state->data.data(), size);
     std::memcpy(count, &size, sizeof(size));
-    std::memcpy(stamp, &state.stamp, sizeof(state.stamp));
+    std::memcpy(stamp, &change, sizeof(change));
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
     uint64_t name;
     if (auto error = input_name(tf, name)) return error;
-    // No session publisher
-    if (arg_at(tf, 3) || arg_at(tf, 4) || static_cast<ULONG>(arg_at(tf, 6)) ||
-        !kernel_launch_config().session_sock.empty()) return STATUS_NOT_SUPPORTED;
+    if (arg_at(tf, 3) || arg_at(tf, 4) || static_cast<ULONG>(arg_at(tf, 6)))
+        return STATUS_NOT_SUPPORTED;
     ULONG maximum;
     if (auto error = public_access(name, 3, maximum)) return error;
     const auto size = static_cast<ULONG>(arg_at(tf, 2));
@@ -233,7 +243,6 @@ NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
         state.data.resize(size);
         if (size) std::memcpy(state.data.data(), buffer, size);
         if (++state.stamp == 0) ++state.stamp;
-        published = true;
         if (state.active) {
             ready(state);
             if (!state.delivered) event = wnf_event;
@@ -249,7 +258,16 @@ NTSTATUS sys_NtDeleteWnfStateData(TrapFrame& tf) {
     if (arg_at(tf, 1)) return STATUS_NOT_SUPPORTED;
     ULONG maximum;
     if (auto error = public_access(name, 2, maximum)) return error;
-    return STATUS_NOT_SUPPORTED;
+    std::lock_guard lock(wnf_mutex);
+    auto it = states.find(name);
+    if (it != states.end()) {
+        it->second.data.clear();
+        it->second.stamp = 0;
+        it->second.ready = 0;
+        it->second.delivered = false;
+        if (!it->second.id) states.erase(it);
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtGetCompleteWnfStateSubscription(TrapFrame& tf) {
@@ -300,7 +318,50 @@ NTSTATUS sys_NtGetCompleteWnfStateSubscription(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtCreateWnfStateName(TrapFrame& tf) {
+    auto* out = reinterpret_cast<void*>(arg_at(tf, 0));
+    const auto lifetime = static_cast<ULONG>(arg_at(tf, 1));
+    const auto scope = static_cast<ULONG>(arg_at(tf, 2));
+    const bool persist = static_cast<BOOLEAN>(arg_at(tf, 3)) != 0;
+    const auto* type_id = reinterpret_cast<const void*>(arg_at(tf, 4));
+    const auto max_size = static_cast<ULONG>(arg_at(tf, 5));
+    const auto* sd = reinterpret_cast<const void*>(arg_at(tf, 6));
+    if (!out || !writable_user_buffer(out, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
+    if (lifetime < 1 || lifetime > 3 || scope > 5) return STATUS_INVALID_PARAMETER;
+    if (persist && lifetime == 3) return STATUS_INVALID_PARAMETER;
+    if (type_id && !readable_user_buffer(type_id, 16)) return STATUS_ACCESS_VIOLATION;
+    if (!max_size || max_size > 4096) return STATUS_INVALID_PARAMETER;
+    if (!sd) return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(sd, 20)) return STATUS_ACCESS_VIOLATION;
+
+    constexpr uint64_t key = 0x41C64E6DA3BC0074ULL;
+    uint64_t name = 0;
+    {
+        std::lock_guard lock(wnf_mutex);
+        const uint64_t tag = next_temp_tag++;
+        const uint64_t decoded = 1ULL | (uint64_t{lifetime} << 4) |
+            (uint64_t{scope} << 6) | (uint64_t{persist ? 1u : 0u} << 10) | (tag << 11);
+        name = decoded ^ key;
+        created_names[name] = max_size;
+    }
+    std::memcpy(out, &name, sizeof(name));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtDeleteWnfStateName(TrapFrame& tf) {
+    uint64_t name;
+    if (auto error = input_name(tf, name)) return error;
+    std::lock_guard lock(wnf_mutex);
+    auto it = created_names.find(name);
+    if (it == created_names.end()) return STATUS_OBJECT_NAME_NOT_FOUND;
+    created_names.erase(it);
+    states.erase(name);
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtCreateWnfStateName, 0x00D4, sys_NtCreateWnfStateName);
 REGISTER_NT_SYSCALL(NtDeleteWnfStateData, 0x00E0, sys_NtDeleteWnfStateData);
+REGISTER_NT_SYSCALL(NtDeleteWnfStateName, 0x00E1, sys_NtDeleteWnfStateName);
 REGISTER_NT_SYSCALL(NtGetCompleteWnfStateSubscription, 0x00FA, sys_NtGetCompleteWnfStateSubscription);
 REGISTER_NT_SYSCALL(NtQueryWnfStateData, 0x0170, sys_NtQueryWnfStateData);
 REGISTER_NT_SYSCALL(NtQueryWnfStateNameInformation, 0x0171, sys_NtQueryWnfStateNameInformation);
@@ -311,4 +372,14 @@ REGISTER_NT_SYSCALL(NtUpdateWnfStateData, 0x01E1, sys_NtUpdateWnfStateData);
 }
 
 void link_syscalls_wnf() {}
+
+uint64_t create_kernel_temp_wnf_state() {
+    constexpr uint64_t key = 0x41C64E6DA3BC0074ULL;
+    std::lock_guard lock(wnf_mutex);
+    const uint64_t tag = next_temp_tag++;
+    const uint64_t decoded = 1ULL | (3ULL << 4) | (tag << 11);
+    const uint64_t name = decoded ^ key;
+    created_names[name] = 4096;
+    return name;
+}
 }

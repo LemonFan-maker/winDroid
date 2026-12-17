@@ -2,6 +2,7 @@
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/vm.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
@@ -95,6 +96,15 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
+    if (info_cls == 0x23) {
+        if (ret_len) *ret_len = 2;
+        if (buf_len < 2) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !writable_user_buffer(buf, 2)) return STATUS_ACCESS_VIOLATION;
+        buf[0] = 0;
+        buf[1] = 1;
+        return STATUS_SUCCESS;
+    }
+
     if (info_cls == 0x32) {
         if (ret_len) *ret_len = 8;
         if (!buf || buf_len < 8) return STATUS_INFO_LENGTH_MISMATCH;
@@ -125,11 +135,62 @@ NTSTATUS sys_NtQuerySystemInformation(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
+    if (info_cls == 0x86) { // SystemPolicyInformation
+        struct SYSTEM_POLICY_INFORMATION {
+            void* input_data;
+            void* output_data;
+            ULONG input_data_size;
+            ULONG output_data_size;
+            ULONG version;
+            ULONG reserved;
+        };
+        static_assert(sizeof(SYSTEM_POLICY_INFORMATION) == 0x20);
+        constexpr ULONG required = sizeof(ULONG);
+        if (ret_len) *ret_len = sizeof(SYSTEM_POLICY_INFORMATION);
+        if (!buf || buf_len < sizeof(SYSTEM_POLICY_INFORMATION))
+            return STATUS_INFO_LENGTH_MISMATCH;
+        if (!writable_user_buffer(buf, sizeof(SYSTEM_POLICY_INFORMATION)))
+            return STATUS_ACCESS_VIOLATION;
+        auto* policy = reinterpret_cast<SYSTEM_POLICY_INFORMATION*>(buf);
+        if (policy->input_data_size && (!policy->input_data ||
+            !readable_user_buffer(policy->input_data, policy->input_data_size)))
+            return STATUS_ACCESS_VIOLATION;
+        if (policy->output_data_size < required) {
+            policy->output_data_size = required;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (!policy->output_data || !writable_user_buffer(policy->output_data, required))
+            return STATUS_ACCESS_VIOLATION;
+        const ULONG policy_state = 0;
+        std::memcpy(policy->output_data, &policy_state, sizeof(policy_state));
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 0xA4) { // SystemCodeIntegrityPolicyInformation
+        if (ret_len) *ret_len = 32;
+        if (buf_len < 32) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !writable_user_buffer(buf, 32)) return STATUS_ACCESS_VIOLATION;
+        std::memset(buf, 0, 32);
+        return STATUS_SUCCESS;
+    }
+
     if (info_cls == 0xC5) {
         return STATUS_NOT_IMPLEMENTED;
     }
 
     return STATUS_INVALID_INFO_CLASS;
+}
+
+NTSTATUS sys_NtAllocateLocallyUniqueId(TrapFrame& tf) {
+    auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 0));
+    if (!out || !writable_user_buffer(out, 8)) return STATUS_ACCESS_VIOLATION;
+    static std::atomic<uint64_t> next{1};
+    const uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
+    const struct {
+        ULONG low;
+        LONG high;
+    } luid{static_cast<ULONG>(id), static_cast<LONG>(id >> 32)};
+    std::memcpy(out, &luid, sizeof(luid));
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtTraceEvent(TrapFrame& /*tf*/) {
@@ -246,6 +307,28 @@ NTSTATUS sys_NtQuerySystemInformationEx(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
+    if (info_cls == 0xB5 || info_cls == 0xE6) { // SystemSupportedProcessorArchitectures(2)
+        if (!in_b || in_len != sizeof(HANDLE)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!readable_user_buffer(in_b, sizeof(HANDLE))) return STATUS_ACCESS_VIOLATION;
+        HANDLE proc_h = 0;
+        std::memcpy(&proc_h, in_b, sizeof(proc_h));
+        if (proc_h != 0 && proc_h != NT_CURRENT_PROCESS) {
+            auto pobj = ObjectManager::instance().get(proc_h);
+            if (!pobj) return STATUS_INVALID_HANDLE;
+            if (pobj->type != NtObjectType::Process) return static_cast<NTSTATUS>(0xC0000024u);
+        }
+        const ULONG flags = (1u << 16) | (1u << 17) | (1u << 18) | (proc_h ? (1u << 19) : 0u);
+        const ULONG entries[2] = {0xAA64u | flags, 0u};
+        if (ret_len) {
+            if (!writable_user_buffer(ret_len, sizeof(*ret_len))) return STATUS_ACCESS_VIOLATION;
+            *ret_len = sizeof(entries);
+        }
+        if (!out_b || out_len < sizeof(entries)) return STATUS_BUFFER_TOO_SMALL;
+        if (!writable_user_buffer(out_b, sizeof(entries))) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(out_b, entries, sizeof(entries));
+        return STATUS_SUCCESS;
+    }
+
     if (info_cls == 0xD2) {
         if (!in_b || in_len < 8 || !out_b || out_len < 24) {
             if (ret_len) *ret_len = 24;
@@ -352,6 +435,7 @@ NTSTATUS sys_NtQueryLicenseValue(TrapFrame& tf) {
 }
 
 REGISTER_NT_SYSCALL(NtQuerySystemInformation, 0x0036, sys_NtQuerySystemInformation);
+REGISTER_NT_SYSCALL(NtAllocateLocallyUniqueId, 0x0073, sys_NtAllocateLocallyUniqueId);
 
 NTSTATUS sys_NtTestAlert(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 NTSTATUS sys_NtQueryDebugFilterState(TrapFrame& /*tf*/) { return 0; /*FALSE*/ }
@@ -425,8 +509,32 @@ NTSTATUS sys_NtFindAtom(TrapFrame& tf) {
 
 NTSTATUS sys_NtPowerInformation(TrapFrame& tf) {
     ULONG level = static_cast<ULONG>(arg_at(tf, 0));
+    const auto* in = reinterpret_cast<const uint8_t*>(arg_at(tf, 1));
+    ULONG in_len = static_cast<ULONG>(arg_at(tf, 2));
     auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
     ULONG out_len = static_cast<ULONG>(arg_at(tf, 4));
+    if (level == 58) { // PowerSettingNotificationName
+        if (!in || in_len < 16 || !out || out_len < sizeof(uint64_t))
+            return STATUS_INVALID_PARAMETER;
+        if (!readable_user_buffer(in, 16) || !writable_user_buffer(out, sizeof(uint64_t)))
+            return STATUS_ACCESS_VIOLATION;
+        std::string guid_key(reinterpret_cast<const char*>(in), 16);
+        static std::mutex s_power_wnf_mu;
+        static std::unordered_map<std::string, uint64_t> s_power_wnf_names;
+        uint64_t wnf_name = 0;
+        {
+            std::lock_guard lk(s_power_wnf_mu);
+            auto it = s_power_wnf_names.find(guid_key);
+            if (it == s_power_wnf_names.end()) {
+                wnf_name = create_kernel_temp_wnf_state();
+                s_power_wnf_names.emplace(std::move(guid_key), wnf_name);
+            } else {
+                wnf_name = it->second;
+            }
+        }
+        std::memcpy(out, &wnf_name, sizeof(wnf_name));
+        return STATUS_SUCCESS;
+    }
     if (out && out_len > 0) std::memset(out, 0, out_len);
     if (level == 4 && out && out_len >= 76) {
         out[0] = 1; // PowerButtonPresent
@@ -451,7 +559,7 @@ REGISTER_NT_SYSCALL(NtAddAtomEx, 0x0069, sys_NtAddAtomEx);
 REGISTER_NT_SYSCALL(NtDeleteAtom, 0x00D8, sys_NtDeleteAtom);
 REGISTER_NT_SYSCALL(NtFindAtom, 0x00E6, sys_NtFindAtom);
 REGISTER_NT_SYSCALL(NtTraceControl, 0x01D6, sys_NtTraceControl);
-REGISTER_NT_SYSCALL(NtTestAlert, 0x01D3, sys_NtTestAlert);
+REGISTER_NT_SYSCALL(NtTestAlert, 0xFFFF, sys_NtTestAlert);
 REGISTER_NT_SYSCALL(NtQueryDebugFilterState, 0x014C, sys_NtQueryDebugFilterState);
 REGISTER_NT_SYSCALL(NtSetSystemInformation, 0x01BC, sys_NtSetSystemInformation);
 REGISTER_NT_SYSCALL(NtApphelpCacheControl, 0x004C, sys_NtApphelpCacheControl);
@@ -461,7 +569,7 @@ REGISTER_NT_SYSCALL(NtGetMUIRegistryInfo, 0x00FF, sys_NtGetMUIRegistryInfo);
 REGISTER_NT_SYSCALL(NtGetNlsSectionPtr, 0x0102, sys_NtGetNlsSectionPtr);
 REGISTER_NT_SYSCALL(NtInitializeNlsFiles, 0x0108, sys_NtInitializeNlsFiles);
 REGISTER_NT_SYSCALL(NtIsUILanguageComitted, 0x010C, sys_NtIsUILanguageComitted);
-REGISTER_NT_SYSCALL(NtManageHotPatch, 0x011A, sys_NtManageHotPatch);
+REGISTER_NT_SYSCALL(NtManageHotPatch, 0xFFFF, sys_NtManageHotPatch);
 REGISTER_NT_SYSCALL(NtQueryInstallUILanguage, 0x015C, sys_NtQueryInstallUILanguage);
 REGISTER_NT_SYSCALL(NtQueryLicenseValue, 0x0160, sys_NtQueryLicenseValue);
 REGISTER_NT_SYSCALL(NtQuerySystemInformationEx, 0x016E, sys_NtQuerySystemInformationEx);

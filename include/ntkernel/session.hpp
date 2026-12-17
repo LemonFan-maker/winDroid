@@ -22,6 +22,7 @@ namespace ntkernel {
 struct TrapFrame;
 struct NtObject;
 void dispatch_session_waits();
+NTSTATUS alpc_deferred_send(HANDLE port, ULONG flags, const void* message);
 enum class WindowAction : int32_t { Activate, Minimize, Maximize, Restore, Resize, Close, Normal };
 
 enum class SessionOp : uint32_t {
@@ -56,6 +57,8 @@ enum class SessionOp : uint32_t {
     SyncArmWait = 29,
     SyncCancelWait = 30,
     SyncCloseMutant = 31,
+    VmOp = 32,
+    VmReply = 33,
     Reply = 50,
     EvPostMsg = 100,
     EvInput = 101,
@@ -64,6 +67,7 @@ enum class SessionOp : uint32_t {
     EvSendMsg = 104,
     EvAlpcReady = 105,
     EvWaitReady = 106,
+    EvVmOp = 107,
 };
 
 enum class EventOp : uint64_t { Query, Set, Reset, Wait, Close };
@@ -200,6 +204,19 @@ public:
         uint64_t& info, alpc::Bytes& output, uint64_t generation);
     NTSTATUS alpc_associate(uint64_t endpoint, uint64_t generation,
         std::shared_ptr<NtObject> queue, uint64_t key);
+    NTSTATUS remote_vm_alloc(uint32_t target_pid, uint64_t& base, size_t& size,
+        ULONG alloc_type, ULONG protect);
+    NTSTATUS remote_vm_free(uint32_t target_pid, uint64_t& base, size_t& size, ULONG free_type);
+    NTSTATUS remote_vm_protect(uint32_t target_pid, uint64_t& base, size_t& size,
+        ULONG new_prot, ULONG& old_prot);
+    NTSTATUS remote_vm_read(uint32_t target_pid, uint64_t addr, void* buf, size_t len,
+        size_t& out_read);
+    NTSTATUS remote_vm_write(uint32_t target_pid, uint64_t addr, const void* buf, size_t len,
+        size_t& out_written);
+    NTSTATUS remote_dup_token(uint32_t target_pid, const std::vector<uint8_t>& blob,
+        ULONG granted_access, HANDLE& out_handle);
+    NTSTATUS remote_query_token(uint32_t target_pid, uint32_t target_tid,
+        std::vector<uint8_t>& out_blob);
     void pump_once(TrapFrame& tf, int timeout_ms);
 
 private:
@@ -248,6 +265,7 @@ private:
     std::deque<uint64_t> alpc_ready_;
     std::unordered_set<uint64_t> wait_tokens_;
     std::vector<std::pair<uint64_t, bool>> wait_ready_;
+    std::deque<std::pair<SessionMsgHdr, std::vector<uint8_t>>> vm_requests_;
     std::condition_variable_any alpc_cv_;
     std::jthread alpc_thread_;
     int alpc_wake_ = -1;
@@ -380,6 +398,7 @@ private:
     std::unordered_map<std::string, int> launched_;
     uint32_t next_client_id_ = 1;
     uint32_t next_send_req_id_ = 1;
+    uint32_t next_vm_req_id_ = 1;
     uint64_t focused_hwnd_ = 0;
     uint32_t fb_w_ = 1280;
     uint32_t fb_h_ = 720;
@@ -398,6 +417,7 @@ private:
     std::vector<uint64_t> z_order_;
     std::unordered_map<uint32_t, std::vector<uint8_t>> clipboard_;
     std::unordered_map<uint32_t, PendingSend> pending_sends_;
+    std::unordered_map<uint32_t, PendingSend> pending_vm_;
     alpc::Broker alpc_;
     uint64_t next_sync_id_ = 1;
     std::unordered_map<uint64_t, SharedSyncObj> sync_objs_;

@@ -57,5 +57,7 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     const std::string& win_image_path,
     const std::string& win_cmd_line,
     const std::string& sandbox_root,
-    std::string& err);
+    std::string& err,
+    const std::string& win_cwd = {},
+    const std::vector<uint8_t>& custom_env = {});
 }

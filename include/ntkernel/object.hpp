@@ -37,6 +37,7 @@ enum class NtObjectType {
     AlpcPort,
     ReserveObject,
     CmApi,
+    Pipe,
 };
 
 struct NtObject;
@@ -93,11 +94,21 @@ struct NtObject {
     size_t dir_index = 0;
     bool dir_initialized = false;
     int child_pid = -1;
+    uint64_t sender_pid = 0;
     NTSTATUS child_exit_status = STATUS_PENDING;
     bool child_exited = false;
     bool child_started = false;
+    int child_resume_fd = -1;
+    int child_state_fd = -1;
+    int child_ctrl_fd = -1;
+    std::mutex child_ctrl_mu;
+    uint64_t child_peb_va = 0;
+    uint64_t child_params_va = 0;
     std::string child_host_exe;
     std::string child_cmdline;
+    std::string child_cwd;
+    std::vector<uint8_t> child_env;
+    std::vector<uint8_t> child_token_blob;
     std::shared_ptr<NtObject> owner_process;
     bool thread_is_local = false;
     bool thread_owns_mem = false;
@@ -135,6 +146,7 @@ struct NtObject {
     std::chrono::nanoseconds timer_period{};
     std::chrono::steady_clock::time_point timer_deadline{};
     bool close_fd_on_destroy = true;
+    std::vector<uint8_t> security_descriptor;
 
     virtual void on_last_handle() {}
     virtual ~NtObject();
@@ -153,6 +165,9 @@ void on_guest_thread_started();
 void on_guest_thread_exited();
 uint32_t spawned_guest_thread_count();
 uint32_t active_guest_thread_count();
+uint64_t* current_thread_saved_host_sp_slot();
+bool main_thread_exited();
+void wait_for_remaining_guest_threads();
 void alert_thread_by_tid(uint32_t tid);
 
 class ObjectManager {
@@ -167,6 +182,8 @@ public:
     ULONG handle_count(const NtObject* obj);
     HANDLE duplicate(HANDLE h, ULONG mask = ~0u);
     bool close(HANDLE h);
+    bool get_handle_flags(HANDLE h, bool& inherit, bool& protect_from_close);
+    bool set_handle_flags(HANDLE h, bool inherit, bool protect_from_close);
     std::shared_ptr<NtObject> completion_consumer(const NtObject* queue);
 
     struct DirectoryEntry {
@@ -180,6 +197,7 @@ public:
     std::vector<DirectoryEntry> list_directory(const std::string& dir_path);
     static bool equal_name_ci(std::string_view a, std::string_view b);
     static std::string normalize_obj_name(const std::string& raw);
+    static const char* type_name(NtObjectType type);
 
 private:
     ObjectManager() = default;
@@ -189,9 +207,12 @@ private:
     struct HandleEntry {
         std::shared_ptr<NtObject> object;
         ULONG access;
+        bool inherit = false;
+        bool protect_from_close = false;
     };
     std::unordered_map<HANDLE, HandleEntry> table_;
     std::unordered_map<std::string, std::weak_ptr<NtObject>> named_objects_;
+    std::vector<std::shared_ptr<NtObject>> kernel_objects_;
 };
 
 class NtVfs {

@@ -5,14 +5,18 @@
 #include "ntkernel/remote_display.hpp"
 #include "ntkernel/session.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/token.hpp"
 #include "ntkernel/trap.hpp"
+#include "ntkernel/vm.hpp"
 #include "ntkernel/win32k.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -76,6 +80,10 @@ int main(int argc, char** argv) {
     int win_off_x = 0;
     int win_off_y = 0;
     int headless_frames = 4;
+    int child_state_fd = -1;
+    int child_ready_fd = -1;
+    int child_go_fd = -1;
+    int child_ctrl_fd = -1;
     std::vector<std::pair<std::string, std::string>> extra_hives;
     TrapMode trap_mode = TrapMode::Auto;
     bool trace = false;
@@ -107,6 +115,14 @@ int main(int argc, char** argv) {
             ntdll_path = argv[++i];
         } else if (arg == "--cmdline" && i + 1 < argc) {
             explicit_cmdline = argv[++i];
+        } else if (arg == "--child-state-fd" && i + 1 < argc) {
+            child_state_fd = std::atoi(argv[++i]);
+        } else if (arg == "--child-ready-fd" && i + 1 < argc) {
+            child_ready_fd = std::atoi(argv[++i]);
+        } else if (arg == "--child-go-fd" && i + 1 < argc) {
+            child_go_fd = std::atoi(argv[++i]);
+        } else if (arg == "--child-ctrl-fd" && i + 1 < argc) {
+            child_ctrl_fd = std::atoi(argv[++i]);
         } else if (arg == "--listen" && i + 1 < argc) {
             listen_spec = argv[++i];
         } else if (arg == "--server" && i + 1 < argc) {
@@ -320,8 +336,54 @@ int main(int argc, char** argv) {
             }
         }
     }
+    auto load_child_state = [](int fd, std::string* out_cwd, std::vector<uint8_t>* out_env) {
+        auto read_exact = [](int rfd, void* dst, size_t len) -> bool {
+            auto* p = static_cast<uint8_t*>(dst);
+            size_t got = 0;
+            while (got < len) {
+                ssize_t n = ::read(rfd, p + got, len - got);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (n == 0) return false;
+                got += static_cast<size_t>(n);
+            }
+            return true;
+        };
+        (void)::lseek(fd, 0, SEEK_SET);
+        ChildLaunchHeader hdr{};
+        if (!read_exact(fd, &hdr, sizeof(hdr)) || hdr.magic != kChildLaunchMagic ||
+            hdr.token_len > 65536 || hdr.cwd_len > 4096 || hdr.env_len > 65536) {
+            return;
+        }
+        if (hdr.token_len) {
+            std::vector<uint8_t> tok_blob(hdr.token_len);
+            if (read_exact(fd, tok_blob.data(), tok_blob.size())) {
+                init_process_token_from_blob(tok_blob.data(), tok_blob.size());
+            }
+        }
+        if (hdr.cwd_len && out_cwd) {
+            out_cwd->resize(hdr.cwd_len);
+            if (!read_exact(fd, out_cwd->data(), out_cwd->size())) out_cwd->clear();
+        }
+        if (hdr.env_len && out_env) {
+            out_env->resize(hdr.env_len);
+            if (!read_exact(fd, out_env->data(), out_env->size())) out_env->clear();
+        }
+    };
+    std::string child_cwd;
+    std::vector<uint8_t> child_env;
+    if (child_state_fd >= 0) {
+        load_child_state(child_state_fd, &child_cwd, &child_env);
+        if (child_go_fd < 0) {
+            ::close(child_state_fd);
+            child_state_fd = -1;
+        }
+    }
+
     std::string win_cmd = explicit_cmdline.empty() ? (win_path + extra_args) : explicit_cmdline;
-    if (!setup_guest_process_env(ctx, win_path, win_cmd, root_dir, err)) {
+    if (!setup_guest_process_env(ctx, win_path, win_cmd, root_dir, err, child_cwd, child_env)) {
         std::fprintf(stderr, "[ntkernel][ERROR] %s\n", err.c_str());
         return 1;
     }
@@ -381,11 +443,58 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(ctx.main_image.entry_point));
     }
 
+    if (child_ctrl_fd >= 0) {
+        start_child_vm_server(child_ctrl_fd);
+    }
+    if (child_ready_fd >= 0) {
+        uint64_t ready_info[2] = {
+            reinterpret_cast<uint64_t>(ctx.peb),
+            ctx.peb ? ctx.peb->ProcessParameters : 0,
+        };
+        const auto* p = reinterpret_cast<const uint8_t*>(ready_info);
+        size_t sent = 0;
+        while (sent < sizeof(ready_info)) {
+            ssize_t n = ::write(child_ready_fd, p + sent, sizeof(ready_info) - sent);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            sent += static_cast<size_t>(n);
+        }
+        ::close(child_ready_fd);
+        child_ready_fd = -1;
+    }
+    if (child_go_fd >= 0) {
+        char go = 0;
+        ssize_t n = 0;
+        do {
+            n = ::read(child_go_fd, &go, 1);
+        } while (n < 0 && errno == EINTR);
+        ::close(child_go_fd);
+        child_go_fd = -1;
+        if (n != 1 || go != 'G') {
+            stop_child_vm_server();
+            if (child_state_fd >= 0) ::close(child_state_fd);
+            std::_Exit(0);
+        }
+        if (child_state_fd >= 0) {
+            load_child_state(child_state_fd, nullptr, nullptr);
+            ::close(child_state_fd);
+            child_state_fd = -1;
+        }
+    }
+
     uint64_t ret = windroid_enter_guest(entry_pc,
         guest_sp,
         reinterpret_cast<uint64_t>(ctx.teb),
         arg0,
-        arg1);
+        arg1,
+        current_thread_saved_host_sp_slot());
+
+    if (main_thread_exited()) {
+        wait_for_remaining_guest_threads();
+    }
+    stop_child_vm_server();
 
     Win32kState::instance().present_outputs();
     std::fprintf(stderr, "[ntkernel] Guest returned normally with x0=0x%llx\n",

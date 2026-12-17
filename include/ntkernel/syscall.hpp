@@ -83,4 +83,5 @@ NTSTATUS spawn_worker_guest_thread(uint64_t start_routine, uint64_t start_param,
 std::string lookup_global_atom(uint16_t atom);
 NTSTATUS wait_for_objects_timeout_ms(ULONG count, const HANDLE* handles,
     bool wait_all, uint32_t timeout_ms);
+uint64_t create_kernel_temp_wnf_state();
 }

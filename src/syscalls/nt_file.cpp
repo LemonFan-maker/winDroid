@@ -19,6 +19,7 @@
 #include <linux/fs.h>
 #include <sys/syscall.h>
 #include <filesystem>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -38,6 +39,244 @@ inline ULONG stat_to_file_attrs(const struct stat& st) {
     return 0x00000080u;
 }
 
+constexpr NTSTATUS kStatusPipeBusy = static_cast<NTSTATUS>(0xC00000AEu);
+constexpr NTSTATUS kStatusPipeBroken = static_cast<NTSTATUS>(0xC000014Bu);
+constexpr NTSTATUS kStatusPipeConnected = static_cast<NTSTATUS>(0xC0000148u);
+constexpr NTSTATUS kStatusPipeListening = static_cast<NTSTATUS>(0xC0000149u);
+constexpr NTSTATUS kStatusCancelled = static_cast<NTSTATUS>(0xC0000120u);
+constexpr NTSTATUS kStatusInsufficientResources = static_cast<NTSTATUS>(0xC000009Au);
+constexpr NTSTATUS kStatusObjectNameInvalid = static_cast<NTSTATUS>(0xC0000033u);
+constexpr NTSTATUS kStatusFileLockConflict = static_cast<NTSTATUS>(0xC0000054u);
+constexpr NTSTATUS kStatusLockNotGranted = static_cast<NTSTATUS>(0xC0000055u);
+constexpr NTSTATUS kStatusRangeNotLocked = static_cast<NTSTATUS>(0xC000007Eu);
+
+struct PendingPipeListen {
+    PendingUserWrite iosb;
+    std::shared_ptr<NtObject> event;
+    std::shared_ptr<NtObject> queue;
+    std::weak_ptr<NtObject> server;
+    uint64_t key = 0;
+    uint64_t apc_context = 0;
+};
+
+void complete_pipe_listen(const std::shared_ptr<PendingPipeListen>& req, NTSTATUS status,
+    ULONG_PTR info = 0) {
+    if (!req) return;
+    IO_STATUS_BLOCK io{};
+    io.Status = status;
+    io.Information = info;
+    req->iosb.put(&io, sizeof(io));
+    const uint64_t teb = kernel_launch_config().main_teb_addr;
+    if (req->event) signal_local_event(req->event, teb);
+    auto server = req->server.lock();
+    {
+        std::lock_guard lock(global_sync_mutex());
+        if (req->event && req->event->pending_io) --req->event->pending_io;
+        if (req->queue && req->queue->pending_io) --req->queue->pending_io;
+        if (server) {
+            if (server->pending_io) --server->pending_io;
+            server->signaled = true;
+        }
+    }
+    notify_all_sync_waiters();
+    if (req->queue) {
+        post_io_completion(req->queue, {req->key, req->apc_context, status, info}, teb);
+    }
+}
+
+struct NamedPipeInstance {
+    std::string key;
+    uint32_t pipe_type = 0;
+    uint32_t read_mode = 0;
+    uint32_t completion_mode = 0;
+    int pending_peer_fd = -1;
+    bool connected = false;
+    std::shared_ptr<PendingPipeListen> listen;
+
+    ~NamedPipeInstance() {
+        if (pending_peer_fd >= 0) ::close(pending_peer_fd);
+    }
+};
+
+struct NamedPipeFile final : NtObject {
+    std::shared_ptr<NamedPipeInstance> pipe;
+    bool server = false;
+    uint32_t pipe_type = 0;
+    uint32_t read_mode = 0;
+    uint32_t completion_mode = 0;
+};
+
+std::mutex g_named_pipe_mutex;
+std::unordered_map<std::string, std::vector<std::weak_ptr<NamedPipeInstance>>> g_named_pipes;
+
+void pipe_on_close(NtObject* raw) {
+    auto* pf = static_cast<NamedPipeFile*>(raw);
+    if (!pf->server || !pf->pipe) return;
+    std::shared_ptr<PendingPipeListen> pending;
+    {
+        std::lock_guard lock(g_named_pipe_mutex);
+        pending = std::move(pf->pipe->listen);
+    }
+    if (pending) complete_pipe_listen(pending, kStatusCancelled);
+}
+
+enum class PipePathMatch { None, Invalid, Valid };
+
+PipePathMatch named_pipe_path(const OBJECT_ATTRIBUTES* oa, std::string name, std::string& key) {
+    if (oa && oa->RootDirectory) {
+        auto root = ObjectManager::instance().get(oa->RootDirectory);
+        if (root && root->type == NtObjectType::CmApi) return PipePathMatch::None;
+        if (root && !root->name.empty()) {
+            std::string base = root->name;
+            if (base.back() != '\\' && base.back() != '/' &&
+                !name.empty() && name.front() != '\\' && name.front() != '/') base.push_back('\\');
+            name = base + name;
+        }
+    }
+    constexpr std::string_view prefixes[] = {
+        "\\??\\pipe\\", "\\DosDevices\\pipe\\", "\\pipe\\", "\\Device\\NamedPipe\\"
+    };
+    std::string_view sv(name);
+    for (auto prefix : prefixes) {
+        if (sv.size() < prefix.size() ||
+            !ObjectManager::equal_name_ci(sv.substr(0, prefix.size()), prefix))
+            continue;
+        auto rest = sv.substr(prefix.size());
+        if (rest.empty() || rest.front() == '\\' || rest.back() == '\\')
+            return PipePathMatch::Invalid;
+        key.clear();
+        key.reserve(rest.size());
+        for (char c : rest) {
+            const auto ch = static_cast<unsigned char>(c);
+            if (ch < 0x20 || c == '/') return PipePathMatch::Invalid;
+            key.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        return PipePathMatch::Valid;
+    }
+    return PipePathMatch::None;
+}
+
+std::shared_ptr<NtObject> open_named_pipe(const std::string& nt_path, const std::string& key,
+    ULONG access, NTSTATUS& status) {
+    std::shared_ptr<PendingPipeListen> pending;
+    std::shared_ptr<NtObject> result;
+    {
+        std::lock_guard lock(g_named_pipe_mutex);
+        auto it = g_named_pipes.find(key);
+        if (it == g_named_pipes.end()) {
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
+            return nullptr;
+        }
+        bool had_instance = false;
+        for (auto& entry : it->second) {
+            auto instance = entry.lock();
+            if (!instance) continue;
+            had_instance = true;
+            if (instance->connected || instance->pending_peer_fd < 0) continue;
+            const int fd = ::dup(instance->pending_peer_fd);
+            if (fd < 0) {
+                status = kStatusInsufficientResources;
+                return nullptr;
+            }
+            ::close(instance->pending_peer_fd);
+            instance->pending_peer_fd = -1;
+            instance->connected = true;
+            pending = std::move(instance->listen);
+
+            auto obj = std::make_shared<NamedPipeFile>();
+            obj->type = NtObjectType::Pipe;
+            obj->fd = fd;
+            obj->name = nt_path;
+            obj->file_access = access;
+            obj->close_fd_on_destroy = true;
+            obj->directory_io = std::make_unique<DirectoryIo>();
+            obj->directory_io->on_close.store(pipe_on_close);
+            obj->pipe = instance;
+            obj->server = false;
+            obj->pipe_type = instance->pipe_type;
+            obj->read_mode = instance->read_mode;
+            obj->completion_mode = instance->completion_mode;
+            result = obj;
+            break;
+        }
+        if (!result) {
+            status = had_instance ? kStatusPipeBusy : STATUS_OBJECT_NAME_NOT_FOUND;
+            return nullptr;
+        }
+        status = STATUS_SUCCESS;
+    }
+    if (pending) complete_pipe_listen(pending, STATUS_SUCCESS);
+    return result;
+}
+
+// Linux merges adjacent locks on an open file description. Keep the NT
+// boundaries and keys so an unlock must match one original request.
+struct ByteLock {
+    int64_t start;
+    int64_t length;
+    ULONG key;
+    bool exclusive;
+
+    bool overlaps(int64_t offset, int64_t size) const {
+        return start < offset + size && offset < start + length;
+    }
+};
+
+struct DiskFile final : NtObject {
+    bool regular = false;
+    bool synchronous = false;
+    std::mutex mutex;
+    std::vector<ByteLock> locks;
+};
+
+NTSTATUS file_lock_error(int error) {
+    switch (error) {
+    case EACCES:
+    case EAGAIN: return kStatusLockNotGranted;
+    case EBADF: return STATUS_ACCESS_DENIED;
+    case ENOLCK: return kStatusInsufficientResources;
+    case EINVAL:
+    case ENOSYS:
+    case EOPNOTSUPP: return STATUS_NOT_SUPPORTED;
+    case EINTR: return kStatusCancelled;
+    default: return STATUS_UNSUCCESSFUL;
+    }
+}
+
+NTSTATUS complete_file_status(IO_STATUS_BLOCK* iosb, NTSTATUS status) {
+    if (iosb) {
+        IO_STATUS_BLOCK result{};
+        result.Status = status;
+        std::memcpy(iosb, &result, sizeof(result));
+    }
+    return status;
+}
+
+NTSTATUS check_io_locks(const TrapFrame& tf, DiskFile& file, const int64_t* offset,
+    ULONG size, bool write) {
+    const int64_t start = offset && *offset >= 0 ? *offset : ::lseek(file.fd, 0, SEEK_CUR);
+    if (start < 0 || start > INT64_MAX - size) return STATUS_INVALID_PARAMETER;
+    // OFD_GETLK excludes locks held by this open, including its duplicates.
+    // Shared locks prohibit even the owner from writing the locked bytes.
+    for (const auto& lock : file.locks) {
+        if (!lock.overlaps(start, size)) continue;
+        if (!lock.exclusive) {
+            if (write) return kStatusFileLockConflict;
+            continue;
+        }
+        const auto* key = reinterpret_cast<const ULONG*>(arg_at(tf, 8));
+        if (key && !readable_user_buffer(key, sizeof(*key))) return STATUS_ACCESS_VIOLATION;
+        if (lock.key != (key ? *key : 0)) return kStatusFileLockConflict;
+    }
+    struct flock probe{};
+    probe.l_type = write ? F_WRLCK : F_RDLCK;
+    probe.l_whence = SEEK_SET;
+    probe.l_start = start;
+    probe.l_len = size;
+    if (::fcntl(file.fd, F_OFD_GETLK, &probe) < 0) return file_lock_error(errno);
+    return probe.l_type == F_UNLCK ? STATUS_SUCCESS : kStatusFileLockConflict;
+}
+
 NTSTATUS sys_NtWriteFile(TrapFrame& tf) {
     HANDLE file_handle = arg_at(tf, 0);
     auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 4));
@@ -50,19 +289,30 @@ NTSTATUS sys_NtWriteFile(TrapFrame& tf) {
         return STATUS_INVALID_HANDLE;
     }
 
+    std::unique_lock<std::mutex> guard;
+    if (auto* file = dynamic_cast<DiskFile*>(obj.get()); file && file->regular && length) {
+        guard = std::unique_lock(file->mutex);
+        const auto status = check_io_locks(tf, *file, byte_offset, length, true);
+        if (status != STATUS_SUCCESS) return complete_file_status(iosb, status);
+    }
+
     ssize_t written = 0;
-    if (byte_offset && *byte_offset >= 0 && obj->type == NtObjectType::File) {
+    if (obj->type == NtObjectType::Pipe) {
+        written = ::send(obj->fd, buffer, length, MSG_NOSIGNAL);
+    } else if (byte_offset && *byte_offset >= 0 && obj->type == NtObjectType::File) {
         written = ::pwrite(obj->fd, buffer, length, static_cast<off_t>(*byte_offset));
     } else {
         written = ::write(obj->fd, buffer, length);
     }
 
     if (written < 0) {
+        const NTSTATUS status = (obj->type == NtObjectType::Pipe &&
+            (errno == EPIPE || errno == ECONNRESET)) ? kStatusPipeBroken : STATUS_UNSUCCESSFUL;
         if (iosb) {
-            iosb->Status = STATUS_UNSUCCESSFUL;
+            iosb->Status = status;
             iosb->Information = 0;
         }
-        return STATUS_UNSUCCESSFUL;
+        return status;
     }
 
     if (iosb) {
@@ -84,26 +334,39 @@ NTSTATUS sys_NtReadFile(TrapFrame& tf) {
         return STATUS_INVALID_HANDLE;
     }
 
+    std::unique_lock<std::mutex> guard;
+    if (auto* file = dynamic_cast<DiskFile*>(obj.get()); file && file->regular && length) {
+        guard = std::unique_lock(file->mutex);
+        const auto status = check_io_locks(tf, *file, byte_offset, length, false);
+        if (status != STATUS_SUCCESS) return complete_file_status(iosb, status);
+    }
+
     ssize_t nread = 0;
-    if (byte_offset && *byte_offset >= 0 && obj->type == NtObjectType::File) {
+    if (obj->type == NtObjectType::Pipe) {
+        nread = ::recv(obj->fd, buffer, length, 0);
+    } else if (byte_offset && *byte_offset >= 0 && obj->type == NtObjectType::File) {
         nread = ::pread(obj->fd, buffer, length, static_cast<off_t>(*byte_offset));
     } else {
         nread = ::read(obj->fd, buffer, length);
     }
 
     if (nread < 0) {
+        const NTSTATUS status = (obj->type == NtObjectType::Pipe &&
+            (errno == EPIPE || errno == ECONNRESET)) ? kStatusPipeBroken : STATUS_UNSUCCESSFUL;
         if (iosb) {
-            iosb->Status = STATUS_UNSUCCESSFUL;
+            iosb->Status = status;
             iosb->Information = 0;
         }
-        return STATUS_UNSUCCESSFUL;
+        return status;
     }
     if (nread == 0 && length > 0) {
+        const NTSTATUS status = obj->type == NtObjectType::Pipe
+            ? kStatusPipeBroken : STATUS_END_OF_FILE;
         if (iosb) {
-            iosb->Status = STATUS_END_OF_FILE;
+            iosb->Status = status;
             iosb->Information = 0;
         }
-        return STATUS_END_OF_FILE;
+        return status;
     }
 
     if (iosb) {
@@ -158,11 +421,12 @@ ULONG share_access(ULONG access) {
     return modes;
 }
 
-NTSTATUS share_file(const std::shared_ptr<NtObject>& file, ULONG share, ULONG disp, ULONG& info) {
+NTSTATUS share_file(const std::shared_ptr<DiskFile>& file, ULONG share, ULONG disp, ULONG& info) {
     struct stat st{};
     if (::fstat(file->fd, &st) < 0) return STATUS_INVALID_HANDLE;
     if (S_ISDIR(st.st_mode)) file->directory_io = std::make_unique<DirectoryIo>();
     if (!S_ISREG(st.st_mode)) return STATUS_SUCCESS;
+    file->regular = true;
     const ULONG access = share_access(file->file_access);
     const bool supersede = info == 1 && disp == 0;
     const bool overwrite = info == 1 && (disp == 4 || disp == 5);
@@ -184,9 +448,10 @@ NTSTATUS share_file(const std::shared_ptr<NtObject>& file, ULONG share, ULONG di
     return STATUS_SUCCESS;
 }
 
-NTSTATUS publish_file(HANDLE* out, IO_STATUS_BLOCK* iosb, std::shared_ptr<NtObject> file,
+NTSTATUS publish_file(HANDLE* out, IO_STATUS_BLOCK* iosb, std::shared_ptr<DiskFile> file,
     ULONG share, ULONG info, ULONG disp, ULONG options) {
     const NTSTATUS status = share_file(file, share, disp, info);
+    file->synchronous = (options & 0x30u) != 0;
     if (file->directory_io) file->directory_io->options = options;
     if (status == STATUS_SUCCESS) *out = ObjectManager::instance().insert(file, file->file_access);
     if (iosb) {
@@ -365,6 +630,22 @@ NTSTATUS nt_create_file(TrapFrame& tf, std::string& host_path) {
     const NTSTATUS status = file_open_name(tf, probe, attributes, nt_path);
     if (status != STATUS_SUCCESS) return status;
     if (device_api_path(nt_path)) return open_cm_api(tf, *oa, nt_path, true);
+    {
+        std::string pipe_key;
+        const auto match = named_pipe_path(oa, nt_path, pipe_key);
+        if (match == PipePathMatch::Invalid) return kStatusObjectNameInvalid;
+        if (match == PipePathMatch::Valid) {
+            NTSTATUS pipe_status = STATUS_SUCCESS;
+            auto pipe = open_named_pipe(nt_path, pipe_key, access, pipe_status);
+            if (!pipe) {
+                if (iosb) { iosb->Status = pipe_status; iosb->Information = 0; }
+                return pipe_status;
+            }
+            *handle_out = ObjectManager::instance().insert(std::move(pipe), access);
+            if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 1; }
+            return STATUS_SUCCESS;
+        }
+    }
 
     if (nt_path == "\\Device\\CNG" || nt_path == "\\Device\\KsecDD") {
         auto obj = std::make_shared<NtObject>();
@@ -473,7 +754,7 @@ NTSTATUS nt_create_file(TrapFrame& tf, std::string& host_path) {
             nt_path.c_str(), host_path.c_str(), fd);
     }
 
-    auto obj = std::make_shared<NtObject>();
+    auto obj = std::make_shared<DiskFile>();
     obj->type = NtObjectType::File;
     obj->fd = fd;
     obj->name = nt_path;
@@ -497,6 +778,22 @@ NTSTATUS nt_open_file(TrapFrame& tf, std::string& host_path) {
     const NTSTATUS status = file_open_name(tf, probe, attributes, nt_path);
     if (status != STATUS_SUCCESS) return status;
     if (device_api_path(nt_path)) return open_cm_api(tf, *oa, nt_path, false);
+    {
+        std::string pipe_key;
+        const auto match = named_pipe_path(oa, nt_path, pipe_key);
+        if (match != PipePathMatch::None) {
+            if (match == PipePathMatch::Invalid) return kStatusObjectNameInvalid;
+            NTSTATUS pipe_status = STATUS_SUCCESS;
+            auto pipe = open_named_pipe(nt_path, pipe_key, access, pipe_status);
+            if (!pipe) {
+                if (iosb) { iosb->Status = pipe_status; iosb->Information = 0; }
+                return pipe_status;
+            }
+            *handle_out = ObjectManager::instance().insert(std::move(pipe), access);
+            if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = 1; }
+            return STATUS_SUCCESS;
+        }
+    }
 
     if (nt_path == "\\Device\\CNG" || nt_path == "\\Device\\KsecDD") {
         auto obj = std::make_shared<NtObject>();
@@ -568,7 +865,7 @@ NTSTATUS nt_open_file(TrapFrame& tf, std::string& host_path) {
             nt_path.c_str(), host_path.c_str(), fd);
     }
 
-    auto obj = std::make_shared<NtObject>();
+    auto obj = std::make_shared<DiskFile>();
     obj->type = NtObjectType::File;
     obj->fd = fd;
     obj->name = nt_path;
@@ -673,6 +970,95 @@ NTSTATUS nt_query_full_attributes_file(TrapFrame& tf, std::string& host_path) {
     fnoi.AllocationSize = (fnoi.EndOfFile + 4095ULL) & ~4095ULL;
     fnoi.FileAttributes = stat_to_file_attrs(st);
     std::memcpy(info, &fnoi, sizeof(fnoi));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtCreateNamedPipeFile(TrapFrame& tf) {
+    auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    ULONG access = static_cast<ULONG>(arg_at(tf, 1));
+    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 3));
+    if (!handle_out) return STATUS_INVALID_PARAMETER;
+
+    OBJECT_ATTRIBUTES oa{};
+    std::string nt_path;
+    const NTSTATUS parse = file_open_name(tf, true, oa, nt_path);
+    if (parse != STATUS_SUCCESS) return parse;
+    std::string key;
+    if (named_pipe_path(&oa, nt_path, key) != PipePathMatch::Valid)
+        return kStatusObjectNameInvalid;
+
+    ULONG disp = static_cast<ULONG>(arg_at(tf, 5));
+    ULONG options = static_cast<ULONG>(arg_at(tf, 6));
+    ULONG pipe_type = static_cast<ULONG>(arg_at(tf, 7));
+    ULONG read_mode = static_cast<ULONG>(arg_at(tf, 8));
+    ULONG completion_mode = static_cast<ULONG>(arg_at(tf, 9));
+    ULONG max_instances = static_cast<ULONG>(arg_at(tf, 10));
+    ULONG inbound_quota = static_cast<ULONG>(arg_at(tf, 11));
+    ULONG outbound_quota = static_cast<ULONG>(arg_at(tf, 12));
+
+    if (disp != 2 && disp != 3) return STATUS_INVALID_PARAMETER;
+    if ((pipe_type & ~3u) || read_mode > 1 || completion_mode > 1 || max_instances == 0)
+        return STATUS_INVALID_PARAMETER;
+    constexpr ULONG supported_options =
+        0x30u | 0x2u | 0x4u | 0x8u | 0x800u | 0x1000u | 0x20000u | 0x40000u;
+    if (options & ~supported_options) {
+        if (SyscallTable::instance().trace_enabled())
+            std::fprintf(stderr, "[NamedPipe] unsupported create options=0x%x\n", options);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    int pair[2] = {-1, -1};
+    const int sock_type = (pipe_type & 1u) ? SOCK_SEQPACKET : SOCK_STREAM;
+    if (::socketpair(AF_UNIX, sock_type | SOCK_CLOEXEC, 0, pair) != 0)
+        return kStatusInsufficientResources;
+
+    std::shared_ptr<NamedPipeInstance> instance;
+    {
+        std::lock_guard lock(g_named_pipe_mutex);
+        auto& list = g_named_pipes[key];
+        std::erase_if(list, [](const std::weak_ptr<NamedPipeInstance>& entry) {
+            return entry.expired();
+        });
+        if (max_instances != 0xFFFFFFFFu && list.size() >= max_instances) {
+            ::close(pair[0]);
+            ::close(pair[1]);
+            return kStatusPipeBusy;
+        }
+        instance = std::make_shared<NamedPipeInstance>();
+        instance->key = key;
+        instance->pipe_type = pipe_type;
+        instance->read_mode = read_mode;
+        instance->completion_mode = completion_mode;
+        instance->pending_peer_fd = pair[1];
+        list.push_back(instance);
+    }
+
+    auto obj = std::make_shared<NamedPipeFile>();
+    obj->type = NtObjectType::Pipe;
+    obj->fd = pair[0];
+    obj->name = nt_path;
+    obj->file_access = access;
+    obj->close_fd_on_destroy = true;
+    obj->directory_io = std::make_unique<DirectoryIo>();
+    obj->directory_io->on_close.store(pipe_on_close);
+    obj->pipe = instance;
+    obj->server = true;
+    obj->pipe_type = pipe_type;
+    obj->read_mode = read_mode;
+    obj->completion_mode = completion_mode;
+
+    *handle_out = ObjectManager::instance().insert(std::move(obj), access);
+    if (iosb) {
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = 1;
+    }
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr,
+            "[NamedPipe] create '%s' access=0x%x disp=%u opts=0x%x type=%u read=%u comp=%u "
+            "max=%u in=%u out=%u\n",
+            nt_path.c_str(), access, disp, options, pipe_type, read_mode,
+            completion_mode, max_instances, inbound_quota, outbound_quota);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1320,15 +1706,77 @@ NTSTATUS sys_NtQueryVolumeInformationFile(TrapFrame& tf) {
 NTSTATUS sys_NtFsControlFile(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
     HANDLE event = arg_at(tf, 1);
+    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 4));
+    ULONG code = static_cast<ULONG>(arg_at(tf, 5));
     auto obj = ObjectManager::instance().get(h);
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
-    if (!obj || (obj->type != NtObjectType::File && obj->type != NtObjectType::Console)) {
+    if (!obj || (obj->type != NtObjectType::File && obj->type != NtObjectType::Console &&
+        obj->type != NtObjectType::Pipe)) {
         status = STATUS_INVALID_HANDLE;
     } else if (!arg_at(tf, 4)) {
+        status = STATUS_ACCESS_VIOLATION;
+    } else if (obj->type == NtObjectType::Pipe &&
+        (!iosb || !writable_user_buffer(iosb, sizeof(*iosb)))) {
         status = STATUS_ACCESS_VIOLATION;
     } else if (event) {
         auto ev = ObjectManager::instance().get(event & ~HANDLE{1});
         if (!ev || ev->type != NtObjectType::Event) status = STATUS_INVALID_HANDLE;
+    } else if (obj->type == NtObjectType::Pipe) {
+        auto* pf = static_cast<NamedPipeFile*>(obj.get());
+        if (code != 0x00110008u) {
+            status = STATUS_NOT_SUPPORTED;
+        } else if (!pf->server || !pf->pipe) {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+        } else {
+            auto req = std::make_shared<PendingPipeListen>();
+            status = req->iosb.bind(iosb, sizeof(*iosb));
+            if (status == STATUS_SUCCESS) {
+                req->event = event ? ObjectManager::instance().get(event & ~HANDLE{1}) : nullptr;
+                req->server = obj;
+                req->apc_context = arg_at(tf, 3);
+                if (obj->directory_io) {
+                    std::lock_guard lock(obj->directory_io->mutex);
+                    req->queue = obj->directory_io->queue;
+                    req->key = obj->directory_io->key;
+                }
+                {
+                    std::lock_guard lock(g_named_pipe_mutex);
+                    auto& pipe = *pf->pipe;
+                    if (pipe.listen) {
+                        status = kStatusPipeListening;
+                    } else if (pipe.connected) {
+                        status = kStatusPipeConnected;
+                    } else {
+                        {
+                            std::lock_guard sync(global_sync_mutex());
+                            ++obj->pending_io;
+                            if (req->event) ++req->event->pending_io;
+                            if (req->queue) ++req->queue->pending_io;
+                        }
+                        IO_STATUS_BLOCK io{};
+                        io.Status = STATUS_PENDING;
+                        io.Information = 0;
+                        if (req->iosb.put(&io, sizeof(io))) {
+                            pipe.listen = std::move(req);
+                            status = STATUS_PENDING;
+                        } else {
+                            std::lock_guard sync(global_sync_mutex());
+                            if (obj->pending_io) --obj->pending_io;
+                            auto ev = event ? ObjectManager::instance().get(event & ~HANDLE{1}) : nullptr;
+                            if (ev && ev->pending_io) --ev->pending_io;
+                            if (req->queue && req->queue->pending_io) --req->queue->pending_io;
+                            status = STATUS_ACCESS_VIOLATION;
+                        }
+                    }
+                }
+                if (req && !req->server.expired() && status != STATUS_PENDING) {
+                    IO_STATUS_BLOCK io{};
+                    io.Status = status;
+                    io.Information = 0;
+                    req->iosb.put(&io, sizeof(io));
+                }
+            }
+        }
     }
 
     const char* trace = std::getenv("WINDROID_TRACE_FSCTL");
@@ -1343,7 +1791,6 @@ NTSTATUS sys_NtFsControlFile(TrapFrame& tf) {
             static_cast<unsigned long long>(tf.x[30]), static_cast<ULONG>(status),
             obj ? obj->file_location().name.c_str() : "");
     }
-    // Immediate rejection, no I/O completion.
     return status;
 }
 
@@ -1399,23 +1846,45 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h, &access);
     if (!obj) return STATUS_INVALID_HANDLE;
 
+    auto unsupported = [&] {
+        std::fprintf(stderr, "[IOCTL] unsupported code=0x%08x handle=0x%llx type=%s "
+            "in_len=%u out_len=%u status=0x%08x\n", ioctl, static_cast<unsigned long long>(h),
+            ObjectManager::type_name(obj->type), in_len, out_len,
+            static_cast<ULONG>(STATUS_INVALID_DEVICE_REQUEST));
+        return STATUS_INVALID_DEVICE_REQUEST;
+    };
+    const bool cng = obj->name == "\\Device\\CNG" || obj->name == "\\Device\\KsecDD";
+    const bool console = obj->type == NtObjectType::Console && ioctl == 0x00500016u;
+    const bool launch_server = obj->type == NtObjectType::Console && ioctl == 0x00500037u;
+    if (obj->type != NtObjectType::CmApi && !cng && !console && !launch_server) return unsupported();
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [IOCTL] handle=0x%llx('%s') code=0x%08x in_len=%u out_len=%u\n",
             static_cast<unsigned long long>(h), obj->name.c_str(), ioctl, in_len, out_len);
     }
+    if (launch_server) {
+        if (in_len && !readable_user_buffer(in_buf, in_len)) return STATUS_ACCESS_VIOLATION;
+        if (iosb) {
+            iosb->Status = STATUS_SUCCESS;
+            iosb->Information = 0;
+        }
+        return STATUS_SUCCESS;
+    }
 
     if (obj->type == NtObjectType::CmApi) {
-        return query_cm_api(tf, static_cast<const CmApiFile&>(*obj), access,
+        auto status = query_cm_api(tf, static_cast<const CmApiFile&>(*obj), access,
             ioctl, in_buf, in_len, out_buf, out_len, iosb);
+        return status == STATUS_INVALID_DEVICE_REQUEST ? unsupported() : status;
     }
-    if (ioctl == cm_device_ids) return STATUS_INVALID_DEVICE_REQUEST;
+    if (ioctl == cm_device_ids) return unsupported();
 
-    if (obj->name == "\\Device\\CNG" || obj->name == "\\Device\\KsecDD") {
+    if (cng) {
         bool async = arg_at(tf, 1) || arg_at(tf, 2);
-        return cng_request(obj->fd, ioctl, in_buf, in_len, out_buf, out_len, iosb, async);
+        auto status = cng_request(obj->fd, ioctl, in_buf, in_len, out_buf, out_len, iosb, async);
+        return status == STATUS_INVALID_DEVICE_REQUEST ? unsupported() : status;
     }
 
-    if (ioctl == 0x00500016u && in_buf && in_len >= 16) {
+    if (in_len >= 16) {
+        if (!readable_user_buffer(in_buf, in_len)) return STATUS_ACCESS_VIOLATION;
         struct CD_IO_BUFFER {
             ULONG Size;
             ULONG Pad;
@@ -1431,6 +1900,8 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
         const size_t total_bufs = static_cast<size_t>(uio->InputCount) + uio->OutputCount;
         if (sizeof(CD_USER_DEFINED_IO) + total_bufs * sizeof(CD_IO_BUFFER) <= in_len &&
             uio->InputCount >= 1 && bufs[0].Buffer != 0 && bufs[0].Size >= 8) {
+            if (!readable_user_buffer(reinterpret_cast<const void*>(bufs[0].Buffer), bufs[0].Size))
+                return STATUS_ACCESS_VIOLATION;
             const auto* hdr = reinterpret_cast<const uint32_t*>(bufs[0].Buffer);
             const uint32_t api_num = hdr[0];
 
@@ -1537,7 +2008,11 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
                 if (out_msg && out_msg_sz >= 4) {
                     std::memcpy(out_msg, &plen, 4);
                 }
+            } else {
+                return unsupported();
             }
+        } else {
+            return STATUS_INVALID_PARAMETER;
         }
         if (iosb) {
             iosb->Status = STATUS_SUCCESS;
@@ -1546,56 +2021,72 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
-    (void)in_buf;
-    if (out_buf && out_len > 0) {
-        std::memset(out_buf, 0, out_len);
+    return STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS change_file_lock(DiskFile& file, const ByteLock& range, bool unlock, bool immediate) {
+    std::lock_guard guard(file.mutex);
+    auto& locks = file.locks;
+    auto match = locks.end();
+    if (unlock) {
+        match = std::find_if(locks.begin(), locks.end(), [&](const ByteLock& held) {
+            return held.start == range.start && held.length == range.length && held.key == range.key;
+        });
+        if (match == locks.end()) return kStatusRangeNotLocked;
+    } else {
+        for (const auto& held : locks) {
+            if (!held.overlaps(range.start, range.length)) continue;
+            if (range.exclusive) return kStatusLockNotGranted;
+            // Linux would silently convert or merge overlapping locks on one fd.
+            return STATUS_NOT_SUPPORTED;
+        }
     }
-    if (iosb) {
-        iosb->Status = STATUS_SUCCESS;
-        iosb->Information = out_len;
+
+    struct flock request{};
+    request.l_type = unlock ? F_UNLCK : range.exclusive ? F_WRLCK : F_RDLCK;
+    request.l_whence = SEEK_SET;
+    request.l_start = range.start;
+    request.l_len = range.length;
+    const bool wait = !unlock && !immediate && file.synchronous;
+    if (::fcntl(file.fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &request) < 0) {
+        const auto status = file_lock_error(errno);
+        if (!immediate && !file.synchronous && status == kStatusLockNotGranted)
+            return STATUS_NOT_SUPPORTED;
+        return status;
     }
+    if (unlock) locks.erase(match);
+    else locks.push_back(range);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtQuerySecurityObject(TrapFrame& tf) {
-    auto obj = ObjectManager::instance().get(arg_at(tf, 0));
-    if (obj && obj->type == NtObjectType::CmApi) return STATUS_NOT_SUPPORTED;
-    auto* sd = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
-    ULONG len = static_cast<ULONG>(arg_at(tf, 3));
-    auto* len_needed = reinterpret_cast<ULONG*>(arg_at(tf, 4));
-    constexpr ULONG kSdSize = 20;
-    if (len_needed) *len_needed = kSdSize;
-    if (!sd || len < kSdSize) return STATUS_BUFFER_TOO_SMALL;
-    std::memset(sd, 0, kSdSize);
-    sd[0] = 1;
-    uint16_t ctrl = 0x8004u; // SE_SELF_RELATIVE | SE_DACL_PRESENT
-    std::memcpy(sd + 2, &ctrl, 2);
-    return STATUS_SUCCESS;
+NTSTATUS file_lock_call(TrapFrame& tf, bool unlock) {
+    ULONG access = 0;
+    auto obj = ObjectManager::instance().get(arg_at(tf, 0), &access);
+    if (!obj || obj->type != NtObjectType::File || obj->fd < 0) return STATUS_INVALID_HANDLE;
+    auto* file = dynamic_cast<DiskFile*>(obj.get());
+    if (!file || !file->regular) return STATUS_INVALID_DEVICE_REQUEST;
+    if (!(access & 3u)) return STATUS_ACCESS_DENIED;
+    if (!unlock && (arg_at(tf, 1) || arg_at(tf, 2) || arg_at(tf, 3))) return STATUS_NOT_SUPPORTED;
+
+    const size_t index = unlock ? 1 : 4;
+    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, index));
+    const auto* start = reinterpret_cast<const void*>(arg_at(tf, index + 1));
+    const auto* length = reinterpret_cast<const void*>(arg_at(tf, index + 2));
+    ByteLock range{};
+    if (!writable_user_buffer(iosb, sizeof(*iosb)) || !readable_user_buffer(start, sizeof(range.start)) ||
+        !readable_user_buffer(length, sizeof(range.length))) return STATUS_ACCESS_VIOLATION;
+    std::memcpy(&range.start, start, sizeof(range.start));
+    std::memcpy(&range.length, length, sizeof(range.length));
+    if (range.start < 0 || range.length <= 0 || range.start > INT64_MAX - range.length)
+        return STATUS_INVALID_PARAMETER;
+    range.key = static_cast<ULONG>(arg_at(tf, index + 3));
+    range.exclusive = !unlock && (arg_at(tf, 9) & 0xff);
+    const bool immediate = unlock || (arg_at(tf, 8) & 0xff);
+    return complete_file_status(iosb, change_file_lock(*file, range, unlock, immediate));
 }
 
-NTSTATUS sys_NtLockFile(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
-    auto obj = ObjectManager::instance().get(h);
-    if (!obj || obj->type != NtObjectType::File) return STATUS_INVALID_HANDLE;
-    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 4));
-    if (iosb) {
-        iosb->Status = STATUS_SUCCESS;
-        iosb->Information = 0;
-    }
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS sys_NtUnlockFile(TrapFrame& tf) {
-    HANDLE h = arg_at(tf, 0);
-    auto obj = ObjectManager::instance().get(h);
-    if (!obj || obj->type != NtObjectType::File) return STATUS_INVALID_HANDLE;
-    auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 1));
-    if (iosb) {
-        iosb->Status = STATUS_SUCCESS;
-        iosb->Information = 0;
-    }
-    return STATUS_SUCCESS;
-}
+NTSTATUS sys_NtLockFile(TrapFrame& tf) { return file_lock_call(tf, false); }
+NTSTATUS sys_NtUnlockFile(TrapFrame& tf) { return file_lock_call(tf, true); }
 
 NTSTATUS sys_NtClose(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
@@ -1615,10 +2106,10 @@ REGISTER_NT_SYSCALL(NtQueryAttributesFile, 0x003D, sys_NtQueryAttributesFile);
 REGISTER_NT_SYSCALL(NtQueryVolumeInformationFile, 0x0049, sys_NtQueryVolumeInformationFile);
 REGISTER_NT_SYSCALL(NtFlushBuffersFile, 0x004B, sys_NtFlushBuffersFile);
 REGISTER_NT_SYSCALL(NtCreateFile, 0x0055, sys_NtCreateFile);
+REGISTER_NT_SYSCALL(NtCreateNamedPipeFile, 0x00BB, sys_NtCreateNamedPipeFile);
 REGISTER_NT_SYSCALL(NtQueryFullAttributesFile, 0x00E4, sys_NtQueryFullAttributesFile);
 REGISTER_NT_SYSCALL(NtLockFile, 0x0114, sys_NtLockFile);
 REGISTER_NT_SYSCALL(NtQueryDirectoryFileEx, 0x0158, sys_NtQueryDirectoryFileEx);
-REGISTER_NT_SYSCALL(NtQuerySecurityObject, 0x0168, sys_NtQuerySecurityObject);
 REGISTER_NT_SYSCALL(NtUnlockFile, 0x01DB, sys_NtUnlockFile);
 }
 

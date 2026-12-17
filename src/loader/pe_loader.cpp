@@ -1,4 +1,5 @@
 #include "ntkernel/pe_loader.hpp"
+#include "ntkernel/host_name.hpp"
 #include "ntkernel/vm.hpp"
 #include "ntkernel/win32k.hpp"
 
@@ -533,7 +534,9 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     const std::string& win_image_path,
     const std::string& win_cmd_line,
     const std::string& sandbox_root,
-    std::string& err) {
+    std::string& err,
+    const std::string& win_cwd,
+    const std::vector<uint8_t>& custom_env) {
     ctx.shared_data = map_kuser_shared_data();
     if (!ctx.shared_data) {
         err = "Failed to map KUSER_SHARED_DATA at 0x7FFE0000";
@@ -570,8 +573,12 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
 
     auto alloc_ustr = [&](const std::string& s, UNICODE_STRING& out) {
         auto* buf = reinterpret_cast<uint16_t*>(cursor);
-        write_utf16_ascii(buf, 512, s);
-        const size_t chars = std::min<size_t>(s.size(), 511);
+        const auto wide = host_name_wide(s);
+        size_t chars = std::min<size_t>(wide.size(), 511);
+        if (chars < wide.size() && wide[chars - 1] >= 0xd800 && wide[chars - 1] <= 0xdbff)
+            --chars;
+        std::copy_n(wide.data(), chars, buf);
+        buf[chars] = 0;
         out.Length = static_cast<USHORT>(chars * 2);
         out.MaximumLength = static_cast<USHORT>((chars + 1) * 2);
         out.Buffer = reinterpret_cast<PVOID>(buf);
@@ -585,43 +592,58 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     ctx.params->StandardOutput = STD_OUTPUT_HANDLE_VAL;
     ctx.params->StandardError = STD_ERROR_HANDLE_VAL;
     cursor = reinterpret_cast<uint8_t*>(ctx.params) + 0x500;
-    alloc_ustr("C:\\Windows\\System32\\", ctx.params->CurrentDirectoryPath);
+    alloc_ustr(win_cwd.empty() ? "C:\\Windows\\System32\\" : win_cwd,
+        ctx.params->CurrentDirectoryPath);
     alloc_ustr("C:\\Windows\\System32", ctx.params->DllPath);
     alloc_ustr(win_image_path, ctx.params->ImagePathName);
     alloc_ustr(win_cmd_line, ctx.params->CommandLine);
 
-    auto* env_w = reinterpret_cast<uint16_t*>(cursor);
-    const char* env_vars[] = {
-        "SystemDrive=C:",
-        "SystemRoot=C:\\Windows",
-        "windir=C:\\Windows",
-        "ComSpec=C:\\Windows\\System32\\cmd.exe",
-        "PATH=C:\\Windows\\System32;C:\\Windows",
-        "PATHEXT=.COM;.EXE;.BAT;.CMD",
-        "TEMP=C:\\Windows\\Temp",
-        "TMP=C:\\Windows\\Temp",
-        "USERPROFILE=C:\\Users\\Administrator",
-        "HOMEDRIVE=C:",
-        "HOMEPATH=\\Users\\Administrator",
-        "APPDATA=C:\\Users\\Administrator\\AppData\\Roaming",
-        "LOCALAPPDATA=C:\\Users\\Administrator\\AppData\\Local",
-        "PUBLIC=C:\\Users\\Public",
-        "ProgramData=C:\\ProgramData",
-        "ALLUSERSPROFILE=C:\\ProgramData",
-        "USERNAME=Administrator",
-        "USERDOMAIN=WINDROID",
-        "COMPUTERNAME=WINDROID",
-    };
-    size_t pos = 0;
-    for (const char* kv : env_vars) {
-        for (size_t k = 0; kv[k]; ++k) env_w[pos++] = static_cast<uint8_t>(kv[k]);
-        env_w[pos++] = 0;
+    if (!custom_env.empty() && custom_env.size() >= 4 && (custom_env.size() & 1) == 0) {
+        size_t alloc_sz = align_up(custom_env.size() + 4, 4096);
+        void* env_block = mmap_win_va(alloc_sz, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+        if (env_block != MAP_FAILED) {
+            std::memset(env_block, 0, alloc_sz);
+            std::memcpy(env_block, custom_env.data(), custom_env.size());
+            ctx.params->Environment = reinterpret_cast<PVOID>(env_block);
+            uint64_t env_bytes = custom_env.size();
+            std::memcpy(reinterpret_cast<uint8_t*>(ctx.params) + 0x3F0, &env_bytes, sizeof(env_bytes));
+        }
     }
-    env_w[pos++] = 0;
-    ctx.params->Environment = reinterpret_cast<PVOID>(env_w);
-    uint64_t env_bytes = pos * 2;
-    std::memcpy(reinterpret_cast<uint8_t*>(ctx.params) + 0x3F0, &env_bytes, sizeof(env_bytes));
-    cursor += align_up(pos * 2, 16);
+    if (!ctx.params->Environment) {
+        auto* env_w = reinterpret_cast<uint16_t*>(cursor);
+        const char* env_vars[] = {
+            "SystemDrive=C:",
+            "SystemRoot=C:\\Windows",
+            "windir=C:\\Windows",
+            "ComSpec=C:\\Windows\\System32\\cmd.exe",
+            "PATH=C:\\Windows\\System32;C:\\Windows",
+            "PATHEXT=.COM;.EXE;.BAT;.CMD",
+            "TEMP=C:\\Windows\\Temp",
+            "TMP=C:\\Windows\\Temp",
+            "USERPROFILE=C:\\Users\\Administrator",
+            "HOMEDRIVE=C:",
+            "HOMEPATH=\\Users\\Administrator",
+            "APPDATA=C:\\Users\\Administrator\\AppData\\Roaming",
+            "LOCALAPPDATA=C:\\Users\\Administrator\\AppData\\Local",
+            "PUBLIC=C:\\Users\\Public",
+            "ProgramData=C:\\ProgramData",
+            "ALLUSERSPROFILE=C:\\ProgramData",
+            "USERNAME=Administrator",
+            "USERDOMAIN=WINDROID",
+            "COMPUTERNAME=WINDROID",
+        };
+        size_t pos = 0;
+        for (const char* kv : env_vars) {
+            for (size_t k = 0; kv[k]; ++k) env_w[pos++] = static_cast<uint8_t>(kv[k]);
+            env_w[pos++] = 0;
+        }
+        env_w[pos++] = 0;
+        ctx.params->Environment = reinterpret_cast<PVOID>(env_w);
+        uint64_t env_bytes = pos * 2;
+        std::memcpy(reinterpret_cast<uint8_t*>(ctx.params) + 0x3F0, &env_bytes, sizeof(env_bytes));
+        cursor += align_up(pos * 2, 16);
+    }
 
     ctx.peb->ImageBaseAddress = ctx.main_image.base;
     ctx.peb->ProcessParameters = reinterpret_cast<PVOID>(ctx.params);

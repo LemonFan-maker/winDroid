@@ -1,6 +1,7 @@
 #include "ntkernel/object.hpp"
 #include "ntkernel/regf.hpp"
 #include "ntkernel/syscall.hpp"
+#include "ntkernel/vm.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -76,6 +77,21 @@ NTSTATUS open_key_common(TrapFrame& tf) {
             sub_path.c_str(), ok ? "OK" : "NOT_FOUND", full_path.c_str());
     }
     if (!ok) {
+        if (SyscallTable::instance().trace_enabled() && sub_path == "SecDesc") {
+            std::fprintf(stderr, "    [RegOpenChain] lr=0x%llx chain:",
+                static_cast<unsigned long long>(tf.x[30]));
+            uint64_t fp = tf.x[29];
+            for (int i = 0; i < 24; ++i) {
+                if (fp < 0x10000ULL || (fp & 7) ||
+                    !readable_user_buffer(reinterpret_cast<const void*>(fp), 16)) break;
+                const uint64_t next = *reinterpret_cast<const uint64_t*>(fp);
+                const uint64_t ret = *reinterpret_cast<const uint64_t*>(fp + 8);
+                std::fprintf(stderr, " 0x%llx", static_cast<unsigned long long>(ret));
+                if (next <= fp || next - fp > 0x4000000ULL) break;
+                fp = next;
+            }
+            std::fprintf(stderr, "\n");
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
@@ -103,11 +119,37 @@ NTSTATUS create_key_common(TrapFrame& tf) {
         return oa->RootDirectory ? STATUS_INVALID_HANDLE : STATUS_INVALID_PARAMETER;
     }
 
+    std::u16string key_class;
+    auto* class_us = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 4));
+    if (class_us) {
+        if (!readable_user_buffer(class_us, sizeof(*class_us))) return STATUS_ACCESS_VIOLATION;
+        if (class_us->Length > 0) {
+            if (!class_us->Buffer ||
+                !readable_user_buffer(reinterpret_cast<const void*>(class_us->Buffer), class_us->Length)) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            const size_t chars = class_us->Length / 2;
+            key_class.resize(chars);
+            if (chars) {
+                std::memcpy(key_class.data(), reinterpret_cast<const void*>(class_us->Buffer), chars * 2);
+            }
+        }
+    }
+
     std::string full_path;
     uint32_t hive_id = 0, cell = 0, disposition = 1;
     if (!RegistryManager::instance().create_key_ex(
-        parent_path, parent_hive, parent_cell, sub_path, full_path, hive_id, cell, disposition)) {
+        parent_path, parent_hive, parent_cell, sub_path, full_path, hive_id, cell, disposition, key_class)) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [RegCreate] root=0x%llx '%s' -> FAIL\n",
+                static_cast<unsigned long long>(oa->RootDirectory), sub_path.c_str());
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [RegCreate] root=0x%llx '%s' -> %s disp=%u\n",
+            static_cast<unsigned long long>(oa->RootDirectory), sub_path.c_str(),
+            full_path.c_str(), disposition);
     }
     if (disp_out) *disp_out = disposition;
 
@@ -158,6 +200,10 @@ NTSTATUS sys_NtSetValueKey(TrapFrame& tf) {
     std::string val_name = val_ustr ? NtVfs::utf16_to_utf8(*val_ustr) : "";
     if (!RegistryManager::instance().set_value(obj->key_path, val_name, type, data, data_sz)) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [RegSet] %s '%s' type=%u len=%u\n",
+            obj->key_path.c_str(), val_name.c_str(), type, data_sz);
     }
     return STATUS_SUCCESS;
 }
@@ -259,7 +305,15 @@ NTSTATUS sys_NtQueryValueKey(TrapFrame& tf) {
     RegistryValue rv{};
     if (!RegistryManager::instance().query_value_ex(
         obj->key_path, obj->key_hive_id, obj->key_cell_offset, val_name, rv)) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [RegQuery] %s '%s' -> MISS\n",
+                obj->key_path.c_str(), val_name.c_str());
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [RegQuery] %s '%s' type=%u len=%zu\n",
+            obj->key_path.c_str(), val_name.c_str(), rv.type, rv.data.size());
     }
     return write_key_value_info(rv, info_cls, buf, buf_len, ret_len);
 }
@@ -307,15 +361,23 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
 
     if (info_cls == 1) {
         std::string leaf = leaf_key_name(*obj);
+        std::u16string cls = RegistryManager::instance().key_class(
+            obj->key_path, obj->key_hive_id, obj->key_cell_offset);
         ULONG name_bytes = static_cast<ULONG>(leaf.size() * 2);
-        ULONG needed = 24 + name_bytes;
+        ULONG cls_bytes = static_cast<ULONG>(cls.size() * 2);
+        ULONG needed = 24 + name_bytes + cls_bytes;
         if (ret_len) *ret_len = needed;
         if (!buf || buf_len < 24) return STATUS_BUFFER_TOO_SMALL;
         std::memset(buf, 0, std::min(buf_len, needed));
-        ULONG no_cls = 0xFFFFFFFFu;
-        std::memcpy(buf + 12, &no_cls, 4);
+        ULONG cls_off = cls_bytes ? (24u + name_bytes) : 0xFFFFFFFFu;
+        std::memcpy(buf + 12, &cls_off, 4);
+        std::memcpy(buf + 16, &cls_bytes, 4);
         std::memcpy(buf + 20, &name_bytes, 4);
         write_ascii_as_utf16_partial(buf + 24, leaf, buf_len - 24);
+        if (cls_bytes > 0 && buf_len > 24 + name_bytes) {
+            ULONG avail = buf_len - (24 + name_bytes);
+            std::memcpy(buf + 24 + name_bytes, cls.data(), std::min(cls_bytes, avail));
+        }
         return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
 
@@ -391,17 +453,25 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
             ULONG MaxValueDataLen;
             uint16_t Class[1];
         };
-        const ULONG needed = 44;
+        std::u16string cls = RegistryManager::instance().key_class(
+            obj->key_path, obj->key_hive_id, obj->key_cell_offset);
+        const ULONG cls_bytes = static_cast<ULONG>(cls.size() * 2);
+        const ULONG needed = 44 + cls_bytes;
         if (ret_len) *ret_len = needed;
-        if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+        if (!buf || buf_len < 44) return STATUS_BUFFER_TOO_SMALL;
         KEY_FULL_INFORMATION kfi{};
+        kfi.ClassOffset = cls_bytes ? 44u : 0xFFFFFFFFu;
+        kfi.ClassLength = cls_bytes;
         kfi.SubKeys = static_cast<ULONG>(subkeys.size());
         kfi.MaxNameLen = max_sub_len;
         kfi.Values = static_cast<ULONG>(vals.size());
         kfi.MaxValueNameLen = max_val_name;
         kfi.MaxValueDataLen = max_val_data;
-        std::memcpy(buf, &kfi, needed);
-        return STATUS_SUCCESS;
+        std::memcpy(buf, &kfi, 44);
+        if (cls_bytes > 0 && buf_len > 44) {
+            std::memcpy(buf + 44, cls.data(), std::min<ULONG>(cls_bytes, buf_len - 44));
+        }
+        return (buf_len < needed) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     }
     return STATUS_INVALID_INFO_CLASS;
 }
