@@ -9,6 +9,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include <vector>
@@ -125,10 +126,11 @@ void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
     }
 
     std::fprintf(stderr,
-        "[ntkernel][CRASH] signal=%d fault_addr=%p pc=0x%llx lr=0x%llx sp=0x%llx x18=0x%llx\n"
+        "[ntkernel][CRASH] signal=%d code=%d fault_addr=%p pc=0x%llx lr=0x%llx sp=0x%llx x18=0x%llx\n"
         "                  x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n"
         "                  x8=0x%llx x9=0x%llx x10=0x%llx\n",
         sig,
+        info ? info->si_code : 0,
         info ? info->si_addr : nullptr,
         static_cast<unsigned long long>(pc),
         static_cast<unsigned long long>(uc->uc_mcontext.regs[30]),
@@ -141,6 +143,20 @@ void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
         static_cast<unsigned long long>(uc->uc_mcontext.regs[8]),
         static_cast<unsigned long long>(uc->uc_mcontext.regs[9]),
         static_cast<unsigned long long>(uc->uc_mcontext.regs[10]));
+    if (info && info->si_addr) {
+        const auto fa = reinterpret_cast<uint64_t>(info->si_addr);
+        if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long s = 0, e = 0;
+                if (std::sscanf(line, "%llx-%llx", &s, &e) == 2 && fa >= s && fa < e) {
+                    std::fprintf(stderr, "                  map: %s", line);
+                    break;
+                }
+            }
+            std::fclose(f);
+        }
+    }
     if (pc > 0x10000 && (pc & 3) == 0) {
         uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
         uint32_t prev = *reinterpret_cast<const uint32_t*>(pc - 4);
@@ -222,8 +238,9 @@ bool install_inverted_seccomp_filter(std::string& err) {
     fprog.len = static_cast<unsigned short>(prog.size());
     fprog.filter = prog.data();
 
-    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog) != 0) {
-        err = "prctl(PR_SET_SECCOMP) failed (likely running under qemu-user or restricted kernel)";
+    if (::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &fprog) != 0 &&
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog) != 0) {
+        err = "seccomp(SECCOMP_SET_MODE_FILTER) failed (likely running under qemu-user or restricted kernel)";
         return false;
     }
     return true;

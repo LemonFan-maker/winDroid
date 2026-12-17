@@ -58,15 +58,21 @@ NTSTATUS SyscallTable::dispatch(TrapFrame& tf) {
         }
         if (!fn) {
             std::fprintf(stderr,
-                "[ntkernel][UNIMPLEMENTED] %s (SSN=0x%04x) pc=0x%llx "
-                "x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+                "[ntkernel][UNIMPLEMENTED] %s (SSN=0x%04x) pc=0x%llx lr=0x%llx "
+                "x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx "
+                "x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx\n",
                 resolved.c_str(),
                 tf.ssn,
                 static_cast<unsigned long long>(tf.pc),
+                static_cast<unsigned long long>(tf.x[30]),
                 static_cast<unsigned long long>(tf.x[0]),
                 static_cast<unsigned long long>(tf.x[1]),
                 static_cast<unsigned long long>(tf.x[2]),
-                static_cast<unsigned long long>(tf.x[3]));
+                static_cast<unsigned long long>(tf.x[3]),
+                static_cast<unsigned long long>(tf.x[4]),
+                static_cast<unsigned long long>(tf.x[5]),
+                static_cast<unsigned long long>(tf.x[6]),
+                static_cast<unsigned long long>(tf.x[7]));
             return STATUS_NOT_IMPLEMENTED;
         }
     }
