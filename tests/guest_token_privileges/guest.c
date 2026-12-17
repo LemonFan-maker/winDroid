@@ -17,6 +17,13 @@ typedef struct {
 NT(NtAdjustPrivilegesToken, H, unsigned char, const void*, U, void*, U*);
 NT(NtQueryInformationToken, H, U, void*, U, U*);
 NT(NtQueryObject, H, U, void*, U, U*);
+NT(NtSetInformationObject, H, U, const void*, U);
+NT(NtCreatePrivateNamespace, H*, U, const void*, const void*);
+NT(NtOpenPrivateNamespace, H*, U, const void*, const void*);
+NT(NtDeletePrivateNamespace, H);
+NT(NtFilterToken, H, U, const void*, const void*, const void*, H*);
+NT(NtQuerySystemInformation, U, void*, U, U*);
+NT(NtQuerySystemInformationEx, U, const void*, U, void*, U, U*);
 NT(NtOpenProcessToken, H, U, H*);
 NT(NtOpenProcessTokenEx, H, U, U, H*);
 NT(NtDuplicateObject, H, H, H, H*, U, U, U);
@@ -200,6 +207,62 @@ void Entry(void) {
     CHECK(!adjust(token, &empty));
     boundaries(token);
     query(token, 27);
+
+    unsigned char hflags[2] = {1, 1};
+    unsigned char hq[2] = {0, 0};
+    U hlen = 0;
+    CHECK(!NtSetInformationObject(token, 4, hflags, 2));
+    CHECK(!NtQueryObject(token, 4, hq, 2, &hlen) && hlen == 2 && hq[0] == 1 && hq[1] == 1);
+    CHECK(NtClose(token) != 0);
+    CHECK(!NtQueryObject(token, 4, hq, 2, &hlen) && hq[0] == 1 && hq[1] == 1);
+    hflags[0] = 0;
+    hflags[1] = 0;
+    CHECK(!NtSetInformationObject(token, 4, hflags, 2));
+    CHECK(!NtQueryObject(token, 4, hq, 2, &hlen) && hq[0] == 0 && hq[1] == 0);
+
+    unsigned char dbg[2] = {9, 9};
+    U dlen = 0;
+    CHECK(!NtQuerySystemInformation(0x23, dbg, 2, &dlen) && dlen == 2 && dbg[0] == 0 && dbg[1] == 1);
+    H zero_proc = 0;
+    U ex_out[2] = {9, 9};
+    U ex_len = 0;
+    CHECK(!NtQuerySystemInformationEx(0xe6, &zero_proc, 8, ex_out, 8, &ex_len) && ex_len == 8);
+
+    struct {
+        U version;
+        U items;
+        U total_size;
+        U flags;
+        U entry_type;
+        U entry_size;
+        W name[4];
+    } bd = {1, 1, 32, 0, 1, 16, {L'W', L'D', L'N', L'S'}};
+    H ns1 = 0, ns2 = 0;
+    CHECK(NtOpenPrivateNamespace(&ns1, 0x2000000, 0, &bd) == 0xc0000034 && !ns1);
+    CHECK(!NtCreatePrivateNamespace(&ns1, 0x2000000, 0, &bd) && ns1);
+    CHECK(NtCreatePrivateNamespace(&ns2, 0x2000000, 0, &bd) == 0xc0000035 && !ns2);
+    CHECK(!NtOpenPrivateNamespace(&ns2, 0x2000000, 0, &bd) && ns2);
+    CHECK(!NtDeletePrivateNamespace(ns1));
+    CHECK(!NtClose(ns2) && !NtClose(ns1));
+    ns1 = 0;
+    CHECK(NtOpenPrivateNamespace(&ns1, 0x2000000, 0, &bd) == 0xc0000034 && !ns1);
+
+    unsigned char world_sid[12] = {1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+    struct {
+        U count;
+        U pad0;
+        H sid;
+        U attr;
+        U pad1;
+    } rs = {1, 0, (H)world_sid, 0, 0};
+    H filtered = 0;
+    CHECK(!NtFilterToken(token, 1 | 8, 0, 0, &rs, &filtered) && filtered);
+    query(filtered, 1);
+    U rbuf[32] = {0};
+    U rlen = 0;
+    CHECK(!NtQueryInformationToken(filtered, 11, rbuf, sizeof(rbuf), &rlen) && rbuf[0] == 1);
+    CHECK(!NtClose(filtered));
+
     CHECK(!NtClose(token) && adjust(token, &removed) == 0xc0000008);
     CHECK(!NtClose(adjust_only) && !NtClose(restricted) && !NtClose(copied));
     SAY("[PASS] Original AdjustTokenPrivileges tracks SYSTEM privilege removal and state");

@@ -19,6 +19,7 @@ for file in ntdll.dll kernel32.dll KernelBase.dll apisetschema.dll \
 done
 printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS NtOpenProcessToken NtDuplicateToken \
     NtQueryInformationToken NtSetInformationThread NtOpenThreadToken NtOpenThreadTokenEx \
+    NtImpersonateAnonymousToken \
     NtAdjustPrivilegesToken NtAccessCheck NtAccessCheckByType NtSetSecurityObject NtPrivilegeCheck \
     NtClose NtTerminateProcess NtWriteFile >nt.def
 printf '%s\n' 'LIBRARY KernelBase.dll' EXPORTS CreateThread WaitForSingleObject \

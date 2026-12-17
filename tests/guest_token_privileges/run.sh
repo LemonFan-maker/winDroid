@@ -20,7 +20,9 @@ done
 printf '%s\n' 'LIBRARY KernelBase.dll' EXPORTS OpenProcessToken \
     AdjustTokenPrivileges GetTokenInformation GetLastError SetLastError >base.def
 printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS NtAdjustPrivilegesToken NtQueryInformationToken \
-    NtQueryObject NtOpenProcessToken NtOpenProcessTokenEx NtDuplicateObject NtDuplicateToken \
+    NtQueryObject NtSetInformationObject NtCreatePrivateNamespace NtOpenPrivateNamespace \
+    NtDeletePrivateNamespace NtFilterToken NtQuerySystemInformation NtQuerySystemInformationEx \
+    NtOpenProcessToken NtOpenProcessTokenEx NtDuplicateObject NtDuplicateToken \
     NtCreateUserProcess NtSetInformationProcess NtAllocateVirtualMemory NtProtectVirtualMemory \
     NtFreeVirtualMemory NtTerminateProcess NtWriteFile NtClose >nt.def
 for dll in base nt; do

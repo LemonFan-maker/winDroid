@@ -11,6 +11,7 @@ NT(NtQueryInformationToken, H, U, void*, U, U*);
 NT(NtSetInformationThread, H, U, const void*, U);
 NT(NtOpenThreadToken, H, U, U, H*);
 NT(NtOpenThreadTokenEx, H, U, U, U, H*);
+NT(NtImpersonateAnonymousToken, H);
 NT(NtAdjustPrivilegesToken, H, unsigned char, const void*, U, void*, U*);
 NT(NtAccessCheck, const void*, H, U, const U*, void*, U*, U*, U*);
 NT(NtAccessCheckByType, const void*, const void*, H, U, const void*, U, const U*, void*, U*, U*, U*);
@@ -176,6 +177,11 @@ static void impersonation(void) {
     CHECK(!duplicate(process, 0x2c, -1, 2, &anon) && info(anon, 9) == 0);
     CHECK(!set_thread(anon) && open_thread(&thread) == anonymous);
     CHECK(!set_thread(none) && !NtClose(anon));
+    CHECK(!NtImpersonateAnonymousToken(self) && open_thread(&thread) == anonymous);
+    CHECK(info((H)-5, 8) == 2 && info((H)-5, 9) == 0);
+    CHECK(NtImpersonateAnonymousToken(0x7ffc) == bad_handle);
+    CHECK(NtImpersonateAnonymousToken(process) == wrong_type);
+    CHECK(!set_thread(none) && open_thread(&thread) == no_token);
     CHECK(!NtClose(query_only) && !NtClose(dup) && !NtClose(process));
     SAY("[PASS] Thread impersonation set, open, per-thread scope and revert");
 
@@ -357,7 +363,10 @@ static void access(void) {
     CHECK(GRANTED((make_sd(sid_users, 2, 0, 0, 0), plain, 0x01000000)) && granted == 0x01000000);
     CHECK(check(make_sd(sid_users, 2, 0, 0, 0), 0x7ffc, 1) == bad_handle);
     CHECK(check(make_sd(sid_users, 2, 0, 0, 0), (H)-5, 1) == no_token);
-    CHECK(NtSetSecurityObject(plain, 4, sd) == unsupported);
+    CHECK(NtSetSecurityObject(plain, 4, sd) == denied);
+    H wd = 0;
+    CHECK(!duplicate(process, 0x40000, 2, 2, &wd) && !NtSetSecurityObject(wd, 4, sd) && !NtClose(wd));
+    CHECK(NtSetSecurityObject((H)-1, 4, sd) == unsupported);
     CHECK(NtSetSecurityObject(0x7ffc, 4, sd) == bad_handle);
     CHECK(!NtClose(plain) && !NtClose(process));
 

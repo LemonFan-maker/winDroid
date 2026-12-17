@@ -35,6 +35,8 @@ NT(NtUnsubscribeWnfStateChange, 0x1e0, const H *)
 NT(NtQueryWnfStateNameInformation, 0x171, const H *, U, const void *, void *, U)
 NT(NtQueryWnfStateData, 0x170, const H *, const void *, const void *, U *, void *, U *)
 NT(NtUpdateWnfStateData, 0x1e1, const H *, const void *, U, const void *, const void *, U, U)
+NT(NtCreateWnfStateName, 0xd4, H *, U, U, unsigned char, const void *, U, const void *)
+NT(NtDeleteWnfStateName, 0xe1, const H *)
 NT(NtDeleteWnfStateData, 0xe0, const H *, const void *)
 NT(NtGetCompleteWnfStateSubscription, 0xfa, const H *, const H *, U, U, Delivery *, U)
 
@@ -201,7 +203,7 @@ static void exercise(void) {
 void Entry(void) {
     const H canary = 0x1234567887654321ULL;
     H name = rpc, id = canary;
-    U value = 99, size = 4, stamp = 0;
+    U value = 99, size = 4, stamp = 99;
 #ifndef RAW
     U status = NtSubscribeWnfStateChange(&name, 0, 0x11, &id);
     CHECK(name == rpc && !status && id && id != canary);
@@ -216,8 +218,10 @@ void Entry(void) {
     CHECK(!NtQueryWnfStateNameInformation(&name, 0, 0, &value, 4) && value == 1);
     CHECK(NtUpdateWnfStateData(&rpc, 0, 0, 0, 0, 0, 0) == 0xc0000022);
     CHECK(NtDeleteWnfStateData(&rpc, 0) == 0xc0000022);
-    CHECK(NtQueryWnfStateData(&rpc, 0, 0, &stamp, &value, &size) == 0xc0000034);
-    CHECK(!stamp && value == 1 && size == 4);
+    CHECK(NtQueryWnfStateData(&missing, 0, 0, &stamp, &value, &size) == 0xc0000034);
+    CHECK(stamp == 99 && value == 1 && size == 4);
+    CHECK(!NtQueryWnfStateData(&rpc, 0, 0, &stamp, &value, &size));
+    CHECK(!stamp && value == 1 && !size);
     CHECK(NtUpdateWnfStateData(&writable, &name, 8, 0, 0, 0, 0) == 0xc000000d);
     exercise();
     size = 2;
@@ -225,6 +229,18 @@ void Entry(void) {
     CHECK(size == 4 && !stamp && value == 1);
     CHECK(!NtQueryWnfStateData(&writable, 0, 0, &stamp, &value, &size));
     CHECK(size == 4 && stamp && value == payload);
+    H dyn = 0;
+    U sd[5] = {0x80040001u, 0, 0, 0, 0};
+    U dval = 0x55aa1234u, out_val = 0;
+    CHECK(!NtCreateWnfStateName(&dyn, 3, 0, 0, 0, 4, sd) && dyn);
+    CHECK(NtUpdateWnfStateData(&dyn, &name, 8, 0, 0, 0, 0) == 0xc000000d);
+    CHECK(!NtUpdateWnfStateData(&dyn, &dval, 4, 0, 0, 0, 0));
+    size = 4;
+    stamp = 0;
+    CHECK(!NtQueryWnfStateData(&dyn, 0, 0, &stamp, &out_val, &size));
+    CHECK(size == 4 && stamp == 1 && out_val == dval);
+    CHECK(!NtDeleteWnfStateName(&dyn));
+    CHECK(NtDeleteWnfStateName(&dyn) == 0xc0000034);
     SAY("[PASS] WNF input, output, scope and access checks");
     NtTerminateProcess(~(H)0, 0);
 }

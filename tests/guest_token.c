@@ -47,6 +47,16 @@ static U rejected(const void *list) {
     return status;
 }
 
+static void created(const void *list) {
+    H process = 0, thread = 0;
+    H info[11] = {sizeof(info)};
+    U status = NtCreateUserProcess(&process, &thread, 0x1fffff, 0x1fffff,
+        0, 0, 0, 1, 0, info, list);
+    CHECK(!status && process && thread && (U)info[1] == 7 && info[7]);
+    CHECK(!NtTerminateProcess(process, 0));
+    CHECK(!NtClose(thread) && !NtClose(process));
+}
+
 static U start(H token) {
     H startup[13] = {sizeof(startup)};
     H pi[3] = {0};
@@ -56,7 +66,7 @@ static U start(H token) {
         CHECK(error && !pi[0] && !pi[1]);
         return error;
     }
-    CHECK(!token && pi[0] && pi[1]);
+    CHECK(pi[0] && pi[1]);
     CHECK(!NtTerminateProcess(pi[0], 0));
     CHECK(!NtClose(pi[1]) && !NtClose(pi[0]));
     return 0;
@@ -82,19 +92,22 @@ static void process_tokens(H closed) {
     CHECK(!NtOpenProcessTokenEx((H)-1, 11, 0, &primary) && primary);
     CHECK(!NtOpenProcessToken((H)-1, 8, &query_only) && query_only);
     CHECK(!start(0));
-    CHECK(start(primary) == 50);
+    CHECK(!start(primary));
     CHECK(start(query_only) == 5);
     CHECK(start(closed) == 6);
 
     static const W image[] = L"\\??\\C:\\token.exe";
+    static const W bad_image[] = L"\\??\\C:\\bad.exe";
+    H bad_list[5] = {40, 0x20005, sizeof(bad_image) - 2, (H)bad_image, 0};
+    CHECK(rejected(bad_list) == 0xc000007b);
     H list[13] = {72, 0x20005, sizeof(image) - 2, (H)image, 0,
         0x60002, 8, primary, 0, 0x60002, 8, primary, 0};
-    CHECK(rejected(list) == 0xc00000bb);
+    created(list);
     H reduced = 0, same = 0, none = 0;
     CHECK(!NtDuplicateObject((H)-1, primary, (H)-1, &reduced, 8, 0, 0));
     CHECK(!NtDuplicateObject((H)-1, primary, (H)-1, &same, 0, 0, 2));
     CHECK(!NtDuplicateObject((H)-1, primary, (H)-1, &none, 0, 0, 0));
-    CHECK(start(reduced) == 5 && start(same) == 50);
+    CHECK(start(reduced) == 5 && !start(same));
     list[7] = none;
     CHECK(rejected(list) == 0xc0000022);
     failed_identity(reduced, 0xc00000bb, 0xc0000225, 50);
@@ -110,12 +123,12 @@ static void process_tokens(H closed) {
     CHECK(!NtDuplicateToken(limited, 0, 0, 0, 1, &other) && other);
     CHECK(!NtClose(limited) && !NtClose(reduced) && !NtClose(same));
     list[7] = copy;
-    CHECK(rejected(list) == 0xc00000bb);
+    created(list);
     list[7] = other;
     CHECK(rejected(list) == 0xc0000022);
     CHECK(!NtClose(copy) && !NtClose(other));
     list[7] = primary;
-    CHECK(rejected(list) == 0xc00000bb);
+    created(list);
     list[7] = query_only;
     CHECK(rejected(list) == 0xc0000022);
     list[7] = (H)-4;
@@ -148,6 +161,16 @@ static void process_tokens(H closed) {
     assignment[0] = closed;
     CHECK(NtSetInformationProcess((H)-1, 9, assignment, 16) == 0xc0000008);
     CHECK(!NtClose(query_only) && !NtClose(primary));
+    H max_tok = 0;
+    U priv_buf[128] = {0};
+    U priv_len = 0;
+    CHECK(!NtOpenProcessToken((H)-1, 0x02000000u, &max_tok) && max_tok);
+    CHECK(!NtQueryInformationToken(max_tok, 3, priv_buf, sizeof(priv_buf), &priv_len) && priv_buf[0] > 0);
+    U tagged_buf[128] = {0};
+    U tagged_len = 0;
+    CHECK(!NtQueryInformationToken(max_tok | 2, 3, tagged_buf, sizeof(tagged_buf), &tagged_len));
+    CHECK(tagged_len == priv_len && tagged_buf[0] == priv_buf[0]);
+    CHECK(!NtClose(max_tok));
     SAY("[PASS] Explicit tokens never fall back to the default process identity");
 }
 

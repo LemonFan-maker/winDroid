@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 src=tests/guest_properties
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -Iinclude -pthread \
     -ffunction-sections -Wl,--gc-sections "$src/host.cpp" \
-    src/kernel/{object,vfs,vm,regf,cng}.cpp -o "$tmp/host"
+    src/kernel/{object,vfs,vm,regf,cng,syscall_dispatch}.cpp -o "$tmp/host"
 mkdir "$tmp/absent"
 "$tmp/host" "$win" "$tmp/absent"
 

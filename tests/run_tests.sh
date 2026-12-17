@@ -69,6 +69,7 @@ if [[ "$(uname -m)" == "aarch64" ]]; then
   echo "Native ARM64 detected: verifying inverted zero-patch --trap=seccomp mode"
   ${RUNNER} "${NTKERNEL}" --root "${SANDBOX_DIR}" --trap=seccomp "${GUEST_EXE}"
 fi
+bash "${ROOT_DIR}/tests/guest_peb_strings/run.sh" "${NTKERNEL}"
 
 echo ""
 echo "[test] Verifying sandbox file created by Windows guest:"
@@ -116,6 +117,13 @@ WIN11_ROOT="${WINDROID_WIN11_ROOT:-}"
 if [[ -z "${WIN11_ROOT}" && -f "${ROOT_DIR}/rootfs/Windows/System32/user32.dll" ]]; then
   WIN11_ROOT="${ROOT_DIR}/rootfs"
 fi
+echo ""
+if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; then
+  echo "[test] Running ARM64 service syscall svc regression"
+  bash "${ROOT_DIR}/tests/guest_service_syscalls/run.sh" "${NTKERNEL}" "${WIN11_ROOT}"
+else
+  echo "[SKIP] service syscall suite needs an extracted Windows ntdll.dll"
+fi
 
 echo ""
 echo "[3/5] Checking winDroid Milestone-3A Win32 Workbench PE32+ suite"
@@ -123,6 +131,7 @@ if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; th
   (
     mkdir "$SANDBOX_DIR/token-root"
     ln -s "$(realpath "$WIN11_ROOT/Windows")" "$SANDBOX_DIR/token-root/Windows"
+    printf 'not a pe image\n' > "$SANDBOX_DIR/token-root/bad.exe"
     cd "${SANDBOX_DIR}"
     printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS NtQueryInformationToken NtOpenProcessTokenEx \
       NtOpenProcessToken NtDuplicateObject NtDuplicateToken \
@@ -184,5 +193,12 @@ if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; th
   for mode in ntdll-iocp ntdll-iocp-ex ntdll-iocp-late ntdll-iocp-queue; do
     python3 "${ROOT_DIR}/tests/guest_alpc/run.py" "${NTKERNEL}" "$mode" "${WIN11_ROOT}"
   done
+  if [[ -f "${WIN11_ROOT}/Windows/System32/rpcrt4.dll" &&
+        -f "${WIN11_ROOT}/Windows/System32/config/SYSTEM" &&
+        -f "${WIN11_ROOT}/Windows/System32/config/SOFTWARE" ]]; then
+    python3 "${ROOT_DIR}/tests/guest_alpc/run.py" "${NTKERNEL}" ntdll-rpc "${WIN11_ROOT}"
+  else
+    echo "[SKIP] ncalrpc needs rpcrt4.dll and the guest SYSTEM and SOFTWARE hives"
+  fi
 fi
 echo "[test] All Milestone 1, 2, 3A, 3B and session tests passed."

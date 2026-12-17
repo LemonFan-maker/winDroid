@@ -40,7 +40,9 @@ __declspec(dllimport) void TpReleaseAlpcCompletion(void *);
 
 static const Name endpoint = NAME(L"\\RPC Control\\WindroidCompletionFixture");
 static const Name ready = NAME(L"\\BaseNamedObjects\\WindroidCompletionAccepted");
+static const Name done = NAME(L"\\BaseNamedObjects\\WindroidCompletionDone");
 static const int64_t limit = -35000000;
+static const int64_t now = 0;
 
 static void say(const char *s, U n) {
     H io[2];
@@ -67,8 +69,6 @@ static H queue(void) {
 }
 
 #ifdef SERVER
-static const Name done = NAME(L"\\BaseNamedObjects\\WindroidCompletionDone");
-static const int64_t now = 0;
 static H listener, peer, accepted, finished;
 static U calls;
 
@@ -98,7 +98,7 @@ static void check_unbacked(void) {
 
 static void consume(void) {
     U index = __atomic_add_fetch(&calls, 1, __ATOMIC_SEQ_CST);
-    CHECK(index == 1 || index == 2, 14);
+    CHECK(index >= 1 && index <= 3, 14);
     Msg m = {.guard = 0xaabbccdd};
     H size = 44;
     CHECK(!NtAlpcSendWaitReceivePort(listener, 0, 0, 0, &m, &size, 0, &now), 15);
@@ -108,14 +108,20 @@ static void consume(void) {
         m.value = 0x11112222;
         H h = 0;
         CHECK(!NtAlpcAcceptConnectPort(&h, listener, 0, 0, 0, 0, &m, 0, 1) && h, 18);
+        H pinfo[] = {2, queue()};
+        CHECK(NtAlpcSetInformation(h, 2, pinfo, 16) == 0xc000000d && !NtClose(pinfo[1]), 66);
         __atomic_store_n(&peer, h, __ATOMIC_RELEASE);
         CHECK(!NtReleaseSemaphore(accepted, 1, 0), 19);
-    } else {
+    } else if (index == 2) {
         CHECK((m.type & 255) == 1 && m.value == 0x33445566, 20);
         m.value ^= 0x08070605;
         H h = __atomic_load_n(&peer, __ATOMIC_ACQUIRE);
         CHECK(!NtAlpcSendWaitReceivePort(h, 1, &m, 0, 0, 0, 0, 0), 21);
-        CHECK(!NtReleaseSemaphore(finished, 1, 0), 22);
+    } else {
+        CHECK((m.type & 255) == 1 && m.value == 0x44556677, 67);
+        m.value ^= 0x08070605;
+        H h = __atomic_load_n(&peer, __ATOMIC_ACQUIRE);
+        CHECK(!NtAlpcSendWaitReceivePort(h, 1, &m, 0, 0, 0, 0, 0), 68);
     }
 }
 
@@ -182,12 +188,20 @@ void Entry(void) {
     CHECK(!NtRemoveIoCompletionEx(copy, packet, 1, &count, &limit, 0), 51);
     CHECK(count == 1 && packet[0] == info[0] && !packet[1] && !packet[2] && !packet[3], 52);
     consume();
+    key = 0;
+    apc = 1;
+    io[0] = 1;
+    io[1] = 1;
+    CHECK(!NtRemoveIoCompletion(copy, &key, &apc, io, &limit), 69);
+    CHECK(key == info[0] && !apc && !io[0] && !io[1], 70);
+    consume();
+    CHECK(!NtWaitForSingleObject(finished, 0, &limit), 71);
 #else
     CHECK(!NtWaitForSingleObject(finished, 0, &limit), 26);
     TpWaitForAlpcCompletion(pool, 0);
     CHECK(__atomic_load_n(&observed, __ATOMIC_ACQUIRE) == pool, 29);
 #endif
-    CHECK(__atomic_load_n(&calls, __ATOMIC_ACQUIRE) == 2, 27);
+    CHECK(__atomic_load_n(&calls, __ATOMIC_ACQUIRE) == 3, 27);
     CHECK(!NtClose(__atomic_load_n(&peer, __ATOMIC_ACQUIRE)) && !NtClose(listener), 28);
 #ifdef MANUAL
     CHECK(NtRemoveIoCompletion(copy, 0, 0, 0, &now) == 0x102, 53);
@@ -207,17 +221,33 @@ void Entry(void) {
     H h = 0;
     H size = 44;
     H accepted = semaphore(&ready);
+    H finished = semaphore(&done);
     Msg m = {.length = 4, .total = 44, .value = 0x11002200, .guard = 0x12345678};
     CHECK(!NtAlpcConnectPort(&h, &endpoint, 0, 0, 0, 0, &m, &size, 0, 0, &limit) && h, 31);
     CHECK(m.value == 0x11112222 && m.guard == 0x12345678, 32);
     CHECK(!NtWaitForSingleObject(accepted, 0, &limit), 33);
-    H info[] = {1, queue()};
-    CHECK(NtAlpcSetInformation(h, 2, info, 16) == 0xc000000d && !NtClose(info[1]), 57);
+    H info[] = {0x5566778899aabbccULL, queue()};
+    CHECK(!NtAlpcSetInformation(h, 2, info, 16), 57);
+    CHECK(NtAlpcSetInformation(h, 2, info, 16) == 0xc000000d, 72);
     m.value = 0x33445566;
     CHECK(!NtAlpcSendWaitReceivePort(h, 0x20000, &m, 0, &m, &size, 0, &limit), 34);
     CHECK(m.value == (0x33445566 ^ 0x08070605) && m.guard == 0x12345678, 35);
+    CHECK(NtRemoveIoCompletion(info[1], 0, 0, 0, &now) == 0x102, 73);
+    Msg am = {.length = 4, .total = 44, .value = 0x44556677, .guard = 0x87654321};
+    CHECK(!NtAlpcSendWaitReceivePort(h, 0, &am, 0, 0, 0, 0, 0) && am.id, 74);
+    H key = 0, apc = 1, io[2] = {1, 1};
+    CHECK(!NtRemoveIoCompletion(info[1], &key, &apc, io, &limit), 75);
+    CHECK(key == info[0] && !apc && !io[0] && !io[1], 76);
+    Msg rm = {.guard = 0x87654321};
+    H rsize = 44;
+    CHECK(!NtAlpcSendWaitReceivePort(h, 0, 0, 0, &rm, &rsize, 0, &limit), 77);
+    CHECK(rsize == 44 && (rm.type & 255) == 2 && rm.id == am.id, 78);
+    CHECK(rm.value == (0x44556677 ^ 0x08070605) && rm.guard == 0x87654321, 79);
+    CHECK(NtRemoveIoCompletion(info[1], 0, 0, 0, &now) == 0x102 && !NtClose(info[1]), 80);
     CHECK(!NtClose(h), 36);
-    SAY("PASS client received genuine ALPC accept and changed reply");
+    CHECK(!NtReleaseSemaphore(finished, 1, 0), 81);
+    CHECK(!NtClose(accepted) && !NtClose(finished), 82);
+    SAY("PASS client received genuine ALPC accept, sync and async IOCP replies");
     NtTerminateProcess(~(H)0, 0);
 }
 #endif
