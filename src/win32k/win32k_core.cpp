@@ -24,6 +24,7 @@
 #include <string_view>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <tuple>
 #include <unistd.h>
@@ -294,7 +295,7 @@ void GdiObject::sync_visible_bounds() const {
 void GdiObject::sync_from_dc_attr() {
     if (type != 1 || dc_attr_va <= 0x10000ULL) return;
     const auto* da = reinterpret_cast<const uint8_t*>(dc_attr_va);
-    uint64_t hbr = 0;
+    uint64_t hbr = 0, hf = 0;
     uint32_t cr_bg = 0, cr_fg = 0, cr_br = 0, ta = 0;
     int32_t bm = 0, wo[2] = {0, 0}, vo[2] = {0, 0};
     std::memcpy(&hbr, da + 0xA0, 8);
@@ -303,9 +304,11 @@ void GdiObject::sync_from_dc_attr() {
     std::memcpy(&cr_br, da + 0xC4, 4);
     std::memcpy(&bm, da + 0xE0, 4);
     std::memcpy(&ta, da + 0x114, 4);
+    std::memcpy(&hf, da + 0x128, 8);
     std::memcpy(wo, da + 0x134, 8);
     std::memcpy(vo, da + 0x144, 8);
     if (hbr != 0) sel_brush = hbr;
+    if (hf != 0) sel_font = hf;
     bk_color = colorref_to_argb(cr_bg);
     text_color = colorref_to_argb(cr_fg);
     dc_brush_color = colorref_to_argb(cr_br);
@@ -337,6 +340,7 @@ void GdiObject::sync_to_dc_attr() const {
     std::memcpy(da + 0xC4, &cr_br, 4);
     std::memcpy(da + 0xE0, &bk_mode, 4);
     std::memcpy(da + 0x114, &text_align, 4);
+    std::memcpy(da + 0x128, &sel_font, 8);
     std::memcpy(da + 0x134, wo, 8);
     std::memcpy(da + 0x144, vo, 8);
 }
@@ -668,6 +672,53 @@ const Win32WindowClass* Win32kState::find_window_class(const std::string& name_o
     return find_window_class_by_atom(it->second);
 }
 
+uint64_t Win32kState::set_class_long_ptr(uint64_t hwnd, int32_t index, uint64_t new_val, bool ansi) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto wit = windows_.find(hwnd);
+    if (wit == windows_.end()) return 0;
+    auto& win = wit->second;
+    auto cit = classes_by_atom_.find(win.class_atom);
+    if (cit == classes_by_atom_.end()) return 0;
+    auto& cls = cit->second;
+    uint64_t old_val = 0;
+    switch (index) {
+        case -10: // GCLP_HBRBACKGROUND
+            old_val = cls.hbr_background;
+            cls.hbr_background = new_val;
+            win.hbr_background = new_val;
+            break;
+        case -12: // GCLP_HCURSOR
+            old_val = cls.hcursor;
+            cls.hcursor = new_val;
+            break;
+        case -14: // GCLP_HICON
+            old_val = cls.hicon;
+            cls.hicon = new_val;
+            break;
+        case -16: // GCLP_HMODULE
+            old_val = cls.hinstance;
+            cls.hinstance = new_val;
+            break;
+        case -24: // GCLP_WNDPROC
+            old_val = cls.wnd_proc;
+            cls.wnd_proc = new_val;
+            cls.is_ansi = ansi;
+            break;
+        case -26: // GCL_STYLE
+            old_val = cls.style;
+            cls.style = static_cast<uint32_t>(new_val);
+            win.class_style = cls.style;
+            break;
+        case -34: // GCLP_HICONSM
+            old_val = cls.hicon_sm;
+            cls.hicon_sm = new_val;
+            break;
+        default:
+            break;
+    }
+    return old_val;
+}
+
 uint64_t Win32kState::create_menu(bool is_popup, uint64_t pti) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     ensure_initialized();
@@ -703,7 +754,96 @@ uint64_t Win32kState::create_menu(bool is_popup, uint64_t pti) {
 
 bool Win32kState::destroy_menu(uint64_t hmenu) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
-    return menus_.erase(hmenu) > 0;
+    auto it = menus_.find(hmenu);
+    if (it == menus_.end()) return false;
+    if (it->second.items_va && it->second.items_cap) {
+        ::munmap(reinterpret_cast<void*>(it->second.items_va), it->second.items_cap);
+    }
+    menus_.erase(it);
+    return true;
+}
+
+void Win32kState::sync_menu_struct(uint64_t hmenu) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = menus_.find(hmenu);
+    if (it == menus_.end() || !it->second.menu_struct) return;
+    auto& menu = it->second;
+    const uint32_t count = static_cast<uint32_t>(menu.items.size());
+    constexpr size_t item_stride = 0x70;
+
+    size_t str_bytes = 0;
+    for (const auto& item : menu.items) {
+        str_bytes += (item.text.size() + 2) * 2;
+    }
+    const size_t needed = count ? ((count * item_stride + str_bytes + 4095) & ~size_t(4095)) : 0;
+    if (needed > menu.items_cap) {
+        if (menu.items_va && menu.items_cap) {
+            ::munmap(reinterpret_cast<void*>(menu.items_va), menu.items_cap);
+            menu.items_va = 0;
+            menu.items_cap = 0;
+        }
+        void* p = mmap_win_va(needed, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 4096);
+        if (p != MAP_FAILED) {
+            menu.items_va = reinterpret_cast<uint64_t>(p);
+            menu.items_cap = needed;
+        }
+    }
+
+    uint64_t rg_items = 0;
+    if (count && menu.items_va) {
+        rg_items = menu.items_va;
+        auto* base = reinterpret_cast<uint8_t*>(menu.items_va);
+        std::memset(base, 0, menu.items_cap);
+        size_t str_off = count * item_stride;
+        for (size_t i = 0; i < menu.items.size(); ++i) {
+            const auto& item = menu.items[i];
+            auto* dst = base + i * item_stride;
+            std::memcpy(dst + 0x00, &item.f_type, 4);
+            std::memcpy(dst + 0x04, &item.f_state, 4);
+            std::memcpy(dst + 0x08, &item.w_id, 4);
+            uint64_t sub_ptr = 0;
+            if (item.h_sub_menu) {
+                auto sit = menus_.find(item.h_sub_menu);
+                if (sit != menus_.end()) sub_ptr = sit->second.menu_struct;
+            }
+            std::memcpy(dst + 0x10, &sub_ptr, 8);
+            if (!item.text.empty()) {
+                uint64_t s_va = menu.items_va + str_off;
+                auto* w = reinterpret_cast<uint16_t*>(base + str_off);
+                size_t chars = 0;
+                for (size_t j = 0; j < item.text.size();) {
+                    uint8_t c = static_cast<uint8_t>(item.text[j]);
+                    uint32_t cp = c;
+                    if (c < 0x80) {
+                        j += 1;
+                    } else if ((c & 0xE0) == 0xC0 && j + 1 < item.text.size()) {
+                        cp = ((c & 0x1Fu) << 6) | (static_cast<uint8_t>(item.text[j + 1]) & 0x3Fu);
+                        j += 2;
+                    } else if ((c & 0xF0) == 0xE0 && j + 2 < item.text.size()) {
+                        cp = ((c & 0x0Fu) << 12) |
+                            ((static_cast<uint8_t>(item.text[j + 1]) & 0x3Fu) << 6) |
+                            (static_cast<uint8_t>(item.text[j + 2]) & 0x3Fu);
+                        j += 3;
+                    } else {
+                        cp = '?';
+                        j += 1;
+                    }
+                    w[chars++] = static_cast<uint16_t>(cp);
+                }
+                w[chars] = 0;
+                str_off += (chars + 1) * 2;
+                uint32_t cch = static_cast<uint32_t>(chars);
+                std::memcpy(dst + 0x28, &s_va, 8);
+                std::memcpy(dst + 0x30, &cch, 4);
+            }
+            std::memcpy(dst + 0x38, &item.item_data, 8);
+        }
+    }
+
+    auto* ms = reinterpret_cast<uint8_t*>(menu.menu_struct);
+    std::memcpy(ms + 0x20, &rg_items, 8);
+    std::memcpy(ms + 0x2C, &count, 4);
+    std::memcpy(ms + 0x30, &count, 4);
 }
 
 Win32Menu* Win32kState::get_menu(uint64_t hmenu) {
@@ -1555,6 +1695,9 @@ uint64_t Win32kState::reparent_window(uint64_t hwnd, uint64_t new_parent) {
         }
     }
     w.parent = new_parent;
+    if (old_parent == 0 && new_parent != 0 && SessionClient::instance().is_connected()) {
+        SessionClient::instance().destroy_surface(hwnd);
+    }
     sync_window_rects(hwnd);
     return old_parent ? old_parent : 0x10000ULL;
 }
@@ -1719,15 +1862,68 @@ void Win32kState::discard_paint_dcs(uint32_t tid, uint64_t hwnd) {
 }
 
 std::shared_ptr<GdiObject> Win32kState::get_bitmap(uint64_t h) {
+    {
+        std::lock_guard lock(state_mu_);
+        auto it = bitmaps_.find(h);
+        if (it != bitmaps_.end()) return it->second;
+    }
+    if ((h & 0x800000ULL) == 0 || !SessionClient::instance().is_connected()) return nullptr;
+    SessionBitmapMeta meta{};
+    int fd = -1;
+    if (!SessionClient::instance().query_session_bitmap(h, meta, fd) || fd < 0) return nullptr;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        ::close(fd);
+        return nullptr;
+    }
+    const uint64_t fsize = static_cast<uint64_t>(st.st_size);
+    const uint64_t fd_key = (static_cast<uint64_t>(st.st_dev) << 32) ^ static_cast<uint64_t>(st.st_ino);
+    if (meta.offset > fsize || meta.bytes > fsize - meta.offset) {
+        ::close(fd);
+        return nullptr;
+    }
+    static std::mutex map_mu;
+    static std::unordered_map<uint64_t, std::pair<std::shared_ptr<void>, uint64_t>> mapped_sections;
+    std::shared_ptr<void> mapping;
+    {
+        std::lock_guard lock(map_mu);
+        auto it = mapped_sections.find(fd_key);
+        if (it != mapped_sections.end() && it->second.second >= fsize) {
+            mapping = it->second.first;
+        } else {
+            void* base = mmap_win_va(fsize, PROT_READ, MAP_SHARED, fd, 0, 65536);
+            if (base != MAP_FAILED) {
+                mapping = std::shared_ptr<void>(base, [len = static_cast<size_t>(fsize)](void* p) {
+                    ::munmap(p, len);
+                });
+                mapped_sections[fd_key] = {mapping, fsize};
+            }
+        }
+    }
+    ::close(fd);
+    if (!mapping) return nullptr;
+
+    auto obj = std::make_shared<GdiObject>();
+    obj->handle = h;
+    obj->type = 5;
+    obj->width = meta.width;
+    obj->height = meta.height;
+    obj->dib_bpp = meta.bpp;
+    obj->dib_top_down = meta.top_down != 0;
+    obj->session_dib = true;
+    obj->dib_mapping = mapping;
+    obj->dib_bits_va = reinterpret_cast<uint64_t>(mapping.get()) + meta.offset;
     std::lock_guard lock(state_mu_);
-    auto it = bitmaps_.find(h);
-    return it == bitmaps_.end() ? nullptr : it->second;
+    auto [it, inserted] = bitmaps_.emplace(h, std::move(obj));
+    return it->second;
 }
 
 uint64_t Win32kState::select_bitmap(uint64_t hdc, uint64_t h) {
+    auto bmp = get_bitmap(h);
+    if (!bmp) return 0;
     std::lock_guard lock(state_mu_);
     auto* dc = get_gdi_object(hdc);
-    if (!dc || dc->type != 1 || !bitmaps_.contains(h)) return 0;
+    if (!dc || dc->type != 1) return 0;
     const uint64_t prev = dc->sel_bmp ? dc->sel_bmp : h;
     dc->sel_bmp = h;
     return prev;
@@ -1943,7 +2139,7 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
         }
 
         auto draw_children = [&](auto&& self, uint64_t parent_hwnd, int ox, int oy, int depth) -> void {
-            if (depth > 8) return;
+            if (depth > 16) return;
             for (uint64_t ch_hwnd : window_order_) {
                 const auto* ch = get_window(ch_hwnd);
                 if (!ch || ch->parent != parent_hwnd || !ch->visible) continue;
@@ -2192,7 +2388,7 @@ void Win32kState::sync_session_surfaces() {
         auto tit = windows_.find(top_hwnd);
         if (tit == windows_.end()) continue;
         const Win32Window& win = tit->second;
-        if (win.parent != 0) continue;
+        if (win.parent != 0 || (win.style & 0x40000000u) != 0) continue;
 
         int ox = 0, oy = 0, ow = 0, oh = 0;
         compute_top_window_rect(win, ox, oy, ow, oh);

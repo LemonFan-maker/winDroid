@@ -56,6 +56,8 @@ struct Win32MenuItem {
 struct Win32Menu {
     uint64_t hmenu = 0;
     uint64_t menu_struct = 0;
+    uint64_t items_va = 0;
+    size_t items_cap = 0;
     bool is_popup = false;
     std::vector<Win32MenuItem> items;
 };
@@ -130,6 +132,7 @@ struct Win32Window {
     uint64_t hwnd = 0;
     uint32_t owner_tid = 0;
     uint64_t parent = 0;
+    uint64_t owner_hwnd = 0;
     uint64_t menu_or_id = 0;
     uint64_t hmenu = 0;
     uint64_t hinstance = 0;
@@ -262,6 +265,7 @@ public:
     bool unregister_window_class(const std::string& name_or_atom);
     const Win32WindowClass* find_window_class(const std::string& name_or_atom) const;
     const Win32WindowClass* find_window_class_by_atom(uint16_t atom) const;
+    uint64_t set_class_long_ptr(uint64_t hwnd, int32_t index, uint64_t new_val, bool ansi);
 
     uint64_t create_window(const Win32Window& spec, uint64_t pti);
     bool destroy_window(uint64_t hwnd);
@@ -284,6 +288,7 @@ public:
 
     uint64_t create_menu(bool is_popup, uint64_t pti);
     bool destroy_menu(uint64_t hmenu);
+    void sync_menu_struct(uint64_t hmenu);
     Win32Menu* get_menu(uint64_t hmenu);
     const Win32Menu* get_menu(uint64_t hmenu) const;
 

@@ -83,6 +83,8 @@ public:
 
     int measure_text_width(const std::string& utf8, int pixel_height);
 
+    int measure_codepoint_advance(uint32_t codepoint, int pixel_height);
+
     int draw_text_line(uint32_t* dst, int dst_w, int dst_h,
         int x, int y_top,
         const std::string& utf8,

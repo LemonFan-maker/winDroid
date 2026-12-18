@@ -10,6 +10,12 @@
 
 namespace ntkernel {
 namespace {
+bool is_invisible_control(uint32_t codepoint) {
+    return (codepoint >= 0x200Bu && codepoint <= 0x200Fu) ||
+        (codepoint >= 0x202Au && codepoint <= 0x202Eu) ||
+        (codepoint >= 0x2066u && codepoint <= 0x2069u) || codepoint == 0xFEFFu;
+}
+
 inline void blend_pixel_argb(uint32_t* dst, int dst_w, int dst_h,
     int x, int y, uint32_t argb_color, uint8_t coverage) {
     if (x < 0 || y < 0 || x >= dst_w || y >= dst_h || coverage == 0) return;
@@ -772,14 +778,15 @@ const GlyphBitmap& FontEngine::get_glyph(uint32_t codepoint, int pixel_height) {
 int FontEngine::measure_text_width(const std::string& utf8, int pixel_height) {
     int w = 0;
     for (uint32_t cp : utf8_to_codepoints(utf8)) {
-        if (cp == '\r' || cp == '\n') continue;
-        if (cp == '\t') {
-            w += get_glyph(' ', pixel_height).advance * 4;
-            continue;
-        }
-        w += get_glyph(cp, pixel_height).advance;
+        w += measure_codepoint_advance(cp, pixel_height);
     }
     return w;
+}
+
+int FontEngine::measure_codepoint_advance(uint32_t codepoint, int pixel_height) {
+    if (is_invisible_control(codepoint) || codepoint == '\r' || codepoint == '\n') return 0;
+    if (codepoint == '\t') return get_glyph(' ', pixel_height).advance * 4;
+    return get_glyph(codepoint, pixel_height).advance;
 }
 
 int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
@@ -798,6 +805,7 @@ int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
 
     for (uint32_t cp : utf8_to_codepoints(utf8)) {
         if (cp == '\r' || cp == '\n') continue;
+        if (is_invisible_control(cp)) continue;
         if (cp == '&') continue;
         if (cp == '\t') {
             pen_x += get_glyph(' ', pixel_height).advance * 4;
@@ -849,7 +857,7 @@ void FontEngine::draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
     std::vector<StyledChar> chars;
     if (!parse_syslink) {
         for (uint32_t cp : utf8_to_codepoints(utf8)) {
-            chars.push_back({cp, false});
+            if (!is_invisible_control(cp)) chars.push_back({cp, false});
         }
     } else {
         bool in_link = false;
@@ -877,7 +885,9 @@ void FontEngine::draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
             else if ((c & 0xF0u) == 0xE0u && i + 2 < utf8.size()) step = 3;
             else if ((c & 0xF8u) == 0xF0u && i + 3 < utf8.size()) step = 4;
             auto cps = utf8_to_codepoints(utf8.substr(i, step));
-            for (uint32_t cp : cps) chars.push_back({cp, in_link});
+            for (uint32_t cp : cps) {
+                if (!is_invisible_control(cp)) chars.push_back({cp, in_link});
+            }
             i += step;
         }
     }
