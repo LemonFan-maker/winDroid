@@ -1071,14 +1071,55 @@ NTSTATUS sys_NtUserGetOemBitmapSize(TrapFrame& tf) {
     return 1;
 }
 
+std::mutex g_hooks_mu;
+std::unordered_set<uint64_t> g_hooks;
+
 NTSTATUS sys_NtUserSetWindowsHookEx(TrapFrame& tf) {
     static std::atomic<uint64_t> s_hook_id{0x50001ULL};
-    tf.x[0] = s_hook_id.fetch_add(1);
+    uint64_t h = s_hook_id.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(g_hooks_mu);
+        g_hooks.insert(h);
+    }
+    tf.x[0] = h;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtUserAddClipboardFormatListener(TrapFrame& /*tf*/) { return 1; }
+NTSTATUS sys_NtUserUnhookWindowsHookEx(TrapFrame& tf) {
+    uint64_t h = arg_at(tf, 0);
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hooks_mu);
+        removed = g_hooks.erase(h) != 0;
+    }
+    if (!removed) return user_failure(tf, 1404, 0);
+    return 1;
+}
+
+NTSTATUS sys_NtUserAddClipboardFormatListener(TrapFrame& tf) {
+    int r = Win32kState::instance().add_clipboard_listener(arg_at(tf, 0));
+    if (r < 0) return user_failure(tf, 1400, 0);
+    if (r == 0) return user_failure(tf, 87, 0);
+    return 1;
+}
+
+NTSTATUS sys_NtUserRemoveClipboardFormatListener(TrapFrame& tf) {
+    int r = Win32kState::instance().remove_clipboard_listener(arg_at(tf, 0));
+    if (r < 0) return user_failure(tf, 1400, 0);
+    if (r == 0) return user_failure(tf, 87, 0);
+    return 1;
+}
+
+NTSTATUS sys_NtUserGetClipboardSequenceNumber(TrapFrame& /*tf*/) {
+    return static_cast<NTSTATUS>(Win32kState::instance().clipboard_seq());
+}
+
+NTSTATUS sys_NtUserGetClipboardOwner(TrapFrame& tf) {
+    tf.x[0] = Win32kState::instance().clipboard_owner();
+    tf.preserve_x0 = true;
+    return STATUS_SUCCESS;
+}
 NTSTATUS sys_NtUserGetDpiForCurrentProcess(TrapFrame& /*tf*/) { return 96; }
 NTSTATUS sys_NtUserTraceLoggingSendMixedModeTelemetry(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 
@@ -1835,7 +1876,11 @@ NTSTATUS sys_NtUserGetWindowRect(TrapFrame& tf) {
     auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
     if (!rc) return 0;
     if (auto* win = Win32kState::instance().get_window(hwnd)) {
-        rc[0] = win->x; rc[1] = win->y; rc[2] = win->x + win->w; rc[3] = win->y + win->h;
+        if (win->wnd_struct) {
+            std::memcpy(rc, reinterpret_cast<const uint8_t*>(win->wnd_struct) + 0x58, 16);
+        } else {
+            rc[0] = win->x; rc[1] = win->y; rc[2] = win->x + win->w; rc[3] = win->y + win->h;
+        }
         return 1;
     }
     return 0;
@@ -1905,6 +1950,27 @@ NTSTATUS sys_NtUserInvalidateRect(TrapFrame& tf) {
         if (win->visible && win->wnd_proc > 0x10000ULL) {
             Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
         }
+    }
+    RemoteDisplayServer::instance().bump_revision();
+    return 1;
+}
+
+NTSTATUS sys_NtUserInvalidateRgn(TrapFrame& tf) {
+    uint64_t hwnd = arg_at(tf, 0);
+    uint64_t hrgn_h = arg_at(tf, 1);
+    bool erase = arg_at(tf, 2) != 0;
+    auto& state = Win32kState::instance();
+    auto* win = state.get_window(hwnd);
+    if (!win || win->destroyed) return 0;
+    if (hrgn_h != 0) {
+        auto* hrgn = state.get_gdi_object(hrgn_h);
+        if (!hrgn || hrgn->type != 4) return 0;
+        GdiRect box{};
+        if (auto r = hrgn->region(); r && r->complexity(box) == 1) return 1;
+    }
+    mark_window_dirty(win, true, erase);
+    if (win->visible && win->wnd_proc > 0x10000ULL) {
+        state.post_message(hwnd, 0x000Fu, 0, 0);
     }
     RemoteDisplayServer::instance().bump_revision();
     return 1;
@@ -3836,6 +3902,13 @@ NTSTATUS sys_NtUserCreateAcceleratorTable(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtUserDestroyAcceleratorTable(TrapFrame& tf) {
+    uint64_t haccel = arg_at(tf, 0);
+    if (!haccel) return 0;
+    std::lock_guard<std::mutex> lk(g_accel_mu);
+    return g_accels.erase(haccel) ? 1 : 0;
+}
+
 NTSTATUS sys_NtUserTranslateAccelerator(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     uint64_t haccel = arg_at(tf, 1);
@@ -4888,6 +4961,12 @@ REGISTER_NT_SYSCALL(NtUserQueryDisplayConfig, 0xFFFF, sys_NtUserQueryDisplayConf
 REGISTER_NT_SYSCALL(NtUserDisplayConfigGetDeviceInfo, 0xFFFF, sys_NtUserDisplayConfigGetDeviceInfo);
 REGISTER_NT_SYSCALL(NtUserGetKeyboardState, 0xFFFF, sys_NtUserGetKeyboardState);
 REGISTER_NT_SYSCALL(NtUserGetCursorInfo, 0xFFFF, sys_NtUserGetCursorInfo);
+REGISTER_NT_SYSCALL(NtUserInvalidateRgn, 0xFFFF, sys_NtUserInvalidateRgn);
+REGISTER_NT_SYSCALL(NtUserDestroyAcceleratorTable, 0xFFFF, sys_NtUserDestroyAcceleratorTable);
+REGISTER_NT_SYSCALL(NtUserUnhookWindowsHookEx, 0xFFFF, sys_NtUserUnhookWindowsHookEx);
+REGISTER_NT_SYSCALL(NtUserRemoveClipboardFormatListener, 0xFFFF, sys_NtUserRemoveClipboardFormatListener);
+REGISTER_NT_SYSCALL(NtUserGetClipboardSequenceNumber, 0xFFFF, sys_NtUserGetClipboardSequenceNumber);
+REGISTER_NT_SYSCALL(NtUserGetClipboardOwner, 0xFFFF, sys_NtUserGetClipboardOwner);
 }
 
 void link_syscalls_win32k_user() {}

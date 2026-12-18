@@ -201,14 +201,14 @@ bool GdiObject::set_region_rect(int32_t l, int32_t t, int32_t r, int32_t b) {
     return true;
 }
 
-void GdiObject::sync_from_dib() {
+void GdiObject::sync_from_dib(bool preserve_alpha) {
     if (type != 5 || dib_bits_va == 0 || width <= 0 || height <= 0) return;
     size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
     if (pixels.size() != total) pixels.assign(total, 0xFF000000u);
 
     const auto* src_bytes = reinterpret_cast<const uint8_t*>(dib_bits_va);
     if (dib_bpp == 32) {
-        bool has_alpha = dib_mapping != nullptr;
+        bool has_alpha = preserve_alpha || dib_mapping != nullptr;
         bool has_rgb = false;
         for (int y = 0; y < height && !has_alpha; ++y) {
             const auto* srow = reinterpret_cast<const uint32_t*>(src_bytes + static_cast<size_t>(y) * width * 4);
@@ -295,23 +295,27 @@ void GdiObject::sync_visible_bounds() const {
 void GdiObject::sync_from_dc_attr() {
     if (type != 1 || dc_attr_va <= 0x10000ULL) return;
     const auto* da = reinterpret_cast<const uint8_t*>(dc_attr_va);
-    uint64_t hbr = 0, hf = 0;
-    uint32_t cr_bg = 0, cr_fg = 0, cr_br = 0, ta = 0;
+    uint64_t hbr = 0, hp = 0, hf = 0;
+    uint32_t cr_bg = 0, cr_fg = 0, cr_br = 0, cr_pn = 0, ta = 0;
     int32_t bm = 0, wo[2] = {0, 0}, vo[2] = {0, 0};
     std::memcpy(&hbr, da + 0xA0, 8);
+    std::memcpy(&hp, da + 0xA8, 8);
     std::memcpy(&cr_bg, da + 0xB4, 4);
     std::memcpy(&cr_fg, da + 0xBC, 4);
     std::memcpy(&cr_br, da + 0xC4, 4);
+    std::memcpy(&cr_pn, da + 0xCC, 4);
     std::memcpy(&bm, da + 0xE0, 4);
     std::memcpy(&ta, da + 0x114, 4);
     std::memcpy(&hf, da + 0x128, 8);
     std::memcpy(wo, da + 0x134, 8);
     std::memcpy(vo, da + 0x144, 8);
     if (hbr != 0) sel_brush = hbr;
+    if (hp != 0) sel_pen = hp;
     if (hf != 0) sel_font = hf;
     bk_color = colorref_to_argb(cr_bg);
     text_color = colorref_to_argb(cr_fg);
     dc_brush_color = colorref_to_argb(cr_br);
+    dc_pen_color = colorref_to_argb(cr_pn);
     if (bm == 1 || bm == 2) bk_mode = bm;
     text_align = ta;
     win_org_x = wo[0];
@@ -329,15 +333,19 @@ void GdiObject::sync_to_dc_attr() const {
     uint32_t cr_bg = argb_to_cr(bk_color);
     uint32_t cr_fg = argb_to_cr(text_color);
     uint32_t cr_br = argb_to_cr(dc_brush_color);
+    uint32_t cr_pn = argb_to_cr(dc_pen_color);
     int32_t wo[2] = {win_org_x, win_org_y};
     int32_t vo[2] = {vp_org_x, vp_org_y};
     std::memcpy(da + 0xA0, &sel_brush, 8);
+    std::memcpy(da + 0xA8, &sel_pen, 8);
     std::memcpy(da + 0xB0, &cr_bg, 4);
     std::memcpy(da + 0xB4, &cr_bg, 4);
     std::memcpy(da + 0xB8, &cr_fg, 4);
     std::memcpy(da + 0xBC, &cr_fg, 4);
     std::memcpy(da + 0xC0, &cr_br, 4);
     std::memcpy(da + 0xC4, &cr_br, 4);
+    std::memcpy(da + 0xC8, &cr_pn, 4);
+    std::memcpy(da + 0xCC, &cr_pn, 4);
     std::memcpy(da + 0xE0, &bk_mode, 4);
     std::memcpy(da + 0x114, &text_align, 4);
     std::memcpy(da + 0x128, &sel_font, 8);
@@ -865,12 +873,14 @@ uint64_t Win32kState::set_cursor(uint64_t hcur) {
 }
 
 bool Win32kState::open_clipboard(uint64_t hwnd) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
     clipboard_open_ = true;
     clipboard_owner_ = hwnd;
     return true;
 }
 
 bool Win32kState::close_clipboard() {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
     clipboard_open_ = false;
     return true;
 }
@@ -879,12 +889,39 @@ bool Win32kState::empty_clipboard() {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     clipboard_data_.clear();
     clipboard_blobs_.clear();
+    ++clipboard_seq_;
     return true;
+}
+
+uint64_t Win32kState::clipboard_owner() const {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    return clipboard_owner_;
+}
+
+uint32_t Win32kState::clipboard_seq() const {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    return clipboard_seq_;
+}
+
+int Win32kState::add_clipboard_listener(uint64_t hwnd) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || it->second.destroyed) return -1;
+    if (!clipboard_listeners_.insert(hwnd).second) return 0;
+    return 1;
+}
+
+int Win32kState::remove_clipboard_listener(uint64_t hwnd) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || it->second.destroyed) return -1;
+    return clipboard_listeners_.erase(hwnd) ? 1 : 0;
 }
 
 uint64_t Win32kState::set_clipboard_data(uint32_t format, uint64_t data_handle) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     clipboard_data_[format] = data_handle;
+    ++clipboard_seq_;
     return data_handle;
 }
 
@@ -1622,6 +1659,8 @@ bool Win32kState::destroy_window(uint64_t hwnd) {
     bool was_top = (it->second.parent == 0);
     it->second.visible = false;
     if (capture_hwnd_ == hwnd) set_capture(0);
+    if (clipboard_owner_ == hwnd) clipboard_owner_ = 0;
+    clipboard_listeners_.erase(hwnd);
     if (was_top && SessionClient::instance().is_connected()) {
         SessionClient::instance().destroy_surface(hwnd);
     }
@@ -2138,8 +2177,9 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
             }
         }
 
-        auto draw_children = [&](auto&& self, uint64_t parent_hwnd, int ox, int oy, int depth) -> void {
-            if (depth > 16) return;
+        auto draw_children = [&](auto&& self, uint64_t parent_hwnd, int ox, int oy,
+            int cl, int ct, int cr, int cb, int depth) -> void {
+            if (depth > 16 || cl >= cr || ct >= cb) return;
             for (uint64_t ch_hwnd : window_order_) {
                 const auto* ch = get_window(ch_hwnd);
                 if (!ch || ch->parent != parent_hwnd || !ch->visible) continue;
@@ -2149,15 +2189,22 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
                 int cw = ch->w;
                 int ch_h = ch->h;
                 if (ch->x + cw <= 0 || ch->y + ch_h <= 0 || cw <= 0 || ch_h <= 0) continue;
+                int nl = std::max(cl, cx);
+                int nt = std::max(ct, cy);
+                int nr = std::min(cr, cx + cw);
+                int nb = std::min(cb, cy + ch_h);
+                if (nl >= nr || nt >= nb) continue;
                 std::string cls_lo = lower_ascii(ch->class_name);
 
                 bool has_painted = false;
                 if (cw > 0 && ch_h > 0 && ch->client_canvas.size() == static_cast<size_t>(cw) * ch_h) {
-                    int max_py = std::min(ch_h, std::max(0, client_y + client_h - cy));
-                    int max_px = std::min(cw, std::max(0, client_x + client_w - cx));
-                    for (int py = 0; py < max_py; ++py) {
+                    int py0 = nt - cy;
+                    int py1 = nb - cy;
+                    int px0 = nl - cx;
+                    int px1 = nr - cx;
+                    for (int py = py0; py < py1; ++py) {
                         const uint32_t* srow = ch->client_canvas.data() + static_cast<size_t>(py) * cw;
-                        for (int px = 0; px < max_px; ++px) {
+                        for (int px = px0; px < px1; ++px) {
                             if ((srow[px] >> 24) != 0) {
                                 has_painted = true;
                                 blend_px(fb, fw, fh, cx + px, cy + py, srow[px]);
@@ -2173,7 +2220,7 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
                         int bh = std::min(ch_h, std::max(0, client_y + client_h - cy));
                         draw_rect_border(fb, fw, fh, cx, cy, bw, bh, 0xFFA0A0A0u);
                     }
-                    self(self, ch->hwnd, cx, cy, depth + 1);
+                    self(self, ch->hwnd, cx, cy, nl, nt, nr, nb, depth + 1);
                     continue;
                 }
 
@@ -2340,10 +2387,11 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
                             ch->title, 12, 0xFF000000u);
                     }
                 }
-                self(self, ch->hwnd, cx, cy, depth + 1);
+                self(self, ch->hwnd, cx, cy, nl, nt, nr, nb, depth + 1);
             }
         };
-        draw_children(draw_children, win.hwnd, client_x, client_y, 0);
+        draw_children(draw_children, win.hwnd, client_x, client_y,
+            client_x, client_y, client_x + client_w, client_y + client_h, 0);
 
         if (caret_.hwnd == win.hwnd && caret_.visible) {
             int car_x = client_x + caret_.x;

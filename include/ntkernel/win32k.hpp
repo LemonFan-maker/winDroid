@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ntkernel {
@@ -221,7 +222,7 @@ struct GdiObject {
     bool session_dib = false;
     bool rgb_dib = false;
 
-    void sync_from_dib();
+    void sync_from_dib(bool preserve_alpha = false);
     void sync_to_dib() const;
     void sync_from_dc_attr();
     void sync_to_dc_attr() const;
@@ -337,6 +338,10 @@ public:
     bool open_clipboard(uint64_t hwnd);
     bool close_clipboard();
     bool empty_clipboard();
+    uint64_t clipboard_owner() const;
+    uint32_t clipboard_seq() const;
+    int add_clipboard_listener(uint64_t hwnd);
+    int remove_clipboard_listener(uint64_t hwnd);
     uint64_t set_clipboard_data(uint32_t format, uint64_t data_handle);
     uint64_t get_clipboard_data(uint32_t format) const;
     bool is_clipboard_format_available(uint32_t format) const;
@@ -461,6 +466,8 @@ private:
     Win32CaretState caret_{};
     bool clipboard_open_ = false;
     uint64_t clipboard_owner_ = 0;
+    uint32_t clipboard_seq_ = 1;
+    std::unordered_set<uint64_t> clipboard_listeners_;
     std::unordered_map<uint32_t, uint64_t> clipboard_data_;
     std::unordered_map<uint64_t, std::vector<uint8_t>> clipboard_blobs_;
 
