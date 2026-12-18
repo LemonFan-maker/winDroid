@@ -9,15 +9,18 @@ typedef struct {
 } String;
 
 typedef struct {
-    uint8_t pad[0x70];
+    uint8_t pad[0x60];
+    String image;
     String command;
 } Params;
 
 _Static_assert(sizeof(wchar_t) == 2, "UTF-16");
+_Static_assert(offsetof(Params, image) == 0x60, "ImagePathName");
 _Static_assert(offsetof(Params, command) == 0x70, "CommandLine");
 
 static const wchar_t ascii[] = L"A  \"one two\" ";
 static const wchar_t unicode[] = L"U  \"\u00e9\u684c\u9762\U0001f30d\" ";
+static const wchar_t sym_image[] = L"C:\\Windows\\guest.exe";
 
 static int equal(String s, const wchar_t* expected, size_t count) {
     if (s.length != count * 2 || s.capacity != (count + 1) * 2) return 0;
@@ -41,6 +44,8 @@ uint64_t Entry(const uint8_t* peb) {
         for (size_t i = 1; i < 510; ++i)
             if (s.ptr[i] != L'a') return 14;
         return 'X';
+    case L'I':
+        return equal(p->image, sym_image, sizeof(sym_image) / 2 - 1) ? 'I' : 16;
     default:
         return 15;
     }

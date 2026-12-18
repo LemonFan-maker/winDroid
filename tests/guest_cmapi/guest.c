@@ -52,7 +52,8 @@ __declspec(dllimport) __declspec(noreturn) void ExitProcess(U);
 #define check(expr) do { if (!(expr)) ExitProcess(__LINE__); } while (0)
 
 static const W path[] = L"\\Device\\DeviceApi\\CMApi";
-static const W sibling[] = L"\\Device\\DeviceApi\\CMNotify";
+static const W notify_path[] = L"\\Device\\DeviceApi\\CMNotify";
+static const W sibling[] = L"\\Device\\DeviceApi\\NoSuchDevice";
 static W ids[65536];
 static U output[32778];
 static const U code = 0x470803;
@@ -99,6 +100,17 @@ void Entry(void) {
     name = (Name){sizeof(sibling)-2, sizeof(sibling), sibling};
     check(NtOpenFile(&file, read, &oa, &io, 0, 0) != 0);
     check(!file && io.status == 1 && io.information == 2);
+    name = (Name){sizeof(notify_path)-2, sizeof(notify_path), notify_path};
+    check(NtOpenFile(&file, read, &oa, &io, 0, 0) == 0 && file);
+    static uint8_t notify_in[520];
+    H notify_id = 0;
+    check(NtDeviceIoControlFile(file, 0, 0, 0, &io, 0x00470800, notify_in, 16, &notify_id, sizeof(notify_id)) == invalid);
+    check(NtDeviceIoControlFile(file, 0, 0, 0, &io, 0x00470800, notify_in, sizeof(notify_in), &notify_id, sizeof(notify_id)) == 0);
+    check(notify_id != 0 && io.information == sizeof(notify_id));
+    check(NtDeviceIoControlFile(file, 0, 0, 0, &io, 0x0047080c, 0, 0, 0, 0) == 0);
+    check(NtDeviceIoControlFile(file, 0, 0, 0, &io, 0x00470804, 0, 0, 0, 0) == bad_request);
+    check(NtClose(file) == 0);
+    file = 0;
     name = (Name){sizeof(path)-2, sizeof(path), path};
     check(NtOpenFile(&file, read, &oa, &io, 0, 0) == 0 && file);
     check(io.status == 0 && io.information == 1);

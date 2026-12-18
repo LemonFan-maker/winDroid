@@ -17,15 +17,27 @@ typedef struct {
     U priority, base_priority;
 } ThreadBasicInfo;
 
+typedef struct {
+    U allocated;
+    U valid;
+    U flags;
+    U pad;
+    H section;
+    H view_base;
+    H view_size;
+} ViewMsgAttr;
+
 #ifdef SERVER
 NT(NtAlpcCreatePort, 0x007d, H *, const Attr *, H)
 NT(NtAlpcSendWaitReceivePort, 0x008a, H, U, Msg *, H, Msg *, H *, H, const int64_t *)
 NT(NtAlpcOpenSenderThread, 0x7002, H *, H, const Msg *, U, U, const Attr *)
 NT(NtAlpcAcceptConnectPort, 0x0079, H *, H, U, H, H, H, Msg *, H, U)
+NT(NtAlpcDeleteSectionView, 0x7007, H, U, H)
+NT(NtAlpcDeletePortSection, 0x7008, H, U, H)
 
 void Entry(void) {
     Attr attr = {sizeof(attr), 0, &endpoint, 0x40, 0, 0};
-    H listener = 0, peer = 0, thread = 0;
+    H listener = 0, peer = 0, async_peer = 0, thread = 0;
     CHECK(!NtAlpcCreatePort(&listener, &attr, 0) && listener);
     SAY("READY");
 
@@ -45,16 +57,40 @@ void Entry(void) {
     msg.sender_pid = info.pid;
     msg.sender_tid = info.tid;
     CHECK(!NtAlpcAcceptConnectPort(&peer, listener, 0, 0, 0, 0, &msg, 0, 1) && peer);
-    CHECK(!NtClose(peer) && !NtClose(listener));
-    PASS("NtAlpcOpenSenderThread");
+
+    // second connection is async connect (flags=0, message=NULL)
+    size = sizeof(msg);
+    CHECK(!NtAlpcSendWaitReceivePort(listener, 0, 0, 0, &msg, &size, 0, &limit));
+    CHECK((msg.type & 255) == 10 && msg.id);
+    CHECK(!NtAlpcAcceptConnectPort(&async_peer, listener, 0, 0, 0, 0, &msg, 0, 1) && async_peer);
+    // receive 16KB ALPC data view on async_peer and verify contents
+    ViewMsgAttr recv_attr = {.allocated = 0x40000000u, .valid = 0};
+    size = sizeof(msg);
+    CHECK(!NtAlpcSendWaitReceivePort(listener, 0, 0, 0, &msg, &size, (H)&recv_attr, &limit));
+    CHECK((msg.type & 255) == 1 && msg.id);
+    CHECK((recv_attr.valid & 0x40000000u) && recv_attr.view_base && recv_attr.view_size == 16384);
+    const uint8_t *vbytes = (const uint8_t *)recv_attr.view_base;
+    CHECK(vbytes[0] == 0x5a && vbytes[8191] == 0xa5 && vbytes[16383] == 0x3c);
+    CHECK(!NtAlpcDeleteSectionView(listener, 0, recv_attr.view_base));
+    CHECK(!NtAlpcDeletePortSection(listener, 0, recv_attr.section));
+    CHECK(!NtAlpcSendWaitReceivePort(async_peer, 1, &msg, 0, 0, 0, 0, 0));
+
+    CHECK(!NtClose(async_peer) && !NtClose(peer) && !NtClose(listener));
+    PASS("NtAlpcOpenSenderThread PortSection View");
 }
 #else
 NT(NtAlpcConnectPort, 0x007e, H *, const Name *, H, H, U, const uint8_t *, Msg *, H *, H, H, const int64_t *)
+NT(NtAlpcQueryInformation, 0x7003, H, U, void *, U, U *)
+NT(NtAlpcSendWaitReceivePort, 0x008a, H, U, Msg *, H, Msg *, H *, H, const int64_t *)
+NT(NtAlpcCreatePortSection, 0x7004, H, U, H, H, H *, H *)
+NT(NtAlpcCreateSectionView, 0x7005, H, U, void *)
+NT(NtAlpcDeleteSectionView, 0x7007, H, U, H)
+NT(NtAlpcDeletePortSection, 0x7008, H, U, H)
 
 void Entry(void) {
     static const uint8_t local_service[] = {1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0};
     static const uint8_t system[] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
-    H port = 0;
+    H port = 0, async_port = 0;
     Msg msg = {.length = 2 * sizeof(H), .total = sizeof(msg)};
     H size = sizeof(msg);
     CHECK(NtAlpcConnectPort(&port, &endpoint, 0, 0, 0, local_service, &msg, &size, 0, 0, &limit) == 0xc0000022);
@@ -63,7 +99,35 @@ void Entry(void) {
     ThreadBasicInfo self;
     CHECK(!NtQueryInformationThread((H)-2, 0, &self, sizeof(self), 0));
     CHECK(size == sizeof(msg) && msg.sender_pid == self.pid && msg.sender_tid == self.tid);
-    CHECK(!NtClose(port));
-    PASS("NtAlpcConnectPort RequiredServerSid");
+
+    U sess_info[2] = {0, 0}, ret_len = 0;
+    CHECK(NtAlpcQueryInformation(port, 3, sess_info, 4, &ret_len) == 0xc0000004u);
+    CHECK(!NtAlpcQueryInformation(port, 3, sess_info, sizeof(sess_info), &ret_len));
+    CHECK(ret_len == sizeof(sess_info) && sess_info[0] == 1 && sess_info[1] && sess_info[1] != (U)self.pid);
+
+    CHECK(!NtAlpcConnectPort(&async_port, &endpoint, 0, 0, 0, system, 0, 0, 0, 0, &limit) && async_port);
+    U async_sess[2] = {0, 0};
+    CHECK(!NtAlpcQueryInformation(async_port, 3, async_sess, sizeof(async_sess), &ret_len));
+    CHECK(async_sess[0] == 1 && async_sess[1] == sess_info[1]);
+    Msg reply = {0};
+    H reply_len = sizeof(reply);
+    CHECK(!NtAlpcSendWaitReceivePort(async_port, 0, 0, 0, &reply, &reply_len, 0, &limit));
+    CHECK((reply.type & 255) == 11);
+    H sec = 0, actual = 0;
+    CHECK(!NtAlpcCreatePortSection(async_port, 0, 0, 16384, &sec, &actual) && sec && actual >= 16384);
+    ViewMsgAttr send_attr = {.allocated = 0x40000000u, .valid = 0x40000000u, .section = sec, .view_size = 16384};
+    CHECK(!NtAlpcCreateSectionView(async_port, 0, &send_attr.flags) && send_attr.view_base && send_attr.view_size == 16384);
+    uint8_t *sbytes = (uint8_t *)send_attr.view_base;
+    sbytes[0] = 0x5a;
+    sbytes[8191] = 0xa5;
+    sbytes[16383] = 0x3c;
+    Msg ping = {.length = 2 * sizeof(H), .total = sizeof(ping)};
+    reply_len = sizeof(ping);
+    CHECK(!NtAlpcSendWaitReceivePort(async_port, 0x20000, &ping, (H)&send_attr, &ping, &reply_len, 0, &limit));
+    CHECK(!NtAlpcDeleteSectionView(async_port, 0, send_attr.view_base));
+    CHECK(!NtAlpcDeletePortSection(async_port, 0, sec));
+
+    CHECK(!NtClose(async_port) && !NtClose(port));
+    PASS("NtAlpcConnectPort RequiredServerSid async ServerSessionInfo PortSection");
 }
 #endif

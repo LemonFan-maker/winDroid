@@ -7,6 +7,7 @@ NT(NtDelayExecution, 0x0034, U, const int64_t *)
 NT(NtCreateThreadEx, 0x00c9, H *, U, H, H, H, H, U, U, U, U, H)
 NT(NtTerminateThread, 0x0053, H, U)
 NT(NtQueryObject, 0x0010, H, U, void *, U, U *)
+NT(NtSetInformationObject, 0x005c, H, U, void *, U)
 
 struct UnicodeString {
     uint16_t length;
@@ -76,6 +77,11 @@ static void query_object_type(void) {
     const uint16_t *name = (const void *)info->type_name.buffer;
     CHECK(name[0] == 'E' && name[1] == 'v' && name[2] == 'e' && name[3] == 'n' &&
           name[4] == 't' && name[5] == 0);
+    uint8_t flags[2] = {0, 1};
+    CHECK(!NtSetInformationObject(event, 4, flags, sizeof(flags)));
+    CHECK(NtClose(event) == 0xc0000235u);
+    flags[1] = 0;
+    CHECK(!NtSetInformationObject(event, 4, flags, sizeof(flags)));
     CHECK(!NtClose(event));
 }
 
@@ -127,9 +133,29 @@ static void query_system_policy(void) {
     CHECK(policy.output_size >= sizeof(output) && output == 0);
 }
 
+static void unaligned_ldapr(void) {
+    uint8_t buf[16];
+    for (U i = 0; i < 16; ++i) buf[i] = (uint8_t)(0x10u + i);
+    uint64_t val64 = (uint64_t)(buf + 4);
+    __asm__ volatile(
+        "mov x8, %0\n"
+        ".inst 0xf8bfc108\n"
+        "mov %0, x8\n"
+        : "+r"(val64) : : "x8", "memory");
+    CHECK(val64 == 0x1b1a191817161514ULL);
+    uint64_t val32 = (uint64_t)(buf + 2);
+    __asm__ volatile(
+        "mov x8, %0\n"
+        ".inst 0xb8bfc108\n"
+        "mov %0, x8\n"
+        : "+r"(val32) : : "x8", "memory");
+    CHECK(val32 == 0x15141312ULL);
+}
+
 void Entry(void) {
     query_object_type();
     query_thread_last();
     query_system_policy();
+    unaligned_ldapr();
     PASS("NtQueryObject NtQueryInformationThread NtQuerySystemInformation");
 }

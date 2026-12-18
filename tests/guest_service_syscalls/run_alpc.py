@@ -17,7 +17,9 @@ TRAP = "--trap=seccomp" if platform.machine() == "aarch64" else "--trap=patch"
 NTDLL_EXPORTS = [
     "NtWriteFile", "NtClose", "NtQueryInformationThread", "NtTerminateProcess",
     "NtAlpcCreatePort", "NtAlpcSendWaitReceivePort", "NtAlpcOpenSenderThread",
-    "NtAlpcAcceptConnectPort", "NtAlpcConnectPort",
+    "NtAlpcAcceptConnectPort", "NtAlpcConnectPort", "NtAlpcQueryInformation",
+    "NtAlpcCreatePortSection", "NtAlpcDeletePortSection",
+    "NtAlpcCreateSectionView", "NtAlpcDeleteSectionView",
 ]
 
 

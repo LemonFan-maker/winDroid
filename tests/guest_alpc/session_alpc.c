@@ -350,7 +350,8 @@ static H worker(H argument) {
     CHECK(query_security(root, 4, descriptor, sizeof(descriptor), &needed) == 0xc0000022u && !close1(root), 88);
     static const Name theme = NAME(L"\\ThemeApiPort");
     Attr theme_attr = {sizeof(Attr), 0, &theme, 0x40, 0, 0};
-    CHECK(create(&unused, &theme_attr, 0) == 0xc00000bbu && !unused, 65);
+    H theme_port = 0;
+    CHECK(!create(&theme_port, &theme_attr, 0) && theme_port && !close1(theme_port), 65);
     CHECK(connect1(&unused, &theme, 0, 0, 0x20000, 0, &m, &len, 0, 0, &timeout)
         == 0xc0000034u, 66);
     CHECK(!unused && len == 44 && m.value == 0x11223344 && m.guard == 0xabcdef01, 67);

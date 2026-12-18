@@ -15,6 +15,12 @@ static void controls(H file) {
     U out[2] = {0x11223344, 0x55667788};
     CHECK(NtDeviceIoControlFile(file, 0, 0, 0, io, 0x0022fffc, 0, 0, out, sizeof(out)) == 0xc0000010);
     CHECK(out[0] == 0x11223344 && out[1] == 0x55667788 && io[0] == 123 && io[1] == 456);
+    uint16_t mount_short[4] = {0};
+    CHECK(NtDeviceIoControlFile(file, 0, 0, 0, io, 0x004d0008, 0, 0, mount_short, sizeof(mount_short)) == 0x80000005u);
+    CHECK(mount_short[0] == 46 && io[1] == 2);
+    uint16_t mount_buf[64] = {0};
+    CHECK(!NtDeviceIoControlFile(file, 0, 0, 0, io, 0x004d0008, 0, 0, mount_buf, sizeof(mount_buf)));
+    CHECK(!io[0] && io[1] == 48 && mount_buf[0] == 46 && mount_buf[1] == L'\\' && mount_buf[2] == L'D');
 
     Attr attr = {sizeof(Attr), 0, &ksec, 0x40, 0, 0};
     CHECK(!NtCreateFile(&device, 0xc0000000, &attr, io, 0, 0, 3, 1, 0, 0, 0));

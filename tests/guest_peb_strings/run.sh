@@ -30,12 +30,12 @@ lld-link /machine:arm64 /subsystem:console /entry:Entry /nodefaultlib \
 
 passed=0
 run_case() {
-    local name="$1" expected="$2" line="$3" status=0
+    local name="$1" expected="$2" line="$3" exe="${4:-$scratch/drive/guest.exe}" status=0
     (
         ulimit -c 0 && ulimit -f 64 || exit 2
         exec timeout -k 1s 6s "${runner[@]}" "$kernel" \
             --root "$scratch/drive" --trap=patch --headless-frames 0 \
-            --cmdline "$line" "$scratch/drive/guest.exe"
+            --cmdline "$line" "$exe"
     ) >"$scratch/$name.log" 2>&1 || status=$?
     if [[ "$status" == "$expected" ]]; then
         printf '[PASS] PEB command line: %s\n' "$name"
@@ -47,9 +47,14 @@ run_case() {
     fi
 }
 
+mkdir -p "$scratch/outside" "$scratch/drive/Windows"
+cp "$scratch/drive/guest.exe" "$scratch/outside/guest.exe"
+ln -s "$scratch/outside/guest.exe" "$scratch/drive/Windows/guest.exe"
+
 run_case ascii 65 'A  "one two" '
 run_case unicode 85 'U  "é桌面🌍" '
 printf -v fill '%509s' ''
 run_case truncation 88 "X${fill// /a}🌍!"
-printf '[test] PEB command line: %s/3 passed\n' "$passed"
-[[ "$passed" == 3 ]]
+run_case symlink_image 73 'I' "$scratch/drive/Windows/guest.exe"
+printf '[test] PEB command line: %s/4 passed\n' "$passed"
+[[ "$passed" == 4 ]]

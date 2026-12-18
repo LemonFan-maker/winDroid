@@ -60,7 +60,51 @@ for guest in files queries wnf; do
     run_guest "$guest" raw
 done
 
+build_guest pkg
+mkdir -p "$tmp/pkgapp"
+cp "$tmp/pkg.exe" "$tmp/pkgapp/pkg.exe"
+cat >"$tmp/pkgapp/AppxManifest.xml" <<'EOF'
+<Package>
+  <Identity Name="Test.App" Publisher="CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" Version="1.2.3.4" ResourceId="neutral"/>
+  <Applications>
+    <Application Id="MainApp" Executable="pkg.exe"/>
+  </Applications>
+</Package>
+EOF
+timeout -k 1 15 "${runner[@]}" "$kernel" --root "$tmp/drive" "$trap_mode" "$tmp/pkgapp/pkg.exe"
+
 build_dynamic_guest token 'NtWriteFile NtClose NtQueryInformationThread NtTerminateProcess NtCreateToken NtCreateTokenEx NtAdjustGroupsToken NtQueryInformationToken'
 run_guest token dynamic
+build_dynamic_guest uuids 'NtWriteFile NtClose NtTerminateProcess NtAllocateUuids'
+run_guest uuids dynamic
 python3 "$src/run_alpc.py" "$kernel" "$win"
+if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.dll" ]]; then
+    printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS \
+        NtWriteFile NtClose NtTerminateProcess \
+        NtCreateSection NtOpenSection NtOpenThread NtOpenThreadToken >"$tmp/w32_nt.def"
+    printf '%s\n' 'LIBRARY win32u.dll' EXPORTS \
+        NtDCompositionCreateChannel NtDCompositionDestroyChannel \
+        NtDCompositionCommitChannel NtDCompositionProcessChannelBatchBuffer \
+        NtDCompositionSetChannelConnectionId NtDCompositionGetBatchId \
+        NtDCompositionReleaseAllResources NtDCompositionSetChannelCommitCompletionEvent \
+        NtDCompositionWaitForChannel \
+        NtUserGetDisplayConfigBufferSizes NtUserQueryDisplayConfig \
+        NtUserDisplayConfigGetDeviceInfo NtUserSetProcessDpiAwarenessContext \
+        NtUserGetProcessDpiAwarenessContext NtUserGetKeyboardState \
+        NtUserGetCursorInfo NtUserGetProcessWindowStation \
+        NtUserBuildNameList NtUserOpenDesktop NtUserCloseDesktop \
+        NtUserRegisterUserApiHook NtUserSystemParametersInfo >"$tmp/w32_u.def"
+    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu >"$tmp/w32_usr.def"
+    llvm-dlltool -m arm64 -d "$tmp/w32_nt.def" -l "$tmp/w32_nt.lib"
+    llvm-dlltool -m arm64 -d "$tmp/w32_u.def" -l "$tmp/w32_u.lib"
+    llvm-dlltool -m arm64 -d "$tmp/w32_usr.def" -l "$tmp/w32_usr.lib"
+    clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
+        -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Werror -O2 -DGUEST_DYNAMIC \
+        -c "$src/win32_mvp.c" -o "$tmp/win32_mvp.obj"
+    lld-link /subsystem:console /machine:arm64 /entry:Entry /nodefaultlib /fixed:no \
+        "$tmp/win32_mvp.obj" "$tmp/w32_nt.lib" "$tmp/w32_u.lib" "$tmp/w32_usr.lib" \
+        /out:"$tmp/win32_mvp.exe"
+    timeout -k 1 20 "${runner[@]}" "$kernel" --root "$win" "$trap_mode" \
+        --boot-ntdll "$tmp/win32_mvp.exe"
+fi
 printf '%s\n' '[PASS] guest_service_syscalls: files, token, object/thread/system, WNF and ALPC'
