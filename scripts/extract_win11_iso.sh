@@ -158,6 +158,18 @@ if command -v wimextract >/dev/null 2>&1; then
       /Windows/Registration /Windows/SystemResources '/Windows/System32/*.dll' \
       /Windows/System32/winspool.drv /Windows/Globalization/Sorting/SortDefault.nls \
       --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
+    shell_packages="$(WIMLIB_IMAGEX_IGNORE_CASE=0 wimdir "$WIM_FILE" "$WIM_INDEX" --path=/ \
+      | LC_ALL=C awk '
+        /^\/Windows\/SystemApps\/MicrosoftWindows\.Client\.(CBS|Core|FileExp)_[^\/]+$/ ||
+        /^\/Program Files\/WindowsApps\/Microsoft\.(VCLibs\.|UI\.Xaml\.|WindowsAppRuntime\.|NET\.Native\.(Framework|Runtime)\.)[^\/]+$/ ||
+        /^\/Program Files\/WindowsApps\/(Microsoft|MicrosoftCorporationII)\.WinAppRuntime\.[^\/]+$/ {
+          print
+        }')"
+    if [[ -n "$shell_packages" ]]; then
+      mapfile -t packages <<<"$shell_packages"
+      WIMLIB_IMAGEX_IGNORE_CASE=0 wimextract "$WIM_FILE" "$WIM_INDEX" "${packages[@]}" \
+        --no-globs --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
+    fi
     wimextract "$WIM_FILE" "$WIM_INDEX" \
       /Windows/zh-CN /Windows/en-US /Windows/System32/zh-CN /Windows/System32/en-US \
       --nullglob --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
@@ -165,6 +177,9 @@ if command -v wimextract >/dev/null 2>&1; then
         "$OUT_DIR"/Windows/SystemApps/Microsoft.Windows.StartMenuExperienceHost_*/StartMenuExperienceHost.exe \
         "$OUT_DIR"/Windows/SystemApps/ShellExperienceHost_*/ShellExperienceHost.exe \
         "$OUT_DIR"/Windows/SystemApps/Microsoft.UI.Xaml.CBS_*/AppxManifest.xml \
+        "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.Core_*/Taskbar.View.dll \
+        "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.FileExp_*/FileExplorerExtensions.dll \
+        "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.CBS_*/appxmanifest.xml \
         "$OUT_DIR/Windows/ImmersiveControlPanel/SystemSettings.exe" \
         "$OUT_DIR/Windows/System32/services.exe" "$OUT_DIR/Windows/System32/svchost.exe" \
         "$OUT_DIR/Windows/System32/sihost.exe"; do
