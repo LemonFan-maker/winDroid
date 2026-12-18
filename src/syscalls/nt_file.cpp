@@ -505,12 +505,21 @@ NTSTATUS sys_NtFlushBuffersFile(TrapFrame& tf) {
 }
 
 struct CmApiFile final : NtObject {
+    bool is_notify = false;
+    uint64_t notify_reg_id = 0;
     std::u16string ids;
 };
 
 NTSTATUS open_cm_api(const TrapFrame& tf, const OBJECT_ATTRIBUTES& oa,
     const std::string& name, bool create) {
-    if (name != "\\Device\\DeviceApi\\CMApi") return STATUS_OBJECT_NAME_NOT_FOUND;
+    const bool is_notify = (name == "\\Device\\DeviceApi\\CMNotify");
+    if (name != "\\Device\\DeviceApi\\CMApi" && !is_notify) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [DeviceApi] unsupported path '%s' access=0x%x attrs=0x%x\n",
+                name.c_str(), static_cast<ULONG>(arg_at(tf, 1)), oa.Attributes);
+        }
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
     if (oa.Length != sizeof(oa) || oa.RootDirectory || oa.Attributes ||
         oa.SecurityDescriptor || oa.SecurityQualityOfService) return STATUS_INVALID_PARAMETER;
     const ULONG access = static_cast<ULONG>(arg_at(tf, 1));
@@ -528,7 +537,8 @@ NTSTATUS open_cm_api(const TrapFrame& tf, const OBJECT_ATTRIBUTES& oa,
     if (!writable_user_buffer(dest, sizeof(*dest)) || !writable_user_buffer(iosb, sizeof(*iosb)))
         return STATUS_ACCESS_VIOLATION;
     auto obj = std::make_shared<CmApiFile>();
-    if (!RegistryManager::instance().persisted_device_ids(obj->ids))
+    obj->is_notify = is_notify;
+    if (!is_notify && !RegistryManager::instance().persisted_device_ids(obj->ids))
         return STATUS_OBJECT_NAME_NOT_FOUND;
     obj->type = NtObjectType::CmApi;
     obj->name = name;
@@ -1795,9 +1805,43 @@ NTSTATUS sys_NtFsControlFile(TrapFrame& tf) {
 }
 
 constexpr ULONG cm_device_ids = 0x00470803;
+constexpr ULONG cm_notify_register = 0x00470800;
+constexpr ULONG cm_notify_unregister = 0x0047080c;
 
-NTSTATUS query_cm_api(const TrapFrame& tf, const CmApiFile& file, ULONG access,
+NTSTATUS query_cm_api(const TrapFrame& tf, CmApiFile& file, ULONG access,
     ULONG code, const uint8_t* in, ULONG len, uint8_t* out, ULONG cap, IO_STATUS_BLOCK* iosb) {
+    if (file.is_notify) {
+        if (SyscallTable::instance().trace_enabled()) {
+            std::fprintf(stderr, "    [CMNotify] ioctl=0x%08x ev=0x%llx apc=0x%llx ctx=0x%llx in=%u out=%u\n",
+                code, static_cast<unsigned long long>(arg_at(tf, 1)),
+                static_cast<unsigned long long>(arg_at(tf, 2)),
+                static_cast<unsigned long long>(arg_at(tf, 3)), len, cap);
+        }
+        if (code == cm_notify_register) {
+            if (!in || len < 520 || !out || cap < sizeof(uint64_t)) return STATUS_INVALID_PARAMETER;
+            if (!readable_user_buffer(in, len) || !writable_user_buffer(out, sizeof(uint64_t)) ||
+                (iosb && !writable_user_buffer(iosb, sizeof(*iosb)))) return STATUS_ACCESS_VIOLATION;
+            file.notify_reg_id = create_kernel_temp_wnf_state();
+            std::memcpy(out, &file.notify_reg_id, sizeof(file.notify_reg_id));
+            if (iosb) {
+                IO_STATUS_BLOCK result{};
+                result.Information = sizeof(file.notify_reg_id);
+                std::memcpy(iosb, &result, sizeof(result));
+            }
+            return STATUS_SUCCESS;
+        }
+        if (code == cm_notify_unregister) {
+            if (len != 0 || cap != 0) return STATUS_INVALID_PARAMETER;
+            if (iosb && !writable_user_buffer(iosb, sizeof(*iosb))) return STATUS_ACCESS_VIOLATION;
+            file.notify_reg_id = 0;
+            if (iosb) {
+                IO_STATUS_BLOCK result{};
+                std::memcpy(iosb, &result, sizeof(result));
+            }
+            return STATUS_SUCCESS;
+        }
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
     if (code != cm_device_ids) return STATUS_INVALID_DEVICE_REQUEST;
     if (!(access & 1)) return STATUS_ACCESS_DENIED;
     if (arg_at(tf, 1) || arg_at(tf, 2) || arg_at(tf, 3)) return STATUS_NOT_SUPPORTED;
@@ -1853,13 +1897,37 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
             static_cast<ULONG>(STATUS_INVALID_DEVICE_REQUEST));
         return STATUS_INVALID_DEVICE_REQUEST;
     };
+    constexpr ULONG ioctl_mountdev_query_device_name = 0x004d0008u;
     const bool cng = obj->name == "\\Device\\CNG" || obj->name == "\\Device\\KsecDD";
     const bool console = obj->type == NtObjectType::Console && ioctl == 0x00500016u;
     const bool launch_server = obj->type == NtObjectType::Console && ioctl == 0x00500037u;
-    if (obj->type != NtObjectType::CmApi && !cng && !console && !launch_server) return unsupported();
+    const bool mountdev_name = obj->type == NtObjectType::File && ioctl == ioctl_mountdev_query_device_name;
+    if (obj->type != NtObjectType::CmApi && !cng && !console && !launch_server && !mountdev_name)
+        return unsupported();
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [IOCTL] handle=0x%llx('%s') code=0x%08x in_len=%u out_len=%u\n",
             static_cast<unsigned long long>(h), obj->name.c_str(), ioctl, in_len, out_len);
+    }
+    if (mountdev_name) {
+        if (!out_buf || out_len < sizeof(USHORT)) return STATUS_INVALID_PARAMETER;
+        if (!writable_user_buffer(out_buf, out_len) ||
+            (iosb && !writable_user_buffer(iosb, sizeof(*iosb)))) return STATUS_ACCESS_VIOLATION;
+        constexpr char16_t kDevName[] = u"\\Device\\HarddiskVolume1";
+        constexpr USHORT kNameBytes = static_cast<USHORT>((sizeof(kDevName) / sizeof(char16_t) - 1) * 2);
+        std::memcpy(out_buf, &kNameBytes, sizeof(kNameBytes));
+        if (out_len < sizeof(kNameBytes) + kNameBytes) {
+            if (iosb) {
+                iosb->Status = STATUS_BUFFER_OVERFLOW;
+                iosb->Information = sizeof(kNameBytes);
+            }
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        std::memcpy(out_buf + sizeof(kNameBytes), kDevName, kNameBytes);
+        if (iosb) {
+            iosb->Status = STATUS_SUCCESS;
+            iosb->Information = sizeof(kNameBytes) + kNameBytes;
+        }
+        return STATUS_SUCCESS;
     }
     if (launch_server) {
         if (in_len && !readable_user_buffer(in_buf, in_len)) return STATUS_ACCESS_VIOLATION;
@@ -1871,7 +1939,7 @@ NTSTATUS sys_NtDeviceIoControlFile(TrapFrame& tf) {
     }
 
     if (obj->type == NtObjectType::CmApi) {
-        auto status = query_cm_api(tf, static_cast<const CmApiFile&>(*obj), access,
+        auto status = query_cm_api(tf, static_cast<CmApiFile&>(*obj), access,
             ioctl, in_buf, in_len, out_buf, out_len, iosb);
         return status == STATUS_INVALID_DEVICE_REQUEST ? unsupported() : status;
     }
@@ -2090,6 +2158,11 @@ NTSTATUS sys_NtUnlockFile(TrapFrame& tf) { return file_lock_call(tf, true); }
 
 NTSTATUS sys_NtClose(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
+    bool inherit = false;
+    bool protect = false;
+    if (ObjectManager::instance().get_handle_flags(h, inherit, protect) && protect) {
+        return static_cast<NTSTATUS>(0xC0000235u); // STATUS_HANDLE_NOT_CLOSABLE
+    }
     return ObjectManager::instance().close(h) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
 }
 

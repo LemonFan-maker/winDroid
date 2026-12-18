@@ -61,6 +61,7 @@ struct SyscallAutoRegistrar {
 
 struct KernelLaunchConfig {
     std::string self_exe;
+    std::string target_exe;
     std::string root_dir;
     std::string ntdll_path;
     std::string trap_arg;

@@ -95,6 +95,8 @@ struct NtObject {
     bool dir_initialized = false;
     int child_pid = -1;
     uint64_t sender_pid = 0;
+    uint32_t process_session_id = 1;
+    bool has_process_session_id = false;
     NTSTATUS child_exit_status = STATUS_PENDING;
     bool child_exited = false;
     bool child_started = false;

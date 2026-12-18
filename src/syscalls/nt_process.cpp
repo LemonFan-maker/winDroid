@@ -649,6 +649,11 @@ NTSTATUS sys_NtOpenProcess(TrapFrame& tf) {
     proc->type = NtObjectType::Process;
     if (target_pid == 0 || target_pid == self_pid) {
         proc->name = "\\Process\\Self";
+    } else if ((target_pid & 0xFFFF0000ULL) == 0x7FFF0000ULL) {
+        proc->name = "\\Process\\SmSession\\" + std::to_string((target_pid & 0xFFFFULL) >> 1);
+        proc->sender_pid = target_pid;
+        proc->process_session_id = static_cast<uint32_t>((target_pid & 0xFFFFULL) >> 1);
+        proc->has_process_session_id = true;
     } else if (target_pid <= static_cast<uint64_t>(INT_MAX) &&
         ::kill(static_cast<pid_t>(target_pid), 0) == 0) {
         proc->name = "\\Process\\" + std::to_string(target_pid);
@@ -668,32 +673,80 @@ NTSTATUS sys_NtSetThreadExecutionState(TrapFrame& tf) {
 
 NTSTATUS sys_NtOpenThread(TrapFrame& tf) {
     auto* out_h = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
+    const auto desired = static_cast<ULONG>(arg_at(tf, 1));
     const auto* cid = reinterpret_cast<const CLIENT_ID*>(arg_at(tf, 3));
     if (!out_h || !cid) return STATUS_INVALID_PARAMETER;
 
-    int target_tid = static_cast<int>(cid->UniqueThread);
-    if (target_tid == static_cast<int>(::gettid())) {
+    const uint64_t target_pid = cid->UniqueProcess;
+    const uint64_t raw_tid = cid->UniqueThread;
+    if (raw_tid == 0 || raw_tid > static_cast<uint64_t>(INT_MAX)) return STATUS_INVALID_CID;
+    int target_tid = static_cast<int>(raw_tid);
+    const uint64_t self_pid = static_cast<uint64_t>(::getpid());
+    if ((target_pid == 0 || target_pid == self_pid) && target_tid == static_cast<int>(::gettid())) {
         auto self = std::make_shared<NtObject>();
         self->type = NtObjectType::Thread;
         self->name = "\\Thread\\Self";
         self->thread_is_local = true;
         self->thread_tid = target_tid;
         self->thread_teb_va = tf.x[18];
-        *out_h = ObjectManager::instance().insert(std::move(self));
+        *out_h = ObjectManager::instance().insert(std::move(self), desired);
         return STATUS_SUCCESS;
     }
 
-    std::shared_ptr<NtObject> found;
-    {
-        std::lock_guard<std::mutex> lk(g_thread_map_mu);
-        auto it = g_threads_by_tid.find(target_tid);
-        if (it != g_threads_by_tid.end()) {
-            found = it->second.lock();
+    if (target_pid == 0 || target_pid == self_pid) {
+        std::shared_ptr<NtObject> found;
+        {
+            std::lock_guard<std::mutex> lk(g_thread_map_mu);
+            auto it = g_threads_by_tid.find(target_tid);
+            if (it != g_threads_by_tid.end()) {
+                found = it->second.lock();
+            }
+        }
+        if (found) {
+            *out_h = ObjectManager::instance().insert(found, desired);
+            return STATUS_SUCCESS;
         }
     }
-    if (!found) return STATUS_INVALID_CID;
-    *out_h = ObjectManager::instance().insert(found);
-    return STATUS_SUCCESS;
+
+    if (target_pid != 0 && target_pid != self_pid) {
+        if (target_pid > static_cast<uint64_t>(INT_MAX)) return STATUS_INVALID_CID;
+        std::string task_path = "/proc/" + std::to_string(target_pid) + "/task/" +
+            std::to_string(target_tid);
+        if (::access(task_path.c_str(), F_OK) == 0) {
+            auto th = std::make_shared<NtObject>();
+            th->type = NtObjectType::Thread;
+            th->name = "\\Thread\\" + std::to_string(target_pid) + ":" + std::to_string(target_tid);
+            th->sender_pid = target_pid;
+            th->thread_tid = target_tid;
+            th->thread_is_local = false;
+            *out_h = ObjectManager::instance().insert(std::move(th), desired);
+            return STATUS_SUCCESS;
+        }
+    } else if (target_pid == 0 && ::kill(static_cast<pid_t>(target_tid), 0) == 0) {
+        uint64_t owner_pid = 0;
+        std::string status_path = "/proc/" + std::to_string(target_tid) + "/status";
+        if (FILE* f = std::fopen(status_path.c_str(), "r")) {
+            char line[128];
+            while (std::fgets(line, sizeof(line), f)) {
+                if (std::strncmp(line, "Tgid:", 5) == 0) {
+                    owner_pid = std::strtoull(line + 5, nullptr, 10);
+                    break;
+                }
+            }
+            std::fclose(f);
+        }
+        if (owner_pid != 0 && owner_pid != self_pid) {
+            auto th = std::make_shared<NtObject>();
+            th->type = NtObjectType::Thread;
+            th->name = "\\Thread\\" + std::to_string(owner_pid) + ":" + std::to_string(target_tid);
+            th->sender_pid = owner_pid;
+            th->thread_tid = target_tid;
+            th->thread_is_local = false;
+            *out_h = ObjectManager::instance().insert(std::move(th), desired);
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_INVALID_CID;
 }
 
 NTSTATUS sys_NtSuspendThread(TrapFrame& tf) {
@@ -1241,12 +1294,13 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
     if (info_class == ProcessSessionInformation) {
         if (ret_len) *ret_len = sizeof(ULONG);
         if (!buf || buf_len < sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        ULONG session = 1;
         if (proc_h != 0 && proc_h != NT_CURRENT_PROCESS) {
             auto proc = ObjectManager::instance().get(proc_h);
             if (!proc || proc->type != NtObjectType::Process) return STATUS_INVALID_HANDLE;
+            if (proc->has_process_session_id) session = proc->process_session_id;
         }
         if (!writable_user_buffer(buf, sizeof(ULONG))) return STATUS_ACCESS_VIOLATION;
-        const ULONG session = 1;
         std::memcpy(buf, &session, sizeof(session));
         return STATUS_SUCCESS;
     }

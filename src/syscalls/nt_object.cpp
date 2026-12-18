@@ -13,6 +13,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <mutex>
@@ -507,48 +509,87 @@ NTSTATUS query_token(HANDLE handle, std::shared_ptr<NtObject>& out) {
 }
 
 NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
-    HANDLE src_h = arg_at(tf, 1);
+    const HANDLE src_proc = arg_at(tf, 0);
+    const HANDLE src_h = arg_at(tf, 1);
+    const HANDLE dst_proc = arg_at(tf, 2);
     auto* dst_out = reinterpret_cast<HANDLE*>(arg_at(tf, 3));
-    if (!dst_out) return STATUS_INVALID_PARAMETER;
+    const auto desired = static_cast<ULONG>(arg_at(tf, 4));
+    const auto options = static_cast<ULONG>(arg_at(tf, 6));
+    if (!dst_out && !(options & 1u)) return STATUS_INVALID_PARAMETER;
+
+    auto resolve_proc_pid = [](HANDLE ph, uint64_t& pid) -> NTSTATUS {
+        if (ph == NT_CURRENT_PROCESS) {
+            pid = 0;
+            return STATUS_SUCCESS;
+        }
+        auto p = ObjectManager::instance().get(ph);
+        if (!p) return STATUS_INVALID_HANDLE;
+        if (p->type != NtObjectType::Process) return wrong_object_type;
+        pid = p->sender_pid ? p->sender_pid :
+            (p->child_pid > 0 ? static_cast<uint64_t>(p->child_pid) : 0);
+        if (pid == static_cast<uint64_t>(::getpid())) pid = 0;
+        return STATUS_SUCCESS;
+    };
+
+    uint64_t src_pid = 0, dst_pid = 0;
+    if (src_proc != NT_CURRENT_PROCESS) {
+        if (NTSTATUS st = resolve_proc_pid(src_proc, src_pid); st != STATUS_SUCCESS) return st;
+    }
+    if (dst_proc != NT_CURRENT_PROCESS) {
+        if (NTSTATUS st = resolve_proc_pid(dst_proc, dst_pid); st != STATUS_SUCCESS) return st;
+    }
+
+    if (src_pid != 0) {
+        if (!SessionClient::instance().is_connected()) return STATUS_NOT_SUPPORTED;
+        if (dst_out && !writable_user_buffer(dst_out, sizeof(*dst_out)))
+            return STATUS_ACCESS_VIOLATION;
+        std::shared_ptr<NtObject> remote_obj;
+        ULONG dup_access = 0;
+        NTSTATUS st = SessionClient::instance().remote_dup_from(
+            static_cast<uint32_t>(src_pid), src_h, desired, options, remote_obj, dup_access);
+        if (st != STATUS_SUCCESS) return st;
+        if (!dst_out) return STATUS_SUCCESS;
+        if (dst_pid == 0) {
+            HANDLE local_h = ObjectManager::instance().insert(std::move(remote_obj), dup_access);
+            std::memcpy(dst_out, &local_h, sizeof(local_h));
+            return STATUS_SUCCESS;
+        }
+        HANDLE remote_h = 0;
+        st = SessionClient::instance().remote_dup_to(
+            static_cast<uint32_t>(dst_pid), remote_obj, dup_access, remote_h);
+        if (st != STATUS_SUCCESS) return st;
+        std::memcpy(dst_out, &remote_h, sizeof(remote_h));
+        return STATUS_SUCCESS;
+    }
 
     if (src_h == NT_CURRENT_THREAD) {
-        if (arg_at(tf, 0) != NT_CURRENT_PROCESS || arg_at(tf, 2) != NT_CURRENT_PROCESS)
+        if (src_proc != NT_CURRENT_PROCESS || dst_proc != NT_CURRENT_PROCESS)
             return STATUS_NOT_SUPPORTED;
         auto current = current_guest_thread_object();
         if (!current) return STATUS_INVALID_HANDLE;
         constexpr ULONG thread_access = 0x001fffffu;
-        const ULONG access = (arg_at(tf, 6) & 2) ? thread_access
-            : static_cast<ULONG>(arg_at(tf, 4)) & thread_access;
-        *dst_out = ObjectManager::instance().insert(std::move(current), access);
+        const ULONG access = (options & 2) ? thread_access : desired & thread_access;
+        if (dst_out) *dst_out = ObjectManager::instance().insert(std::move(current), access);
         return STATUS_SUCCESS;
     }
     if (src_h == NT_CURRENT_PROCESS) {
         auto pseudo = std::make_shared<NtObject>();
         pseudo->type = NtObjectType::Process;
         pseudo->name = "\\Process\\Self";
-        *dst_out = ObjectManager::instance().insert(std::move(pseudo));
+        if (dst_out) *dst_out = ObjectManager::instance().insert(std::move(pseudo));
         return STATUS_SUCCESS;
     }
     ULONG src_granted = 0;
     auto obj = ObjectManager::instance().get(src_h, &src_granted);
     if (!obj) return STATUS_INVALID_HANDLE;
-    const HANDLE src_proc = arg_at(tf, 0);
-    const HANDLE dst_proc = arg_at(tf, 2);
-    const bool local = src_proc == NT_CURRENT_PROCESS && dst_proc == NT_CURRENT_PROCESS;
-    const auto options = static_cast<ULONG>(arg_at(tf, 6));
-    if (!local && src_proc == NT_CURRENT_PROCESS && obj->type == NtObjectType::Token &&
-        SessionClient::instance().is_connected()) {
-        auto dst_obj = ObjectManager::instance().get(dst_proc);
-        if (!dst_obj) return STATUS_INVALID_HANDLE;
-        if (dst_obj->type != NtObjectType::Process) return wrong_object_type;
-        const uint64_t dst_pid = dst_obj->sender_pid ? dst_obj->sender_pid :
-            (dst_obj->child_pid > 0 ? static_cast<uint64_t>(dst_obj->child_pid) : 0);
-        if (dst_pid != 0) {
-            if (dst_out && !writable_user_buffer(dst_out, sizeof(*dst_out)))
-                return STATUS_ACCESS_VIOLATION;
+    const bool local = src_pid == 0 && dst_pid == 0;
+    if (!local && dst_pid != 0 && SessionClient::instance().is_connected()) {
+        if (dst_out && !writable_user_buffer(dst_out, sizeof(*dst_out)))
+            return STATUS_ACCESS_VIOLATION;
+        ULONG dup_access = (options & 2) ? src_granted : desired;
+        if (obj->type == NtObjectType::Token) {
             const auto* tok = as_token(obj.get());
             if (!tok) return wrong_object_type;
-            ULONG dup_access = (options & 2) ? src_granted : static_cast<ULONG>(arg_at(tf, 4));
             if (dup_access & 0x02000000u) dup_access = token_all_access;
             std::vector<uint8_t> blob = serialize_token_blob(*tok, dup_access);
             HANDLE remote_h = 0;
@@ -559,16 +600,27 @@ NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
             if (options & 1) ObjectManager::instance().close(src_h);
             return STATUS_SUCCESS;
         }
+        if (obj->type == NtObjectType::Section || obj->type == NtObjectType::File ||
+            obj->type == NtObjectType::Event) {
+            HANDLE remote_h = 0;
+            NTSTATUS st = SessionClient::instance().remote_dup_to(
+                static_cast<uint32_t>(dst_pid), obj, dup_access, remote_h);
+            if (st != STATUS_SUCCESS) return st;
+            if (dst_out) std::memcpy(dst_out, &remote_h, sizeof(remote_h));
+            if (options & 1) ObjectManager::instance().close(src_h);
+            return STATUS_SUCCESS;
+        }
     }
     if (obj->type == NtObjectType::AlpcPort && (!local || options != 2)) return STATUS_NOT_SUPPORTED;
     if (obj->type == NtObjectType::CmApi || has_modeled_privileges(obj.get())) {
         if (!local || (options & ~2u) || static_cast<ULONG>(arg_at(tf, 5))) return STATUS_NOT_SUPPORTED;
-        if (!writable_user_buffer(dst_out, sizeof(*dst_out))) return STATUS_ACCESS_VIOLATION;
+        if (dst_out && !writable_user_buffer(dst_out, sizeof(*dst_out))) return STATUS_ACCESS_VIOLATION;
     }
-    const ULONG mask = (arg_at(tf, 6) & 2) ? ~0u : static_cast<ULONG>(arg_at(tf, 4));
+    const ULONG mask = (options & 2) ? ~0u : desired;
     HANDLE copy = ObjectManager::instance().duplicate(src_h, mask);
     if (!copy) return STATUS_INVALID_HANDLE;
-    *dst_out = copy;
+    if (dst_out) *dst_out = copy;
+    if (options & 1u) ObjectManager::instance().close(src_h);
     return STATUS_SUCCESS;
 }
 
@@ -754,6 +806,9 @@ NTSTATUS token_attribute_error(HANDLE handle, NTSTATUS fallback) {
     return STATUS_ACCESS_DENIED;
 }
 
+NTSTATUS write_package_security_attributes(bool want_sysappid, bool want_pkg,
+    uint8_t* buf, ULONG buf_len, ULONG* ret_len);
+
 NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
     ULONG info_cls = static_cast<ULONG>(arg_at(tf, 1));
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
@@ -766,6 +821,8 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
         const HANDLE h = arg_at(tf, 0);
         if (h != static_cast<HANDLE>(-4) && h != static_cast<HANDLE>(-6))
             return token_attribute_error(h, STATUS_NOT_SUPPORTED);
+        NTSTATUS pkg_st = write_package_security_attributes(true, true, buf, buf_len, ret_len);
+        if (pkg_st != static_cast<NTSTATUS>(0xC0000225u)) return pkg_st;
         struct SecurityAttributes {
             USHORT version;
             USHORT reserved;
@@ -1031,8 +1088,15 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
 }
 
 NTSTATUS open_thread_token(const TrapFrame& tf, size_t out_index) {
+    const HANDLE th_h = arg_at(tf, 0);
+    if (th_h != NT_CURRENT_THREAD) {
+        auto obj = ObjectManager::instance().get(th_h);
+        if (obj && obj->type == NtObjectType::Thread && !obj->thread_is_local && obj->thread_tid > 0) {
+            return no_token;
+        }
+    }
     int tid = 0;
-    NTSTATUS status = guest_thread_tid(arg_at(tf, 0), tid);
+    NTSTATUS status = guest_thread_tid(th_h, tid);
     if (status != STATUS_SUCCESS) return status;
     auto token = thread_impersonation(tid);
     if (!token) return no_token;
@@ -2181,9 +2245,294 @@ NTSTATUS sys_NtSetSecurityObject(TrapFrame& tf) {
     return STATUS_NOT_SUPPORTED;
 }
 
+struct PackageIdentity {
+    bool valid = false;
+    std::u16string full_name;
+    std::u16string publisher_id;
+    std::u16string app_id;
+};
+
+std::string sha256_publisher_id(const std::string& pub) {
+    static constexpr uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    std::vector<uint8_t> msg;
+    msg.reserve(pub.size() * 2 + 72);
+    for (unsigned char c : pub) {
+        msg.push_back(c);
+        msg.push_back(0);
+    }
+    uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8ULL;
+    msg.push_back(0x80u);
+    while ((msg.size() % 64) != 56) msg.push_back(0);
+    for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        uint32_t w[64]{};
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(msg[off + i * 4]) << 24) |
+                (static_cast<uint32_t>(msg[off + i * 4 + 1]) << 16) |
+                (static_cast<uint32_t>(msg[off + i * 4 + 2]) << 8) |
+                static_cast<uint32_t>(msg[off + i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+            uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = s0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    uint64_t top64 = (static_cast<uint64_t>(h[0]) << 32) | h[1];
+    static constexpr char alpha[] = "0123456789abcdefghjkmnpqrstvwxyz";
+    std::string out(13, '0');
+    for (int i = 0; i < 13; ++i) {
+        int shift = 59 - i * 5;
+        uint32_t idx = (shift >= 0) ? static_cast<uint32_t>((top64 >> shift) & 31u)
+            : static_cast<uint32_t>((top64 << (-shift)) & 31u);
+        out[static_cast<size_t>(i)] = alpha[idx];
+    }
+    return out;
+}
+
+std::string xml_attr(const std::string& tag, const char* attr) {
+    std::string needle = std::string(attr) + "=\"";
+    size_t pos = tag.find(needle);
+    if (pos == std::string::npos) return {};
+    pos += needle.size();
+    size_t end = tag.find('"', pos);
+    if (end == std::string::npos) return {};
+    return tag.substr(pos, end - pos);
+}
+
+std::u16string ascii_to_u16(const std::string& s) {
+    std::u16string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back(c);
+    return out;
+}
+
+const PackageIdentity& current_package_identity() {
+    static PackageIdentity id = [] {
+        PackageIdentity res{};
+        const auto& exe = kernel_launch_config().target_exe;
+        if (exe.empty()) return res;
+        std::error_code ec;
+        std::filesystem::path dir = std::filesystem::path(exe).parent_path();
+        if (dir.empty()) return res;
+        std::filesystem::path manifest;
+        for (const char* cand : {"AppxManifest.xml", "appxmanifest.xml"}) {
+            auto p = dir / cand;
+            if (std::filesystem::is_regular_file(p, ec)) {
+                manifest = p;
+                break;
+            }
+        }
+        if (manifest.empty()) return res;
+        std::ifstream ifs(manifest);
+        if (!ifs) return res;
+        std::string xml((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto tag_text = [&](const char* open) -> std::string {
+            const size_t olen = std::strlen(open);
+            size_t pos = 0;
+            while ((pos = xml.find(open, pos)) != std::string::npos) {
+                if (pos + olen < xml.size()) {
+                    char next = xml[pos + olen];
+                    if (next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '>') {
+                        size_t e = xml.find('>', pos);
+                        if (e != std::string::npos) return xml.substr(pos, e - pos + 1);
+                        return {};
+                    }
+                }
+                pos += olen;
+            }
+            return {};
+        };
+        std::string id_tag = tag_text("<Identity");
+        std::string app_tag = tag_text("<Application");
+        std::string name = xml_attr(id_tag, "Name");
+        std::string pub = xml_attr(id_tag, "Publisher");
+        std::string ver = xml_attr(id_tag, "Version");
+        std::string arch = xml_attr(id_tag, "ProcessorArchitecture");
+        std::string resid = xml_attr(id_tag, "ResourceId");
+        std::string app_id = xml_attr(app_tag, "Id");
+        if (name.empty() || pub.empty() || ver.empty()) return res;
+        if (arch.empty()) arch = "neutral";
+        if (app_id.empty()) app_id = "App";
+        std::string pub_id = sha256_publisher_id(pub);
+        std::string full = name + "_" + ver + "_" + arch + "_" + resid + "_" + pub_id;
+        res.valid = true;
+        res.full_name = ascii_to_u16(full);
+        res.publisher_id = ascii_to_u16(pub_id);
+        res.app_id = ascii_to_u16(app_id);
+        return res;
+    }();
+    return id;
+}
+
+bool ustr_ieq_ascii(const UNICODE_STRING& u, const char* ascii) {
+    size_t n = std::strlen(ascii);
+    if (u.Length != n * 2 || !u.Buffer) return false;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(u.Buffer), u.Length)) return false;
+    const auto* w = reinterpret_cast<const uint16_t*>(u.Buffer);
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t a = w[i];
+        uint16_t b = static_cast<unsigned char>(ascii[i]);
+        if (a >= 'a' && a <= 'z') a -= 32;
+        if (b >= 'a' && b <= 'z') b -= 32;
+        if (a != b) return false;
+    }
+    return true;
+}
+
+NTSTATUS write_package_security_attributes(bool want_sysappid, bool want_pkg,
+    uint8_t* buf, ULONG buf_len, ULONG* ret_len) {
+    constexpr NTSTATUS STATUS_NOT_FOUND = static_cast<NTSTATUS>(0xC0000225u);
+    const auto& pkg = current_package_identity();
+    if (!pkg.valid) return STATUS_NOT_FOUND;
+    const ULONG count = (want_sysappid ? 1u : 0u) + (want_pkg ? 1u : 0u);
+    if (count == 0) return STATUS_NOT_FOUND;
+    if (!ret_len || !writable_user_buffer(ret_len, sizeof(*ret_len))) return STATUS_ACCESS_VIOLATION;
+
+    struct SecAttrsHdr {
+        USHORT version;
+        USHORT reserved;
+        ULONG count;
+        uint64_t entries;
+    };
+    struct SecAttrV1 {
+        UNICODE_STRING name;
+        USHORT value_type;
+        USHORT reserved;
+        ULONG flags;
+        ULONG value_count;
+        ULONG pad;
+        uint64_t values;
+    };
+    static_assert(sizeof(SecAttrsHdr) == 16 && sizeof(SecAttrV1) == 40);
+
+    auto align8 = [](size_t v) { return (v + 7u) & ~size_t(7u); };
+    const std::u16string k_sysappid = u"WIN://SYSAPPID";
+    const std::u16string k_pkg = u"WIN://PKG";
+
+    size_t needed = sizeof(SecAttrsHdr) + count * sizeof(SecAttrV1);
+    if (want_sysappid) {
+        needed = align8(needed) + 3 * sizeof(UNICODE_STRING);
+        needed = align8(needed) + (k_sysappid.size() + 1) * 2;
+        needed = align8(needed) + (pkg.full_name.size() + 1) * 2;
+        needed = align8(needed) + (pkg.publisher_id.size() + 1) * 2;
+        needed = align8(needed) + (pkg.app_id.size() + 1) * 2;
+    }
+    if (want_pkg) {
+        needed = align8(needed) + sizeof(uint64_t);
+        needed = align8(needed) + (k_pkg.size() + 1) * 2;
+    }
+    needed = align8(needed);
+    ULONG needed_u32 = static_cast<ULONG>(needed);
+    std::memcpy(ret_len, &needed_u32, sizeof(needed_u32));
+    if (!buf || buf_len < needed_u32) return STATUS_BUFFER_TOO_SMALL;
+    if (!writable_user_buffer(buf, needed_u32)) return STATUS_ACCESS_VIOLATION;
+
+    std::memset(buf, 0, needed_u32);
+    const uint64_t base_va = reinterpret_cast<uint64_t>(buf);
+    SecAttrsHdr hdr{1, 0, count, base_va + sizeof(SecAttrsHdr)};
+    std::memcpy(buf, &hdr, sizeof(hdr));
+
+    size_t cursor = sizeof(SecAttrsHdr) + count * sizeof(SecAttrV1);
+    auto push_u16 = [&](const std::u16string& s, UNICODE_STRING& out) {
+        cursor = align8(cursor);
+        size_t bytes = s.size() * 2;
+        std::memcpy(buf + cursor, s.data(), bytes);
+        uint16_t nul = 0;
+        std::memcpy(buf + cursor + bytes, &nul, 2);
+        out.Length = static_cast<USHORT>(bytes);
+        out.MaximumLength = static_cast<USHORT>(bytes + 2);
+        out.Buffer = base_va + cursor;
+        cursor += bytes + 2;
+    };
+
+    ULONG idx = 0;
+    if (want_sysappid) {
+        SecAttrV1 a{};
+        push_u16(k_sysappid, a.name);
+        a.value_type = 0x0003u; // TOKEN_SECURITY_ATTRIBUTE_TYPE_STRING
+        a.flags = 0x0001u;
+        a.value_count = 3;
+        cursor = align8(cursor);
+        size_t vals_off = cursor;
+        a.values = base_va + vals_off;
+        cursor += 3 * sizeof(UNICODE_STRING);
+        UNICODE_STRING vals[3]{};
+        push_u16(pkg.full_name, vals[0]);
+        push_u16(pkg.publisher_id, vals[1]);
+        push_u16(pkg.app_id, vals[2]);
+        std::memcpy(buf + vals_off, vals, sizeof(vals));
+        std::memcpy(buf + sizeof(SecAttrsHdr) + idx * sizeof(SecAttrV1), &a, sizeof(a));
+        ++idx;
+    }
+    if (want_pkg) {
+        SecAttrV1 a{};
+        push_u16(k_pkg, a.name);
+        a.value_type = 0x0002u; // TOKEN_SECURITY_ATTRIBUTE_TYPE_UINT64
+        a.flags = 0x0001u;
+        a.value_count = 1;
+        cursor = align8(cursor);
+        a.values = base_va + cursor;
+        uint64_t pkg_val = 1ULL;
+        std::memcpy(buf + cursor, &pkg_val, sizeof(pkg_val));
+        cursor += sizeof(pkg_val);
+        std::memcpy(buf + sizeof(SecAttrsHdr) + idx * sizeof(SecAttrV1), &a, sizeof(a));
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS sys_NtQuerySecurityAttributesToken(TrapFrame& tf) {
     constexpr NTSTATUS STATUS_NOT_FOUND = static_cast<NTSTATUS>(0xC0000225u);
-    return token_attribute_error(arg_at(tf, 0), STATUS_NOT_FOUND);
+    const HANDLE h = arg_at(tf, 0);
+    const NTSTATUS access_st = token_attribute_error(h, STATUS_SUCCESS);
+    if (access_st != STATUS_SUCCESS) return access_st;
+
+    const auto& pkg = current_package_identity();
+    if (!pkg.valid) return STATUS_NOT_FOUND;
+
+    const auto* attrs_req = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 1));
+    const ULONG num_req = static_cast<ULONG>(arg_at(tf, 2));
+    auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    const ULONG buf_len = static_cast<ULONG>(arg_at(tf, 4));
+    auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
+    if (num_req && (!attrs_req || !readable_user_buffer(attrs_req, num_req * sizeof(UNICODE_STRING))))
+        return STATUS_ACCESS_VIOLATION;
+
+    bool want_sysappid = (num_req == 0);
+    bool want_pkg = (num_req == 0);
+    for (ULONG i = 0; i < num_req; ++i) {
+        if (ustr_ieq_ascii(attrs_req[i], "WIN://SYSAPPID")) want_sysappid = true;
+        else if (ustr_ieq_ascii(attrs_req[i], "WIN://PKG")) want_pkg = true;
+    }
+    return write_package_security_attributes(want_sysappid, want_pkg, buf, buf_len, ret_len);
 }
 
 NTSTATUS sys_NtQueryObject(TrapFrame& tf) {

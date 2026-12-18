@@ -101,6 +101,42 @@ void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
     auto* uc = reinterpret_cast<ucontext_t*>(uctx);
     uint64_t pc = uc->uc_mcontext.pc;
 
+    if (sig == SIGBUS && info && info->si_code == BUS_ADRALN && pc > 0x10000 && (pc & 3) == 0) {
+        uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
+        uint32_t masked = insn & 0xFFFFFC00u;
+        // emulate armv8.4 lse2 unaligned acquire/release on armv8.2 cores
+        bool is_load64 = (masked == 0xF8BFC000u || masked == 0xC8DFFC00u);
+        bool is_load32 = (masked == 0xB8BFC000u || masked == 0x88DFFC00u);
+        bool is_store64 = (masked == 0xC89FFC00u);
+        bool is_store32 = (masked == 0x889FFC00u);
+        if (is_load64 || is_load32 || is_store64 || is_store32) {
+            uint32_t rt = insn & 0x1Fu;
+            uint32_t rn = (insn >> 5) & 0x1Fu;
+            uint64_t addr = (rn == 31) ? uc->uc_mcontext.sp : uc->uc_mcontext.regs[rn];
+            if (is_load64) {
+                uint64_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const void*>(addr), 8);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (rt < 31) uc->uc_mcontext.regs[rt] = v;
+            } else if (is_load32) {
+                uint32_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const void*>(addr), 4);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (rt < 31) uc->uc_mcontext.regs[rt] = v;
+            } else if (is_store64) {
+                uint64_t v = (rt < 31) ? uc->uc_mcontext.regs[rt] : 0;
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                std::memcpy(reinterpret_cast<void*>(addr), &v, 8);
+            } else {
+                uint32_t v = (rt < 31) ? static_cast<uint32_t>(uc->uc_mcontext.regs[rt]) : 0;
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                std::memcpy(reinterpret_cast<void*>(addr), &v, 4);
+            }
+            uc->uc_mcontext.pc += 4;
+            return;
+        }
+    }
+
     if (sig == SIGILL && pc > 0x10000 && (pc & 3) == 0) {
         uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
         // linux traps these in el0, windows doesn't

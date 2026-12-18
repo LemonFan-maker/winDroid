@@ -554,6 +554,25 @@ NTSTATUS sys_NtPowerInformation(TrapFrame& tf) {
 
 NTSTATUS sys_NtDeleteAtom(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
 
+NTSTATUS sys_NtAllocateUuids(TrapFrame& tf) {
+    auto* time_out = reinterpret_cast<uint64_t*>(arg_at(tf, 0));
+    auto* range_out = reinterpret_cast<uint32_t*>(arg_at(tf, 1));
+    auto* seq_out = reinterpret_cast<uint32_t*>(arg_at(tf, 2));
+    auto* seed_out = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    if (!time_out || !range_out || !seq_out) return STATUS_INVALID_PARAMETER;
+    static std::atomic<uint64_t> s_uuid_time{0x01DB400000000000ULL};
+    static std::atomic<uint32_t> s_uuid_seq{1};
+    constexpr uint32_t kRange = 10000;
+    *time_out = s_uuid_time.fetch_add(kRange);
+    *range_out = kRange;
+    *seq_out = s_uuid_seq.fetch_add(1) & 0x3FFFu;
+    if (seed_out) {
+        static const uint8_t kSeed[6] = {0x02, 0x57, 0x44, 0x31, 0x31, 0x01};
+        std::memcpy(seed_out, kSeed, 6);
+    }
+    return STATUS_SUCCESS;
+}
+
 REGISTER_NT_SYSCALL(NtAddAtom, 0x0047, sys_NtAddAtom);
 REGISTER_NT_SYSCALL(NtAddAtomEx, 0x0069, sys_NtAddAtomEx);
 REGISTER_NT_SYSCALL(NtDeleteAtom, 0x00D8, sys_NtDeleteAtom);
@@ -573,6 +592,7 @@ REGISTER_NT_SYSCALL(NtManageHotPatch, 0xFFFF, sys_NtManageHotPatch);
 REGISTER_NT_SYSCALL(NtQueryInstallUILanguage, 0x015C, sys_NtQueryInstallUILanguage);
 REGISTER_NT_SYSCALL(NtQueryLicenseValue, 0x0160, sys_NtQueryLicenseValue);
 REGISTER_NT_SYSCALL(NtQuerySystemInformationEx, 0x016E, sys_NtQuerySystemInformationEx);
+REGISTER_NT_SYSCALL(NtAllocateUuids, 0xFFFF, sys_NtAllocateUuids);
 }
 
 void link_syscalls_system() {}

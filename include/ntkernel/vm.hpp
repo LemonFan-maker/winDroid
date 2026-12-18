@@ -69,6 +69,7 @@ public:
     void unregister_view(uint64_t base);
     NTSTATUS flush_view(uint64_t& base, size_t& size);
     bool find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path);
+    bool find_view_by_basename(const std::string& basename, uint64_t& out_base, size_t& out_size);
     NTSTATUS are_mapped_files_same(uint64_t addr1, uint64_t addr2);
 
 private:

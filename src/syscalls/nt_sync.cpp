@@ -284,7 +284,7 @@ void refresh_timer_state_unlocked(const std::shared_ptr<NtObject>& obj) {
 bool poll_child_exited_unlocked(NtObject& proc) {
     if (proc.child_exited) return true;
     if (proc.child_pid <= 0) {
-        if (proc.name == "\\Process\\Self") return false;
+        if (proc.name == "\\Process\\Self" || proc.has_process_session_id) return false;
         if (proc.sender_pid > 0 && proc.sender_pid <= static_cast<uint64_t>(INT_MAX)) {
             if (::kill(static_cast<pid_t>(proc.sender_pid), 0) == 0 || errno == EPERM)
                 return false;

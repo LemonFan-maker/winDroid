@@ -93,6 +93,8 @@ KUSER_SHARED_DATA* map_kuser_shared_data() {
     data->ProcessorFeatures[31] = 1;
 
     auto* raw = reinterpret_cast<uint8_t*>(data);
+    uint32_t boot_id = 1;
+    uint32_t suite_mask = 0x00000110u; // VER_SUITE_TERMINAL | VER_SUITE_SINGLEUSERTS
     uint16_t cycles_per_yield = 10;
     uint32_t active_console_id = 1;
     uint32_t phys_pages = 4 * 1024 * 1024;
@@ -103,6 +105,8 @@ KUSER_SHARED_DATA* map_kuser_shared_data() {
     uint32_t active_cpus = 4;
     uint8_t active_groups = 1;
     uint64_t fc_stamp = 1;
+    std::memcpy(raw + 0x2C4, &boot_id, 4);
+    std::memcpy(raw + 0x2D0, &suite_mask, 4);
     std::memcpy(raw + 0x2D6, &cycles_per_yield, 2);
     std::memcpy(raw + 0x2D8, &active_console_id, 4);
     std::memcpy(raw + 0x2E8, &phys_pages, 4);

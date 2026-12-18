@@ -37,6 +37,15 @@ NTSTATUS section_size_result(const char* op, const NtObject& sec, uint64_t size,
     return status;
 }
 
+std::string canonical_session_section_name(std::string s) {
+    if (s.size() >= 9) {
+        std::string lo = s.substr(0, 9);
+        for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lo == "\\windows\\") return "\\Sessions\\1" + s;
+    }
+    return s;
+}
+
 std::string resolve_section_name(uint64_t oa_va, ULONG* out_attrs = nullptr) {
     if (oa_va < 0x10000ULL) return {};
     const auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(oa_va);
@@ -53,10 +62,10 @@ std::string resolve_section_name(uint64_t oa_va, ULONG* out_attrs = nullptr) {
             std::string full = root->name;
             if (full.back() != '\\' && rel.front() != '\\') full.push_back('\\');
             full += rel;
-            return full;
+            return canonical_session_section_name(std::move(full));
         }
     }
-    return rel;
+    return canonical_session_section_name(std::move(rel));
 }
 
 NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
@@ -74,6 +83,10 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
     ULONG oa_attrs = 0;
     std::string sec_name = resolve_section_name(oa_va, &oa_attrs);
     bool open_if = (oa_attrs & 0x00000080u) != 0;
+    if (SyscallTable::instance().trace_enabled() && !sec_name.empty()) {
+        std::fprintf(stderr, "    [CreateSection] name='%s' file=0x%llx\n",
+            sec_name.c_str(), static_cast<unsigned long long>(file_handle));
+    }
 
     auto sec = std::make_shared<NtObject>();
     sec->type = NtObjectType::Section;

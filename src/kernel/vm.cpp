@@ -444,6 +444,33 @@ bool VirtualMemoryManager::find_view(uint64_t addr, uint64_t& out_base, size_t& 
     return false;
 }
 
+bool VirtualMemoryManager::find_view_by_basename(const std::string& basename,
+    uint64_t& out_base, size_t& out_size) {
+    if (basename.empty()) return false;
+    auto lower = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+    std::string want = basename;
+    size_t slash = want.find_last_of("\\/");
+    if (slash != std::string::npos) want = want.substr(slash + 1);
+    want = lower(std::move(want));
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& v : views_) {
+        std::string leaf = v.nt_path;
+        size_t p = leaf.find_last_of("\\/");
+        if (p != std::string::npos) leaf = leaf.substr(p + 1);
+        if (lower(std::move(leaf)) == want) {
+            out_base = v.base;
+            out_size = v.size;
+            return true;
+        }
+    }
+    return false;
+}
+
 NTSTATUS VirtualMemoryManager::are_mapped_files_same(uint64_t addr1, uint64_t addr2) {
     constexpr NTSTATUS kStatusConflictingAddresses = static_cast<NTSTATUS>(0xC0000018u);
     constexpr NTSTATUS kStatusNotSameDevice = static_cast<NTSTATUS>(0xC00000D4u);

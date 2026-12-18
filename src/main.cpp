@@ -271,6 +271,7 @@ int main(int argc, char** argv) {
         std::error_code ec;
         auto self_path = fs::read_symlink("/proc/self/exe", ec);
         cfg.self_exe = (!ec && !self_path.empty()) ? self_path.string() : argv[0];
+        cfg.target_exe = target_exe;
         cfg.root_dir = root_dir;
         cfg.ntdll_path = ntdll_path;
         cfg.trap_arg = trap_arg;
@@ -321,19 +322,24 @@ int main(int argc, char** argv) {
     }
 
     std::string win_path = "C:\\Windows\\System32\\" + fs::path(target_exe).filename().string();
+    auto try_rel_win_path = [&](const fs::path& base, const fs::path& exe) -> bool {
+        fs::path rel = exe.lexically_relative(base);
+        if (rel.empty()) return false;
+        std::string rs = rel.generic_string();
+        if (rs == "." || rs.rfind("..", 0) == 0) return false;
+        for (char& c : rs) if (c == '/') c = '\\';
+        win_path = "C:\\" + rs;
+        return true;
+    };
     {
         std::error_code ec;
-        fs::path abs_root = fs::weakly_canonical(root_dir, ec);
-        fs::path abs_exe = fs::weakly_canonical(target_exe, ec);
-        if (!ec) {
-            fs::path rel = fs::relative(abs_exe, abs_root, ec);
-            if (!ec && !rel.empty()) {
-                std::string rs = rel.generic_string();
-                if (rs.rfind("..", 0) != 0) {
-                    for (char& c : rs) if (c == '/') c = '\\';
-                    win_path = "C:\\" + rs;
-                }
-            }
+        fs::path lex_root = fs::absolute(root_dir, ec).lexically_normal();
+        fs::path lex_exe = fs::absolute(target_exe, ec).lexically_normal();
+        if (ec || !try_rel_win_path(lex_root, lex_exe)) {
+            ec.clear();
+            fs::path abs_root = fs::weakly_canonical(root_dir, ec);
+            fs::path abs_exe = fs::weakly_canonical(target_exe, ec);
+            if (!ec) try_rel_win_path(abs_root, abs_exe);
         }
     }
     auto load_child_state = [](int fd, std::string* out_cwd, std::vector<uint8_t>* out_env) {
