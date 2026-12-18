@@ -118,6 +118,7 @@ extern void link_syscalls_system();
 extern void link_syscalls_wnf();
 extern void link_syscalls_win32k_user();
 extern void link_syscalls_win32k_gdi();
+extern void link_syscalls_win32k_dxgk();
 
 void register_builtin_syscalls() {
     link_syscalls_process();
@@ -132,5 +133,6 @@ void register_builtin_syscalls() {
     link_syscalls_wnf();
     link_syscalls_win32k_user();
     link_syscalls_win32k_gdi();
+    link_syscalls_win32k_dxgk();
 }
 }

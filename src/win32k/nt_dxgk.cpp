@@ -1,0 +1,247 @@
+#include "ntkernel/syscall.hpp"
+#include "ntkernel/vm.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace ntkernel {
+namespace {
+struct D3dkmtLuid {
+    uint32_t low_part;
+    int32_t high_part;
+};
+
+struct D3dkmtAdapterInfo {
+    uint32_t adapter;
+    D3dkmtLuid luid;
+    uint32_t source_count;
+    uint32_t precise_present_regions;
+};
+
+struct D3dkmtEnumAdapters2 {
+    uint32_t count;
+    D3dkmtAdapterInfo *adapters;
+};
+
+struct D3dkmtEnumAdapters3 {
+    uint64_t filter;
+    uint32_t count;
+    D3dkmtAdapterInfo *adapters;
+};
+
+struct D3dkmtOpenAdapterFromLuid {
+    D3dkmtLuid luid;
+    uint32_t adapter;
+};
+
+struct D3dkmtQueryAdapterInfo {
+    uint32_t adapter;
+    uint32_t type;
+    void *data;
+    uint32_t data_size;
+};
+
+struct D3dkmtAdapterType {
+    uint32_t value;
+};
+
+struct D3dkmtUmdFilenameInfo {
+    uint32_t version;
+    uint16_t filename[260];
+};
+
+struct D3dkmtDriverDescription {
+    uint16_t text[4096];
+};
+
+static_assert(sizeof(D3dkmtLuid) == 8);
+static_assert(sizeof(D3dkmtAdapterInfo) == 20);
+static_assert(sizeof(D3dkmtEnumAdapters2) == 16);
+static_assert(offsetof(D3dkmtEnumAdapters2, adapters) == 8);
+static_assert(sizeof(D3dkmtEnumAdapters3) == 24);
+static_assert(offsetof(D3dkmtEnumAdapters3, count) == 8);
+static_assert(offsetof(D3dkmtEnumAdapters3, adapters) == 16);
+static_assert(sizeof(D3dkmtOpenAdapterFromLuid) == 12);
+static_assert(offsetof(D3dkmtOpenAdapterFromLuid, adapter) == 8);
+static_assert(sizeof(D3dkmtQueryAdapterInfo) == 24);
+static_assert(offsetof(D3dkmtQueryAdapterInfo, data) == 8);
+static_assert(offsetof(D3dkmtQueryAdapterInfo, data_size) == 16);
+static_assert(sizeof(D3dkmtAdapterType) == 4);
+static_assert(sizeof(D3dkmtUmdFilenameInfo) == 524);
+static_assert(offsetof(D3dkmtUmdFilenameInfo, filename) == 4);
+static_assert(sizeof(D3dkmtDriverDescription) == 8192);
+
+constexpr uint32_t kWarpAdapter = 0x1001u;
+constexpr D3dkmtLuid kWarpLuid{0x57415250u, 1};
+constexpr uint64_t kEnumAdapterFilters = 0xf;
+constexpr uint32_t kQueryUmdDriverName = 1;
+constexpr uint32_t kQueryAdapterType = 15;
+constexpr uint32_t kQueryDriverDescription = 65;
+constexpr uint32_t kUmdDx10 = 1;
+constexpr uint32_t kUmdDx12 = 3;
+constexpr uint32_t kUmdVersionCount = 6;
+
+D3dkmtAdapterInfo warp_adapter_info() {
+    return {kWarpAdapter, kWarpLuid, 0, 0};
+}
+
+bool valid_adapter_buffer(D3dkmtAdapterInfo *adapters) {
+    return adapters && writable_user_buffer(adapters, sizeof(D3dkmtAdapterInfo));
+}
+
+NTSTATUS enumerate_adapter(D3dkmtEnumAdapters2 &request) {
+    if (!request.adapters) {
+        request.count = 1;
+        return STATUS_SUCCESS;
+    }
+    if (request.count < 1)
+        return STATUS_BUFFER_TOO_SMALL;
+    if (!valid_adapter_buffer(request.adapters))
+        return STATUS_ACCESS_VIOLATION;
+    const auto info = warp_adapter_info();
+    std::memcpy(request.adapters, &info, sizeof(info));
+    request.count = 1;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS enumerate_adapter(D3dkmtEnumAdapters3 &request) {
+    if (request.filter & ~kEnumAdapterFilters)
+        return STATUS_INVALID_PARAMETER;
+    if (!request.adapters) {
+        request.count = 1;
+        return STATUS_SUCCESS;
+    }
+    if (request.count < 1)
+        return STATUS_BUFFER_TOO_SMALL;
+    if (!valid_adapter_buffer(request.adapters))
+        return STATUS_ACCESS_VIOLATION;
+    const auto info = warp_adapter_info();
+    std::memcpy(request.adapters, &info, sizeof(info));
+    request.count = 1;
+    return STATUS_SUCCESS;
+}
+
+void write_utf16(uint16_t *output, size_t capacity, const char *text) {
+    size_t i = 0;
+    for (; i + 1 < capacity && text[i]; ++i)
+        output[i] = static_cast<uint16_t>(static_cast<unsigned char>(text[i]));
+    output[i] = 0;
+}
+
+NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
+    if (request.adapter != kWarpAdapter)
+        return STATUS_INVALID_HANDLE;
+    if (!request.data)
+        return STATUS_INVALID_PARAMETER;
+
+    size_t required = 0;
+    switch (request.type) {
+    case kQueryUmdDriverName:
+        required = sizeof(D3dkmtUmdFilenameInfo);
+        break;
+    case kQueryAdapterType:
+        required = sizeof(D3dkmtAdapterType);
+        break;
+    case kQueryDriverDescription:
+        required = sizeof(D3dkmtDriverDescription);
+        break;
+    default:
+        std::fprintf(stderr, "[DXGK] unsupported adapter query type=%u\n",
+            request.type);
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if (request.data_size < required)
+        return STATUS_BUFFER_TOO_SMALL;
+    if (!readable_user_buffer(request.data, request.data_size) ||
+        !writable_user_buffer(request.data, request.data_size))
+        return STATUS_ACCESS_VIOLATION;
+
+    if (request.type == kQueryUmdDriverName) {
+        D3dkmtUmdFilenameInfo info{};
+        std::memcpy(&info.version, request.data, sizeof(info.version));
+        if (info.version >= kUmdVersionCount)
+            return STATUS_INVALID_PARAMETER;
+        if (info.version < kUmdDx10 || info.version > kUmdDx12)
+            return STATUS_NOT_SUPPORTED;
+        write_utf16(info.filename, 260, "C:\\Windows\\System32\\d3d10warp.dll");
+        std::memcpy(request.data, &info, sizeof(info));
+    } else if (request.type == kQueryAdapterType) {
+        const D3dkmtAdapterType type{0x5};
+        std::memcpy(request.data, &type, sizeof(type));
+    } else {
+        D3dkmtDriverDescription description{};
+        write_utf16(description.text, 4096, "Microsoft Basic Render Driver");
+        std::memcpy(request.data, &description, sizeof(description));
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtDxgkEnumAdapters3(TrapFrame &tf) {
+    auto *user_request = reinterpret_cast<D3dkmtEnumAdapters3 *>(arg_at(tf, 0));
+    if (!user_request ||
+        !readable_user_buffer(user_request, sizeof(*user_request)) ||
+        !writable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtEnumAdapters3 request{};
+    std::memcpy(&request, user_request, sizeof(request));
+    NTSTATUS status = enumerate_adapter(request);
+    if (status == STATUS_SUCCESS)
+        std::memcpy(user_request, &request, sizeof(request));
+    return status;
+}
+
+NTSTATUS sys_NtGdiDdDDIEnumAdapters2(TrapFrame &tf) {
+    auto *user_request = reinterpret_cast<D3dkmtEnumAdapters2 *>(arg_at(tf, 0));
+    if (!user_request ||
+        !readable_user_buffer(user_request, sizeof(*user_request)) ||
+        !writable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtEnumAdapters2 request{};
+    std::memcpy(&request, user_request, sizeof(request));
+    NTSTATUS status = enumerate_adapter(request);
+    if (status == STATUS_SUCCESS)
+        std::memcpy(user_request, &request, sizeof(request));
+    return status;
+}
+
+NTSTATUS sys_NtGdiDdDDIOpenAdapterFromLuid(TrapFrame &tf) {
+    auto *user_request =
+        reinterpret_cast<D3dkmtOpenAdapterFromLuid *>(arg_at(tf, 0));
+    if (!user_request ||
+        !readable_user_buffer(user_request, sizeof(*user_request)) ||
+        !writable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtOpenAdapterFromLuid request{};
+    std::memcpy(&request, user_request, sizeof(request));
+    if (request.luid.low_part != kWarpLuid.low_part ||
+        request.luid.high_part != kWarpLuid.high_part)
+        return STATUS_INVALID_PARAMETER;
+    request.adapter = kWarpAdapter;
+    std::memcpy(user_request, &request, sizeof(request));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiDdDDIQueryAdapterInfo(TrapFrame &tf) {
+    auto *user_request =
+        reinterpret_cast<D3dkmtQueryAdapterInfo *>(arg_at(tf, 0));
+    if (!user_request ||
+        !readable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtQueryAdapterInfo request{};
+    std::memcpy(&request, user_request, sizeof(request));
+    return query_adapter_info(request);
+}
+}
+
+REGISTER_NT_SYSCALL(NtDxgkEnumAdapters3, 0xFFFF, sys_NtDxgkEnumAdapters3);
+REGISTER_NT_SYSCALL(NtGdiDdDDIEnumAdapters2, 0xFFFF,
+    sys_NtGdiDdDDIEnumAdapters2);
+REGISTER_NT_SYSCALL(NtGdiDdDDIOpenAdapterFromLuid, 0xFFFF,
+    sys_NtGdiDdDDIOpenAdapterFromLuid);
+REGISTER_NT_SYSCALL(NtGdiDdDDIQueryAdapterInfo, 0xFFFF,
+    sys_NtGdiDdDDIQueryAdapterInfo);
+
+void link_syscalls_win32k_dxgk() {}
+}

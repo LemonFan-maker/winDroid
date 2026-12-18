@@ -44,6 +44,7 @@ add_executable(ntkernel
     src/win32k/session_desktop.cpp
     src/win32k/nt_user.cpp
     src/win32k/nt_gdi.cpp
+    src/win32k/nt_dxgk.cpp
 )
 
 target_include_directories(ntkernel PRIVATE
