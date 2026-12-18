@@ -234,6 +234,77 @@ NTSTATUS port_attributes(uint64_t address, alpc::Request& req, ULONG& port_flags
     return STATUS_SUCCESS;
 }
 
+struct AlpcPortSection {
+    HANDLE port = 0;
+    size_t size = 0;
+};
+
+struct AlpcSectionView {
+    HANDLE section = 0;
+    size_t size = 0;
+    size_t map_size = 0;
+};
+
+std::mutex g_alpc_sections_mu;
+std::unordered_map<HANDLE, AlpcPortSection> g_alpc_sections;
+std::unordered_map<uint64_t, AlpcSectionView> g_alpc_views;
+std::atomic<uint64_t> g_next_alpc_section{0x41500004ULL};
+
+size_t align_page_alpc(size_t n) {
+    return (n + 4095u) & ~size_t(4095u);
+}
+
+NTSTATUS alpc_create_port_section_internal(HANDLE port_h, size_t req_size,
+    HANDLE& out_sec, size_t& out_actual) {
+    if (!req_size || req_size > alpc::max_view_bytes) return STATUS_INVALID_PARAMETER;
+    size_t actual = align_page_alpc(req_size);
+    HANDLE sh = static_cast<HANDLE>(g_next_alpc_section.fetch_add(4));
+    {
+        std::lock_guard lk(g_alpc_sections_mu);
+        g_alpc_sections[sh] = AlpcPortSection{port_h, actual};
+    }
+    out_sec = sh;
+    out_actual = actual;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS alpc_create_view_internal(HANDLE sec_h, size_t req_size,
+    uint64_t& out_base, size_t& out_size) {
+    size_t sec_size = 0;
+    {
+        std::lock_guard lk(g_alpc_sections_mu);
+        auto it = g_alpc_sections.find(sec_h);
+        if (it == g_alpc_sections.end()) return STATUS_INVALID_HANDLE;
+        sec_size = it->second.size;
+    }
+    size_t vsize = req_size ? req_size : sec_size;
+    if (!vsize || vsize > sec_size || vsize > alpc::max_view_bytes) return STATUS_INVALID_PARAMETER;
+    size_t map_sz = align_page_alpc(vsize);
+    void* mem = mmap_win_va(map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
+    if (mem == MAP_FAILED) return STATUS_NO_MEMORY;
+    uint64_t va = reinterpret_cast<uint64_t>(mem);
+    {
+        std::lock_guard lk(g_alpc_sections_mu);
+        g_alpc_views[va] = AlpcSectionView{sec_h, vsize, map_sz};
+    }
+    out_base = va;
+    out_size = vsize;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS alpc_delete_view_internal(uint64_t base) {
+    size_t map_sz = 0;
+    {
+        std::lock_guard lk(g_alpc_sections_mu);
+        auto it = g_alpc_views.find(base);
+        if (it == g_alpc_views.end()) return STATUS_INVALID_PARAMETER;
+        map_sz = it->second.map_size;
+        g_alpc_views.erase(it);
+    }
+    if (map_sz) ::munmap(reinterpret_cast<void*>(base), map_sz);
+    return STATUS_SUCCESS;
+}
+
 enum class AttrUse { receive, empty, request, reply, accept };
 
 struct MessageAttributes {
@@ -249,17 +320,41 @@ struct MessageAttributes {
         uint64_t port, message;
         ULONG sequence, id, callback, padding;
     };
-    static_assert(sizeof(Header) == 8 && sizeof(Context) == 32);
+    struct ViewAttr {
+        ULONG flags;
+        ULONG pad;
+        uint64_t section;
+        uint64_t view_base;
+        uint64_t view_size;
+    };
+    struct HandleAttr {
+        ULONG flags;
+        ULONG pad;
+        uint64_t handle;
+        ULONG object_type;
+        ULONG access;
+    };
+    static_assert(sizeof(Header) == 8 && sizeof(Context) == 32 &&
+        sizeof(ViewAttr) == 32 && sizeof(HandleAttr) == 24);
     uint8_t* buffer = nullptr;
     size_t offset = sizeof(Header);
+    size_t view_offset = 0;
+    size_t handle_offset = 0;
     size_t ticket_offset = 0;
     uint64_t message_context = 0;
     uint64_t work_ticket = 0;
+    alpc::HandleTransfer send_handle{};
+    bool has_send_handle = false;
+    alpc::Bytes send_view{};
+    bool has_send_view = false;
 
     size_t extent(ULONG mask) const {
-        if (mask & work_on_behalf) return ticket_offset + sizeof(work_ticket);
-        if (mask & context) return offset + sizeof(Context);
-        return sizeof(Header);
+        size_t end = sizeof(Header);
+        if (mask & view) end = std::max(end, view_offset + sizeof(ViewAttr));
+        if (mask & context) end = std::max(end, offset + sizeof(Context));
+        if (mask & handle) end = std::max(end, handle_offset + sizeof(HandleAttr));
+        if (mask & work_on_behalf) end = std::max(end, ticket_offset + sizeof(work_ticket));
+        return end;
     }
 
     NTSTATUS capture(uint64_t address, AttrUse use, ULONG reply_to = 0) {
@@ -275,19 +370,25 @@ struct MessageAttributes {
             if (header.valid & ~header.allocated) return STATUS_INVALID_PARAMETER;
             if (!header.valid) return STATUS_SUCCESS;
             const ULONG allowed = use == AttrUse::accept ? context :
-                use == AttrUse::request ? (security | context | work_on_behalf) :
-                (context | work_on_behalf);
+                use == AttrUse::request ? (security | view | context | handle | work_on_behalf) :
+                (view | context | handle | work_on_behalf);
             if ((header.valid & ~allowed) || use == AttrUse::empty)
                 return unsupported_alpc("send attributes", header.valid);
         }
         // Slots are packed in descending bit order, including unused allocated slots.
         if (header.allocated & security) offset += 24;
-        if (header.allocated & view) offset += 32;
+        if (header.allocated & view) {
+            view_offset = offset;
+            offset += sizeof(ViewAttr);
+        }
         const ULONG mask = receive ? header.allocated : header.valid;
+        if (header.allocated & handle) {
+            handle_offset = offset + ((header.allocated & context) ? sizeof(Context) : 0);
+        }
         if (mask & work_on_behalf) {
             ticket_offset = offset;
             if (header.allocated & context) ticket_offset += sizeof(Context);
-            if (header.allocated & handle) ticket_offset += 24;
+            if (header.allocated & handle) ticket_offset += sizeof(HandleAttr);
             if (header.allocated & token) ticket_offset += 24;
             if (header.allocated & direct) ticket_offset += 8;
         }
@@ -297,7 +398,37 @@ struct MessageAttributes {
         if (mask & security) {
             if (!alpc_buffer(buffer + sizeof(Header), 24)) return STATUS_ACCESS_VIOLATION;
         }
+        if (mask & view) {
+            ViewAttr va{};
+            std::memcpy(&va, buffer + view_offset, sizeof(va));
+            if (!va.view_base || !va.view_size || va.view_size > alpc::max_view_bytes)
+                return STATUS_INVALID_PARAMETER;
+            if (!alpc_buffer(reinterpret_cast<const void*>(va.view_base), va.view_size))
+                return STATUS_ACCESS_VIOLATION;
+            const auto* src = reinterpret_cast<const uint8_t*>(va.view_base);
+            send_view.assign(src, src + va.view_size);
+            has_send_view = true;
+            if (va.flags & 0x10000u) alpc_delete_view_internal(va.view_base);
+        }
         if (mask & work_on_behalf) std::memcpy(&work_ticket, buffer + ticket_offset, sizeof(work_ticket));
+        if (mask & handle) {
+            HandleAttr ha{};
+            std::memcpy(&ha, buffer + handle_offset, sizeof(ha));
+            if (ha.flags & 0x40000u) return unsupported_alpc("indirect handle attribute", ha.flags);
+            ULONG src_granted = 0;
+            auto obj = ObjectManager::instance().get(ha.handle, &src_granted);
+            if (!obj) return STATUS_INVALID_HANDLE;
+            if (obj->type != NtObjectType::Token) return unsupported_alpc("handle object type", static_cast<ULONG>(obj->type));
+            auto tok = std::dynamic_pointer_cast<TokenObject>(obj);
+            if (!tok) return static_cast<NTSTATUS>(0xC0000024u);
+            ULONG dup_access = (ha.flags & 0x10000u) ? src_granted : ha.access;
+            if (!dup_access || (dup_access & 0x02000000u)) dup_access = 0x000f01ffu;
+            if (ha.object_type && ha.object_type != 0x200u) return static_cast<NTSTATUS>(0xC0000024u);
+            send_handle.object_type = 0x200u; // ALPC_TOKEN_OBJECT_TYPE
+            send_handle.access = dup_access;
+            send_handle.blob = serialize_token_blob(*tok, dup_access);
+            has_send_handle = true;
+        }
         if (mask & context) {
             Context value;
             std::memcpy(&value, buffer + offset, sizeof(value));
@@ -311,11 +442,42 @@ struct MessageAttributes {
         return STATUS_SUCCESS;
     }
 
-    NTSTATUS deliver(uint64_t port, ULONG id, const uint8_t* ticket, uint64_t msg_ctx_override = 0) const {
+    NTSTATUS deliver(uint64_t port, ULONG id, const uint8_t* ticket, uint64_t msg_ctx_override = 0,
+        const alpc::HandleTransfer* hxfer = nullptr, uint64_t* out_handle = nullptr,
+        ULONG* out_obj_type = nullptr, ULONG* out_access = nullptr,
+        const alpc::Bytes* vxfer = nullptr) const {
         if (!buffer) return STATUS_SUCCESS;
-        const ULONG valid = header.allocated & (context | (ticket ? work_on_behalf : 0));
+        const ULONG valid = header.allocated & (context |
+            (ticket ? work_on_behalf : 0) |
+            (hxfer ? handle : 0) |
+            (vxfer ? view : 0));
         if (!alpc_buffer(buffer, extent(valid), true)) return STATUS_ACCESS_VIOLATION;
         if (valid & work_on_behalf) std::memcpy(buffer + ticket_offset, ticket, sizeof(work_ticket));
+        if (valid & view) {
+            HANDLE sec_h = 0;
+            size_t actual_sz = 0;
+            uint64_t vbase = 0;
+            size_t vsz = 0;
+            NTSTATUS st = alpc_create_port_section_internal(0, vxfer->size(), sec_h, actual_sz);
+            if (st != STATUS_SUCCESS) return st;
+            st = alpc_create_view_internal(sec_h, vxfer->size(), vbase, vsz);
+            if (st != STATUS_SUCCESS) return st;
+            std::memcpy(reinterpret_cast<void*>(vbase), vxfer->data(), vxfer->size());
+            const ViewAttr va{0, 0, static_cast<uint64_t>(sec_h), vbase, vxfer->size()};
+            std::memcpy(buffer + view_offset, &va, sizeof(va));
+        }
+        if (valid & handle) {
+            ULONG granted = hxfer->access;
+            auto tok = deserialize_token_blob(hxfer->blob.data(), hxfer->blob.size(), &granted);
+            if (!tok) return STATUS_INVALID_PARAMETER;
+            HANDLE new_h = ObjectManager::instance().insert(std::move(tok), granted);
+            // Receive handle attribute reports handle count at +0x10 for AlpcMessageHandleInformation.
+            const HandleAttr ha{0x40000u, 0, 0, 1u, 0};
+            std::memcpy(buffer + handle_offset, &ha, sizeof(ha));
+            if (out_handle) *out_handle = new_h;
+            if (out_obj_type) *out_obj_type = hxfer->object_type;
+            if (out_access) *out_access = granted;
+        }
         if (valid & context) {
             const uint64_t msg_ctx = message_context ? message_context : msg_ctx_override;
             const Context value{port, msg_ctx, id, id, 0, 0};
@@ -328,7 +490,13 @@ struct MessageAttributes {
 
 struct AlpcPort final : NtObject {
     enum class LocalKind { none, lsa_listener, rm_client, accepted };
+    struct DeliveredHandle {
+        uint64_t handle = 0;
+        ULONG object_type = 0;
+        ULONG access = 0;
+    };
     std::atomic<uint64_t> endpoint{0};
+    std::atomic<uint32_t> server_pid{0};
     uint64_t generation = 0;
     ULONG flags = 0;
     uint64_t context = 0;
@@ -339,6 +507,8 @@ struct AlpcPort final : NtObject {
     bool local_closed = false;
     uint64_t next_sec_ctx = 1;
     std::unordered_set<uint64_t> sec_contexts;
+    std::mutex delivered_handles_mu;
+    std::unordered_map<uint32_t, DeliveredHandle> delivered_handles;
 
     void push_local(alpc::Bytes message) {
         {
@@ -393,12 +563,13 @@ std::shared_ptr<AlpcPort> find_local_lsa_listener() {
 }
 
 NTSTATUS install_port(HANDLE* handle, const std::string& name, uint64_t endpoint,
-    uint64_t generation, ULONG flags, uint64_t context = 0) {
+    uint64_t generation, ULONG flags, uint64_t context = 0, uint32_t server_pid = 0) {
     if (!endpoint) return STATUS_PORT_DISCONNECTED;
     auto obj = std::make_shared<AlpcPort>();
     obj->type = NtObjectType::AlpcPort;
     obj->name = name;
     obj->endpoint = endpoint;
+    obj->server_pid.store(server_pid);
     obj->generation = generation;
     obj->flags = flags;
     obj->context = context;
@@ -465,7 +636,7 @@ NTSTATUS capture_alpc(const uint8_t* input, uint64_t size, alpc::Bytes& body, ui
 }
 
 NTSTATUS put_alpc(NTSTATUS status, const alpc::Bytes& bytes, uint64_t info, uint8_t* output,
-    SIZE_T* length, const MessageAttributes& attrs) {
+    SIZE_T* length, const MessageAttributes& attrs, AlpcPort* target_port = nullptr) {
     if (length && !alpc_buffer(length, sizeof(*length), true)) return STATUS_ACCESS_VIOLATION;
     if (status == STATUS_BUFFER_TOO_SMALL && length) *length = info;
     if (status != STATUS_SUCCESS) return status;
@@ -475,15 +646,60 @@ NTSTATUS put_alpc(NTSTATUS status, const alpc::Bytes& bytes, uint64_t info, uint
     if (msg.total != alpc::header_size + msg.length || msg.total > alpc::max_total)
         return STATUS_INVALID_PARAMETER;
     const uint8_t* ticket = nullptr;
+    alpc::HandleTransfer hxfer{};
+    bool has_hxfer = false;
+    alpc::Bytes vxfer{};
+    bool has_vxfer = false;
     if (bytes.size() != msg.total) {
-        if (bytes.size() != msg.total + sizeof(uint64_t) || (msg.type != 1 && msg.type != 2))
+        if (msg.type != 1 && msg.type != 2) return STATUS_INVALID_PARAMETER;
+        const size_t extra = bytes.size() - msg.total;
+        if (extra == sizeof(uint64_t)) {
+            ticket = bytes.data() + msg.total;
+        } else if (extra >= 28) {
+            uint32_t extra_u32 = 0, magic = 0;
+            std::memcpy(&extra_u32, bytes.data() + bytes.size() - 8, 4);
+            std::memcpy(&magic, bytes.data() + bytes.size() - 4, 4);
+            if (magic != 0x564C5041u || extra_u32 != extra) return STATUS_INVALID_PARAMETER;
+            size_t off = msg.total;
+            uint32_t tflags = 0, hobj = 0, hacc = 0, hlen = 0, vlen = 0;
+            if (extra >= 36) {
+                uint32_t tf_t = 0, hl_t = 0, vl_t = 0;
+                std::memcpy(&tf_t, bytes.data() + off + 8, 4);
+                std::memcpy(&hl_t, bytes.data() + off + 20, 4);
+                std::memcpy(&vl_t, bytes.data() + off + 24, 4);
+                if ((tf_t & 1u) && 8u + 20u + size_t(hl_t) + size_t(vl_t) + 8u == extra) {
+                    ticket = bytes.data() + off;
+                    off += 8;
+                }
+            }
+            std::memcpy(&tflags, bytes.data() + off + 0, 4);
+            std::memcpy(&hobj, bytes.data() + off + 4, 4);
+            std::memcpy(&hacc, bytes.data() + off + 8, 4);
+            std::memcpy(&hlen, bytes.data() + off + 12, 4);
+            std::memcpy(&vlen, bytes.data() + off + 16, 4);
+            off += 20;
+            if (off + size_t(hlen) + size_t(vlen) + 8 != bytes.size()) return STATUS_INVALID_PARAMETER;
+            if (tflags & 2u) {
+                hxfer.object_type = hobj;
+                hxfer.access = hacc;
+                hxfer.blob.assign(bytes.begin() + static_cast<ptrdiff_t>(off),
+                    bytes.begin() + static_cast<ptrdiff_t>(off + hlen));
+                has_hxfer = true;
+            }
+            off += hlen;
+            if (tflags & 4u) {
+                vxfer.assign(bytes.begin() + static_cast<ptrdiff_t>(off),
+                    bytes.begin() + static_cast<ptrdiff_t>(off + vlen));
+                has_vxfer = true;
+            }
+        } else {
             return STATUS_INVALID_PARAMETER;
-        ticket = bytes.data() + msg.total;
+        }
     }
     if (SyscallTable::instance().trace_enabled())
         std::fprintf(stderr, "[ALPC] put type=0x%x id=%u length=%u total=%u\n",
             msg.type, msg.id, msg.length, msg.total);
-    trace_alpc_bytes("put", bytes.data() + alpc::header_size, bytes.size() - alpc::header_size);
+    trace_alpc_bytes("put", bytes.data() + alpc::header_size, msg.length);
     if (output) {
         if (!length || msg.total > *length) return STATUS_BUFFER_TOO_SMALL;
         if (!alpc_buffer(output, msg.total, true)) return STATUS_ACCESS_VIOLATION;
@@ -492,7 +708,16 @@ NTSTATUS put_alpc(NTSTATUS status, const alpc::Bytes& bytes, uint64_t info, uint
     } else if (msg.total != alpc::header_size) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    return attrs.deliver(msg.type == 1 ? info : 0, msg.id, ticket, msg.type == 2 ? info : 0);
+    uint64_t deliv_h = 0;
+    ULONG deliv_type = 0, deliv_acc = 0;
+    NTSTATUS dst = attrs.deliver(msg.type == 1 ? info : 0, msg.id, ticket, msg.type == 2 ? info : 0,
+        has_hxfer ? &hxfer : nullptr, &deliv_h, &deliv_type, &deliv_acc,
+        has_vxfer ? &vxfer : nullptr);
+    if (dst == STATUS_SUCCESS && deliv_h && target_port) {
+        std::lock_guard lk(target_port->delivered_handles_mu);
+        target_port->delivered_handles[msg.id] = {deliv_h, deliv_type, deliv_acc};
+    }
+    return dst;
 }
 
 NTSTATUS connect_alpc(TrapFrame& tf, const std::string& name, HANDLE* out, bool extended) {
@@ -534,9 +759,16 @@ NTSTATUS connect_alpc(TrapFrame& tf, const std::string& name, HANDLE* out, bool 
     }
     uint64_t info = 0;
     alpc::Bytes reply;
-    // Resolve the name before enforcing the two descriptors, in one broker operation.
-    auto status = session.alpc_request(SessionOp::AlpcConnect, 0, access == STATUS_ACCESS_DENIED,
+    const bool async_connect = (flags & sync_request) == 0 && !message;
+    const ULONG wire_flags = (access == STATUS_ACCESS_DENIED ? 1u : 0u) | (async_connect ? 2u : 0u);
+    auto status = session.alpc_request(SessionOp::AlpcConnect, 0, wire_flags,
         req, name, body, info, reply, generation);
+    if (async_connect) {
+        if (status != STATUS_SUCCESS) return status;
+        uint32_t spid = 0;
+        if (reply.size() >= sizeof(spid)) std::memcpy(&spid, reply.data(), sizeof(spid));
+        return install_port(out, name, info, generation, port_flags, 0, spid);
+    }
     auto copied = put_alpc(status, reply, info, message, len, receive_attrs);
     if (copied != STATUS_SUCCESS) {
         if (status == STATUS_SUCCESS) {
@@ -545,7 +777,13 @@ NTSTATUS connect_alpc(TrapFrame& tf, const std::string& name, HANDLE* out, bool 
         }
         return copied;
     }
-    return install_port(out, name, info, generation, port_flags);
+    uint32_t spid = 0;
+    if (reply.size() >= sizeof(alpc::PortMessage)) {
+        alpc::PortMessage msg{};
+        std::memcpy(&msg, reply.data(), sizeof(msg));
+        spid = static_cast<uint32_t>(msg.pid);
+    }
+    return install_port(out, name, info, generation, port_flags, 0, spid);
 }
 
 NTSTATUS sys_NtAlpcAcceptConnectPort(TrapFrame& tf) {
@@ -820,11 +1058,21 @@ NTSTATUS exchange_alpc(TrapFrame& tf, AlpcPort& port) {
     flags &= ~(wait_user_mode | track_port_references);
     if (flags == (reply_message | release_message) || flags == (release_message | signal_alertable))
         flags = reply_message;
-    const bool async_send = (send && !receive &&
-        (flags & ~(release_message | signal_alertable | wake_policy2)) == 0);
-    if (!((!flags && !send && receive) || (flags == reply_message && send && !receive) ||
+    uint32_t send_id = 0;
+    if (send && alpc_buffer(send, alpc::header_size)) {
+        std::memcpy(&send_id, send + offsetof(alpc::PortMessage, id), sizeof(send_id));
+    }
+    const bool reply_only = send && !receive &&
+        (flags == reply_message || (send_id != 0 &&
+            (flags & ~(reply_message | release_message | signal_alertable | wake_policy2)) == 0));
+    const bool reply_and_recv = send && receive && send_id != 0 &&
+        (flags & ~(reply_message | release_message | signal_alertable | wake_policy2)) == 0;
+    const bool async_send = send && !receive && !reply_only &&
+        (flags & ~(release_message | signal_alertable | wake_policy2)) == 0;
+    if (!((!flags && !send && receive) || reply_only || reply_and_recv ||
         (flags == sync_request && send && receive) || async_send))
         return unsupported_alpc("exchange flags", flags);
+    if (reply_only) flags = reply_message;
     MessageAttributes send_attrs, receive_attrs;
     if (auto status = receive_attrs.capture(arg_at(tf, 6), AttrUse::receive)) return status;
     if (receive && !length) return STATUS_INVALID_PARAMETER;
@@ -838,7 +1086,8 @@ NTSTATUS exchange_alpc(TrapFrame& tf, AlpcPort& port) {
     }
     alpc::Bytes body;
     if (send) {
-        auto status = capture_alpc(send, alpc::max_total, body, flags == reply_message ? &req.message : nullptr);
+        auto status = capture_alpc(send, alpc::max_total, body,
+            (reply_only || reply_and_recv) ? &req.message : nullptr);
         if (status != STATUS_SUCCESS) return status;
     }
     const auto use = (flags == sync_request || async_send) ? AttrUse::request :
@@ -846,10 +1095,36 @@ NTSTATUS exchange_alpc(TrapFrame& tf, AlpcPort& port) {
     if (auto status = send_attrs.capture(arg_at(tf, 3), use, req.message)) return status;
     req.has_work_ticket = (send_attrs.header.valid & MessageAttributes::work_on_behalf) != 0;
     req.work_ticket = send_attrs.work_ticket;
+    if (send_attrs.has_send_handle) {
+        req.handle_blob_size = static_cast<uint32_t>(send_attrs.send_handle.blob.size());
+        req.handle_object_type = send_attrs.send_handle.object_type;
+        req.handle_access = send_attrs.send_handle.access;
+        body.insert(body.end(), send_attrs.send_handle.blob.begin(), send_attrs.send_handle.blob.end());
+    }
+    if (send_attrs.has_send_view) {
+        req.view_size = static_cast<uint32_t>(send_attrs.send_view.size());
+        body.insert(body.end(), send_attrs.send_view.begin(), send_attrs.send_view.end());
+    }
     if (async_send) req.port_context = send_attrs.message_context;
     receive_attrs.message_context = send_attrs.message_context;
     alpc::Bytes output;
     uint64_t info = 0;
+    if (reply_and_recv) {
+        alpc::Request reply_req = req;
+        reply_req.capacity = 0;
+        reply_req.deadline = UINT64_MAX;
+        auto rst = SessionClient::instance().alpc_request(SessionOp::AlpcExchange, id, reply_message,
+            reply_req, {}, body, info, output, port.generation);
+        if (rst != STATUS_SUCCESS) return rst;
+        alpc::Request recv_req{};
+        recv_req.capacity = req.capacity;
+        recv_req.deadline = req.deadline;
+        output.clear();
+        info = 0;
+        auto status = SessionClient::instance().alpc_request(SessionOp::AlpcExchange, id, 0u,
+            recv_req, {}, {}, info, output, port.generation);
+        return put_alpc(status, output, info, receive, length, receive_attrs, &port);
+    }
     const ULONG wire_flags = async_send ? 0u : flags;
     auto status = SessionClient::instance().alpc_request(SessionOp::AlpcExchange, id, wire_flags,
         req, {}, body, info, output, port.generation);
@@ -858,7 +1133,7 @@ NTSTATUS exchange_alpc(TrapFrame& tf, AlpcPort& port) {
         std::memcpy(const_cast<uint8_t*>(send) + offsetof(alpc::PortMessage, id), &msg_id, sizeof(msg_id));
     }
     if (!receive) return status;
-    return put_alpc(status, output, info, receive, length, receive_attrs);
+    return put_alpc(status, output, info, receive, length, receive_attrs, &port);
 }
 
 NTSTATUS local_rm_connect(TrapFrame& tf, const std::string& name, HANDLE* out) {
@@ -923,10 +1198,8 @@ NTSTATUS sys_NtAlpcConnectPort(TrapFrame& tf) {
         std::fprintf(stderr, "    [AlpcConnectPort] name='%s'\n", port_name.c_str());
     }
     NTSTATUS status = STATUS_SUCCESS;
-    if (is_rpc_port(port_name)) {
+    if (is_rpc_port(port_name) || is_theme_port(port_name)) {
         status = connect_alpc(tf, port_name, handle_out, false);
-    } else if (is_theme_port(port_name)) {
-        status = STATUS_OBJECT_NAME_NOT_FOUND;
     } else if (is_se_rm_port(port_name)) {
         status = local_rm_connect(tf, port_name, handle_out);
     } else {
@@ -966,7 +1239,7 @@ NTSTATUS sys_NtAlpcConnectPortEx(TrapFrame& tf) {
         *handle_out = ObjectManager::instance().insert(std::move(obj));
         return report(STATUS_SUCCESS);
     }
-    if (is_rpc_port(port_name) && SessionClient::instance().is_connected()) {
+    if ((is_rpc_port(port_name) || is_theme_port(port_name)) && SessionClient::instance().is_connected()) {
         if (oa.Length != sizeof(oa) || oa.RootDirectory || oa.SecurityDescriptor ||
             oa.SecurityQualityOfService || (oa.Attributes & ~0x40u)) return report(STATUS_NOT_SUPPORTED);
         return report(connect_alpc(tf, port_name, handle_out, true));
@@ -988,10 +1261,10 @@ NTSTATUS sys_NtAlpcCreatePort(TrapFrame& tf) {
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [AlpcCreatePort] name='%s'\n", port_name.c_str());
     }
-    if (is_theme_port(port_name)) return STATUS_NOT_SUPPORTED;
     if (is_se_lsa_port(port_name)) return local_lsa_create(tf, port_name, handle_out);
     auto& session = SessionClient::instance();
-    if ((is_rpc_port(port_name) || is_umdf_port(port_name)) && session.is_connected()) {
+    if ((is_rpc_port(port_name) || is_umdf_port(port_name) || is_theme_port(port_name)) &&
+        session.is_connected()) {
         if (oa.Length != sizeof(oa) || oa.RootDirectory || oa.SecurityQualityOfService ||
             (oa.Attributes & ~0x40u)) return unsupported_alpc("listener attributes", oa.Attributes);
         alpc::Request req{};
@@ -1008,6 +1281,7 @@ NTSTATUS sys_NtAlpcCreatePort(TrapFrame& tf) {
         if (status != STATUS_SUCCESS) return status;
         return install_port(handle_out, port_name, endpoint, generation, port_flags);
     }
+    if (is_theme_port(port_name)) return STATUS_NOT_SUPPORTED;
     auto obj = std::make_shared<NtObject>();
     obj->type = NtObjectType::Directory;
     obj->name = port_name;
@@ -1134,6 +1408,40 @@ NTSTATUS sys_NtAlpcQueryInformationMessage(TrapFrame& tf) {
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
     alpc::PortMessage msg{};
     if (auto status = check_alpc_message(message, msg); status != STATUS_SUCCESS) return status;
+    if (info_class == 3) { // AlpcMessageHandleInformation
+        struct MsgHandleInfo {
+            ULONG index;
+            ULONG flags;
+            ULONG handle;
+            ULONG object_type;
+            ULONG granted_access;
+        };
+        static_assert(sizeof(MsgHandleInfo) == 20);
+        if (length < sizeof(MsgHandleInfo)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buffer || !alpc_buffer(buffer, sizeof(MsgHandleInfo), true)) return STATUS_ACCESS_VIOLATION;
+        if (ret_len && !alpc_buffer(ret_len, sizeof(*ret_len), true)) return STATUS_ACCESS_VIOLATION;
+        MsgHandleInfo info{};
+        std::memcpy(&info, buffer, sizeof(info));
+        auto& port = static_cast<AlpcPort&>(*obj);
+        AlpcPort::DeliveredHandle dh{};
+        bool found = false;
+        {
+            std::lock_guard lk(port.delivered_handles_mu);
+            auto it = port.delivered_handles.find(msg.id);
+            if (it != port.delivered_handles.end() && info.index == 0) {
+                dh = it->second;
+                found = true;
+            }
+        }
+        if (!found) return static_cast<NTSTATUS>(0xC0000225u); // STATUS_NOT_FOUND
+        info.flags = 0;
+        info.handle = static_cast<ULONG>(dh.handle);
+        info.object_type = dh.object_type;
+        info.granted_access = dh.access;
+        std::memcpy(buffer, &info, sizeof(info));
+        if (ret_len) *ret_len = sizeof(info);
+        return STATUS_SUCCESS;
+    }
     if (info_class != 1) {
         std::fprintf(stderr, "[ALPC] unsupported message query class=%u\n", info_class);
         return STATUS_NOT_IMPLEMENTED;
@@ -1260,22 +1568,35 @@ NTSTATUS sys_NtAlpcQueryInformation(TrapFrame& tf) {
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 4));
     if (obj->type == NtObjectType::AlpcPort) {
         const auto cls = static_cast<ULONG>(arg_at(tf, 1));
-        if (cls != 0) {
-            std::fprintf(stderr, "[ALPC] unsupported query class=%u\n", cls);
-            return STATUS_NOT_IMPLEMENTED;
-        }
         const auto& port = static_cast<const AlpcPort&>(*obj);
         const auto endpoint = port.endpoint.load();
         if (!endpoint) return STATUS_PORT_DISCONNECTED;
-        struct BasicInfo { ULONG flags, sequence; uint64_t context; };
-        static_assert(sizeof(BasicInfo) == 16);
-        if (len < sizeof(BasicInfo)) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!alpc_buffer(buf, sizeof(BasicInfo), true) ||
-            (ret_len && !alpc_buffer(ret_len, sizeof(*ret_len), true))) return STATUS_ACCESS_VIOLATION;
-        const BasicInfo info{port.flags, static_cast<ULONG>(endpoint), port.context};
-        std::memcpy(buf, &info, sizeof(info));
-        if (ret_len) *ret_len = sizeof(info);
-        return STATUS_SUCCESS;
+        if (cls == 0) {
+            struct BasicInfo { ULONG flags, sequence; uint64_t context; };
+            static_assert(sizeof(BasicInfo) == 16);
+            if (len < sizeof(BasicInfo)) return STATUS_INFO_LENGTH_MISMATCH;
+            if (!alpc_buffer(buf, sizeof(BasicInfo), true) ||
+                (ret_len && !alpc_buffer(ret_len, sizeof(*ret_len), true))) return STATUS_ACCESS_VIOLATION;
+            const BasicInfo info{port.flags, static_cast<ULONG>(endpoint), port.context};
+            std::memcpy(buf, &info, sizeof(info));
+            if (ret_len) *ret_len = sizeof(info);
+            return STATUS_SUCCESS;
+        }
+        if (cls == 3) {
+            struct ServerSessionInfo { ULONG session_id, process_id; };
+            static_assert(sizeof(ServerSessionInfo) == 8);
+            if (len < sizeof(ServerSessionInfo)) return STATUS_INFO_LENGTH_MISMATCH;
+            if (!alpc_buffer(buf, sizeof(ServerSessionInfo), true) ||
+                (ret_len && !alpc_buffer(ret_len, sizeof(*ret_len), true))) return STATUS_ACCESS_VIOLATION;
+            ULONG spid = port.server_pid.load();
+            if (!spid) spid = static_cast<ULONG>(::getpid());
+            const ServerSessionInfo info{1u, spid};
+            std::memcpy(buf, &info, sizeof(info));
+            if (ret_len) *ret_len = sizeof(info);
+            return STATUS_SUCCESS;
+        }
+        std::fprintf(stderr, "[ALPC] unsupported query class=%u\n", cls);
+        return STATUS_NOT_IMPLEMENTED;
     }
     if (buf && len > 0) std::memset(buf, 0, len);
     if (ret_len) *ret_len = len;
@@ -1312,6 +1633,33 @@ NTSTATUS alpc_send_wait_receive_port(TrapFrame& tf) {
     if (!port && SessionClient::instance().is_connected()) return STATUS_INVALID_HANDLE;
     if (port) {
         if (is_rpc_port(port->name)) return STATUS_NOT_IMPLEMENTED;
+        if (port->name == "\\SmApiPort" && send_msg) {
+            uint16_t stlen = 0;
+            std::memcpy(&stlen, send_msg + 2, 2);
+            if (SyscallTable::instance().trace_enabled()) {
+                const size_t n = stlen > 128 ? 128 : stlen;
+                std::fprintf(stderr, "    [SmApi] req total=0x%x:", stlen);
+                for (size_t i = 0; i < n; ++i) std::fprintf(stderr, " %02x", send_msg[i]);
+                std::fprintf(stderr, "\n");
+            }
+            if (stlen >= 0x34) {
+                uint32_t sm_api = 0;
+                uint32_t mu_session = 0;
+                std::memcpy(&sm_api, send_msg + 0x28, 4);
+                std::memcpy(&mu_session, send_msg + 0x30, 4);
+                uint32_t status = STATUS_SUCCESS;
+                std::memcpy(send_msg + 0x2C, &status, 4);
+                if (sm_api == 5 && stlen >= 0x148) { // SmStartCsrApi
+                    const uint64_t init_pid = 0x7FFF0000ULL + ((static_cast<uint64_t>(mu_session) & 0x7FFFULL) << 1) + 1;
+                    const uint64_t csr_pid = 0x7FFF0000ULL + ((static_cast<uint64_t>(mu_session) & 0x7FFFULL) << 1);
+                    std::memcpy(send_msg + 0x138, &init_pid, 8);
+                    std::memcpy(send_msg + 0x140, &csr_pid, 8);
+                }
+            }
+            if (recv_msg && send_msg != recv_msg && stlen > 0 && stlen <= 0x1000)
+                std::memcpy(recv_msg, send_msg, stlen);
+            return STATUS_SUCCESS;
+        }
         if (port->name.find("CoreMessagingRegistrar") != std::string::npos) {
             auto* recv_len = reinterpret_cast<SIZE_T*>(arg_at(tf, 5));
             uint16_t req_method = 0;
@@ -1463,12 +1811,73 @@ NTSTATUS sys_NtAlpcSendWaitReceivePort(TrapFrame& tf) {
     return status;
 }
 
+NTSTATUS sys_NtAlpcCreatePortSection(TrapFrame& tf) {
+    HANDLE port_h = arg_at(tf, 0);
+    SIZE_T req_size = static_cast<SIZE_T>(arg_at(tf, 3));
+    auto* out_sec = reinterpret_cast<HANDLE*>(arg_at(tf, 4));
+    auto* out_actual = reinterpret_cast<SIZE_T*>(arg_at(tf, 5));
+    auto obj = ObjectManager::instance().get(port_h);
+    if (!obj || obj->type != NtObjectType::AlpcPort) return STATUS_INVALID_HANDLE;
+    if (!out_sec || !alpc_buffer(out_sec, sizeof(*out_sec), true)) return STATUS_ACCESS_VIOLATION;
+    if (out_actual && !alpc_buffer(out_actual, sizeof(*out_actual), true)) return STATUS_ACCESS_VIOLATION;
+    HANDLE sh = 0;
+    size_t actual = 0;
+    NTSTATUS st = alpc_create_port_section_internal(port_h, req_size, sh, actual);
+    if (st != STATUS_SUCCESS) return st;
+    std::memcpy(out_sec, &sh, sizeof(sh));
+    if (out_actual) std::memcpy(out_actual, &actual, sizeof(actual));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtAlpcDeletePortSection(TrapFrame& tf) {
+    HANDLE port_h = arg_at(tf, 0);
+    HANDLE sec_h = arg_at(tf, 2);
+    auto obj = ObjectManager::instance().get(port_h);
+    if (!obj || obj->type != NtObjectType::AlpcPort) return STATUS_INVALID_HANDLE;
+    std::lock_guard lk(g_alpc_sections_mu);
+    auto it = g_alpc_sections.find(sec_h);
+    if (it == g_alpc_sections.end()) return STATUS_INVALID_HANDLE;
+    g_alpc_sections.erase(it);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtAlpcCreateSectionView(TrapFrame& tf) {
+    HANDLE port_h = arg_at(tf, 0);
+    auto* attr_va = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    auto obj = ObjectManager::instance().get(port_h);
+    if (!obj || obj->type != NtObjectType::AlpcPort) return STATUS_INVALID_HANDLE;
+    if (!attr_va || !alpc_buffer(attr_va, sizeof(MessageAttributes::ViewAttr), true))
+        return STATUS_ACCESS_VIOLATION;
+    MessageAttributes::ViewAttr va{};
+    std::memcpy(&va, attr_va, sizeof(va));
+    uint64_t base = 0;
+    size_t sz = 0;
+    NTSTATUS st = alpc_create_view_internal(static_cast<HANDLE>(va.section), va.view_size, base, sz);
+    if (st != STATUS_SUCCESS) return st;
+    va.view_base = base;
+    va.view_size = sz;
+    std::memcpy(attr_va, &va, sizeof(va));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtAlpcDeleteSectionView(TrapFrame& tf) {
+    HANDLE port_h = arg_at(tf, 0);
+    uint64_t base = arg_at(tf, 2);
+    auto obj = ObjectManager::instance().get(port_h);
+    if (!obj || obj->type != NtObjectType::AlpcPort) return STATUS_INVALID_HANDLE;
+    return alpc_delete_view_internal(base);
+}
+
 REGISTER_NT_SYSCALL(NtRequestWaitReplyPort, 0x0022, sys_NtRequestWaitReplyPort);
 REGISTER_NT_SYSCALL(NtAlpcSendWaitReceivePort, 0x008A, sys_NtAlpcSendWaitReceivePort);
 REGISTER_NT_SYSCALL(NtAlpcConnectPort, 0x007E, sys_NtAlpcConnectPort);
 REGISTER_NT_SYSCALL(NtAlpcConnectPortEx, 0x007C, sys_NtAlpcConnectPortEx);
 REGISTER_NT_SYSCALL(NtAlpcAcceptConnectPort, 0x0079, sys_NtAlpcAcceptConnectPort);
 REGISTER_NT_SYSCALL(NtAlpcCreatePort, 0x007D, sys_NtAlpcCreatePort);
+REGISTER_NT_SYSCALL(NtAlpcCreatePortSection, 0xFFFF, sys_NtAlpcCreatePortSection);
+REGISTER_NT_SYSCALL(NtAlpcDeletePortSection, 0xFFFF, sys_NtAlpcDeletePortSection);
+REGISTER_NT_SYSCALL(NtAlpcCreateSectionView, 0xFFFF, sys_NtAlpcCreateSectionView);
+REGISTER_NT_SYSCALL(NtAlpcDeleteSectionView, 0xFFFF, sys_NtAlpcDeleteSectionView);
 REGISTER_NT_SYSCALL(NtAlpcCreateResourceReserve, 0x007F, sys_NtAlpcCreateResourceReserve);
 REGISTER_NT_SYSCALL(NtAlpcCreateSecurityContext, 0xFFFF, sys_NtAlpcCreateSecurityContext);
 REGISTER_NT_SYSCALL(NtAlpcDeleteResourceReserve, 0x0083, sys_NtAlpcDeleteResourceReserve);

@@ -49,6 +49,18 @@ enum : uint64_t {
     kVmProtect = 5,
     kVmDupToken = 6,
     kVmQueryToken = 7,
+    kVmDupFrom = 8,
+    kVmDupTo = 9,
+};
+
+struct SessionDupMeta {
+    uint32_t kind; // 1=Section, 2=Token, 3=File, 4=Event
+    uint32_t granted;
+    uint32_t arg0;
+    uint32_t arg1;
+    uint32_t flags;
+    uint32_t data_len;
+    uint64_t val0;
 };
 
 std::string lower_ascii(const std::string& s) {
@@ -240,9 +252,15 @@ bool SessionClient::connect(const std::string& sock_path) {
 
 void SessionClient::disconnect() {
     std::lock_guard lock(io_mutex_);
+    for (auto& item : async_q_) {
+        if (item.fd >= 0) ::close(item.fd);
+    }
     async_q_.clear();
     waiting_seqs_.clear();
     alpc_ready_.clear();
+    for (auto& item : vm_requests_) {
+        if (item.fd >= 0) ::close(item.fd);
+    }
     vm_requests_.clear();
     for (auto token : wait_tokens_) wait_ready_.emplace_back(token, false);
     wait_tokens_.clear();
@@ -271,7 +289,7 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
     if (out_recv_fd) *out_recv_fd = -1;
     if (fd_ < 0 || (generation && generation != generation_)) return false;
     const bool deferred = mode == ReplyMode::Deferred;
-    if ((deferred && (waiting || quit_requested_)) || ((deferred || waiting) && out_recv_fd))
+    if ((deferred && (waiting || quit_requested_)) || (waiting && out_recv_fd))
         return false;
     uint32_t seq = next_seq_++;
     while (!seq || waiting_seqs_.contains(seq)) seq = next_seq_++;
@@ -294,8 +312,8 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
         waiting_seqs_.insert(seq);
         while (fd_ >= 0 && !quit_requested_ && waiting_seqs_.contains(seq)) {
             auto item = std::find_if(async_q_.begin(), async_q_.end(), [seq, waiting](const auto& entry) {
-                auto kind = static_cast<SessionOp>(entry.first.op);
-                return (kind == SessionOp::Reply && entry.first.seq == seq) ||
+                auto kind = static_cast<SessionOp>(entry.hdr.op);
+                return (kind == SessionOp::Reply && entry.hdr.seq == seq) ||
                     (waiting && kind == SessionOp::EvSendMsg) || kind == SessionOp::EvQuit;
             });
             if (item == async_q_.end()) {
@@ -309,17 +327,23 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
                 }
                 continue;
             }
-            if (!waiting && item->first.op == static_cast<uint32_t>(SessionOp::EvQuit)) break;
-            auto [header, bytes] = std::move(*item);
+            if (!waiting && item->hdr.op == static_cast<uint32_t>(SessionOp::EvQuit)) break;
+            auto pkt = std::move(*item);
             async_q_.erase(item);
-            if (header.op == static_cast<uint32_t>(SessionOp::Reply)) {
+            if (pkt.hdr.op == static_cast<uint32_t>(SessionOp::Reply)) {
                 waiting_seqs_.erase(seq);
-                reply_hdr = header;
-                reply_payload = std::move(bytes);
+                reply_hdr = pkt.hdr;
+                reply_payload = std::move(pkt.bytes);
+                if (out_recv_fd) {
+                    *out_recv_fd = pkt.fd;
+                } else if (pkt.fd >= 0) {
+                    ::close(pkt.fd);
+                }
                 return true;
             }
+            if (pkt.fd >= 0) ::close(pkt.fd);
             lock.unlock();
-            handle_async_event(*waiting, header, bytes);
+            handle_async_event(*waiting, pkt.hdr, pkt.bytes);
             lock.lock();
         }
         waiting_seqs_.erase(seq);
@@ -345,20 +369,21 @@ bool SessionClient::rpc(SessionOp op, uint64_t p0, uint64_t p1,
             }
             return true;
         }
-        if (in_fd >= 0) ::close(in_fd);
-        enqueue_event(in_hdr, std::move(in_pay));
+        enqueue_event(in_hdr, std::move(in_pay), in_fd);
     }
 }
 
-void SessionClient::enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t> bytes) {
+void SessionClient::enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t> bytes, int in_fd) {
     const auto kind = static_cast<SessionOp>(hdr.op);
     if (kind == SessionOp::EvWaitReady) {
+        if (in_fd >= 0) ::close(in_fd);
         if (!bytes.empty() || hdr.seq || hdr.p1 || !wait_tokens_.erase(hdr.p0)) return;
         wait_ready_.emplace_back(hdr.p0, true);
         wake_alpc_io();
         return;
     }
     if (kind == SessionOp::EvAlpcReady) {
+        if (in_fd >= 0) ::close(in_fd);
         auto it = alpc_bindings_.find(hdr.p0);
         if (!bytes.empty() || hdr.seq || it == alpc_bindings_.end() ||
             hdr.p1 <= it->second.last || hdr.p1 > UINT32_MAX) return;
@@ -368,14 +393,16 @@ void SessionClient::enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t>
         return;
     }
     if (kind == SessionOp::EvVmOp) {
-        vm_requests_.emplace_back(hdr, std::move(bytes));
+        vm_requests_.push_back(AsyncPacket{hdr, std::move(bytes), in_fd});
         wake_alpc_io();
         alpc_cv_.notify_all();
         return;
     }
     if (kind != SessionOp::Reply || waiting_seqs_.contains(hdr.seq)) {
-        async_q_.emplace_back(hdr, std::move(bytes));
+        async_q_.push_back(AsyncPacket{hdr, std::move(bytes), in_fd});
         alpc_cv_.notify_all();
+    } else if (in_fd >= 0) {
+        ::close(in_fd);
     }
 }
 
@@ -389,12 +416,16 @@ void SessionClient::run_alpc_io(std::stop_token stop) {
     std::unique_lock lock(io_mutex_);
     while (!stop.stop_requested()) {
         if (!vm_requests_.empty()) {
-            auto [hdr, bytes] = std::move(vm_requests_.front());
+            auto pkt = std::move(vm_requests_.front());
             vm_requests_.pop_front();
+            auto& hdr = pkt.hdr;
+            auto& bytes = pkt.bytes;
+            int in_fd = pkt.fd;
             lock.unlock();
             NTSTATUS st = STATUS_INVALID_PARAMETER;
             uint64_t out_base = 0;
             uint64_t out_size = 0;
+            int out_fd = -1;
             std::vector<uint8_t> out_pay(sizeof(uint64_t), 0);
             if (bytes.size() >= sizeof(SessionVmReq)) {
                 SessionVmReq req{};
@@ -466,8 +497,117 @@ void SessionClient::run_alpc_io(std::stop_token stop) {
                         std::memcpy(out_pay.data() + sizeof(uint64_t), blob.data(), blob.size());
                     }
                     st = STATUS_SUCCESS;
+                } else if (hdr.p0 == kVmDupFrom) {
+                    HANDLE src_h = static_cast<HANDLE>(req.addr);
+                    ULONG src_granted = 0;
+                    auto obj = ObjectManager::instance().get(src_h, &src_granted);
+                    if (!obj) {
+                        st = STATUS_INVALID_HANDLE;
+                    } else {
+                        const ULONG desired = req.arg1;
+                        const ULONG options = req.arg2;
+                        const ULONG dup_acc = (options & 2u) ? src_granted : desired;
+                        SessionDupMeta meta{};
+                        std::vector<uint8_t> extra;
+                        if (obj->type == NtObjectType::Section) {
+                            meta.kind = 1;
+                            meta.granted = dup_acc;
+                            meta.arg0 = obj->section_protect;
+                            meta.flags = obj->section_is_image ? 1u : 0u;
+                            meta.val0 = obj->section_size;
+                            extra.assign(obj->name.begin(), obj->name.end());
+                            if (obj->fd >= 0) out_fd = ::dup(obj->fd);
+                            st = (obj->fd < 0 || out_fd >= 0) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+                        } else if (obj->type == NtObjectType::Token) {
+                            if (const auto* tok = as_token(obj.get())) {
+                                meta.kind = 2;
+                                meta.granted = dup_acc;
+                                extra = serialize_token_blob(*tok, dup_acc);
+                                st = STATUS_SUCCESS;
+                            } else {
+                                st = STATUS_INVALID_HANDLE;
+                            }
+                        } else if (obj->type == NtObjectType::File && obj->fd >= 0) {
+                            meta.kind = 3;
+                            meta.granted = dup_acc;
+                            meta.arg0 = obj->file_access;
+                            auto loc = obj->file_location();
+                            extra.assign(loc.name.begin(), loc.name.end());
+                            out_fd = ::dup(obj->fd);
+                            st = out_fd >= 0 ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+                        } else if (obj->type == NtObjectType::Event) {
+                            meta.kind = 4;
+                            meta.granted = dup_acc;
+                            meta.arg0 = obj->manual_reset ? 1u : 0u;
+                            meta.arg1 = obj->signaled ? 1u : 0u;
+                            meta.val0 = obj->session_sync_id;
+                            extra.assign(obj->name.begin(), obj->name.end());
+                            st = STATUS_SUCCESS;
+                        } else {
+                            st = STATUS_NOT_SUPPORTED;
+                        }
+                        if (st == STATUS_SUCCESS) {
+                            meta.data_len = static_cast<uint32_t>(extra.size());
+                            out_size = sizeof(meta) + extra.size();
+                            out_pay.resize(sizeof(uint64_t) + out_size);
+                            std::memcpy(out_pay.data() + sizeof(uint64_t), &meta, sizeof(meta));
+                            if (!extra.empty()) {
+                                std::memcpy(out_pay.data() + sizeof(uint64_t) + sizeof(meta),
+                                    extra.data(), extra.size());
+                            }
+                            if (options & 1u) ObjectManager::instance().close(src_h);
+                        }
+                    }
+                } else if (hdr.p0 == kVmDupTo) {
+                    if (bytes.size() >= sizeof(SessionVmReq) + sizeof(SessionDupMeta)) {
+                        SessionDupMeta meta{};
+                        std::memcpy(&meta, bytes.data() + sizeof(SessionVmReq), sizeof(meta));
+                        const size_t avail = bytes.size() - sizeof(SessionVmReq) - sizeof(meta);
+                        if (meta.data_len <= avail) {
+                            const uint8_t* dp = bytes.data() + sizeof(SessionVmReq) + sizeof(meta);
+                            std::shared_ptr<NtObject> obj;
+                            if (meta.kind == 1) {
+                                obj = std::make_shared<NtObject>();
+                                obj->type = NtObjectType::Section;
+                                obj->fd = in_fd;
+                                in_fd = -1;
+                                obj->section_protect = meta.arg0;
+                                obj->section_is_image = meta.flags != 0;
+                                obj->section_size = meta.val0;
+                                obj->name.assign(reinterpret_cast<const char*>(dp), meta.data_len);
+                            } else if (meta.kind == 2) {
+                                ULONG granted = meta.granted;
+                                auto tok = deserialize_token_blob(dp, meta.data_len, &granted);
+                                if (tok) {
+                                    tok->name = "\\Token\\Duplicated";
+                                    meta.granted = granted;
+                                    obj = std::move(tok);
+                                }
+                            } else if (meta.kind == 3 && in_fd >= 0) {
+                                obj = std::make_shared<NtObject>();
+                                obj->type = NtObjectType::File;
+                                obj->fd = in_fd;
+                                in_fd = -1;
+                                obj->file_access = meta.arg0;
+                                obj->name.assign(reinterpret_cast<const char*>(dp), meta.data_len);
+                            } else if (meta.kind == 4) {
+                                obj = std::make_shared<NtObject>();
+                                obj->type = NtObjectType::Event;
+                                obj->manual_reset = meta.arg0 != 0;
+                                obj->signaled = meta.arg1 != 0;
+                                obj->session_sync_id = meta.val0;
+                                obj->name.assign(reinterpret_cast<const char*>(dp), meta.data_len);
+                            }
+                            if (obj) {
+                                out_base = static_cast<uint64_t>(
+                                    ObjectManager::instance().insert(std::move(obj), meta.granted));
+                                st = STATUS_SUCCESS;
+                            }
+                        }
+                    }
                 }
             }
+            if (in_fd >= 0) ::close(in_fd);
             std::memcpy(out_pay.data(), &out_size, sizeof(out_size));
             lock.lock();
             if (fd_ >= 0) {
@@ -478,8 +618,9 @@ void SessionClient::run_alpc_io(std::stop_token stop) {
                 rep.payload_len = static_cast<uint32_t>(out_pay.size());
                 rep.p0 = static_cast<uint32_t>(st);
                 rep.p1 = out_base;
-                send_msg(fd_, rep, out_pay.data(), rep.payload_len);
+                send_msg(fd_, rep, out_pay.data(), rep.payload_len, out_fd);
             }
+            if (out_fd >= 0) ::close(out_fd);
             continue;
         }
         if (!wait_ready_.empty()) {
@@ -564,7 +705,8 @@ NTSTATUS SessionClient::alpc_request(SessionOp op, uint64_t endpoint, uint32_t f
             alpc_cv_.wait(lock, [&] { return alpc_dispatching_ != endpoint; });
         }
     }
-    if (name.size() > 255 || body.size() > alpc::max_total - alpc::header_size)
+    if (name.size() > 255 || req.handle_blob_size > 4096 || req.view_size > alpc::max_view_bytes ||
+        body.size() > (alpc::max_total - alpc::header_size) + req.handle_blob_size + req.view_size)
         return STATUS_INVALID_PARAMETER;
     req.tid = static_cast<uint32_t>(::gettid());
     req.name_size = static_cast<uint32_t>(name.size());
@@ -718,6 +860,192 @@ NTSTATUS SessionClient::remote_query_token(uint32_t target_pid, uint32_t target_
         }
     }
     return st;
+}
+
+NTSTATUS SessionClient::remote_dup_from(uint32_t src_pid, HANDLE src_handle, ULONG desired_access,
+    ULONG options, std::shared_ptr<NtObject>& out_obj, ULONG& out_access) {
+    out_obj.reset();
+    out_access = 0;
+    SessionVmReq req{static_cast<uint64_t>(src_handle), 0, desired_access, options};
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    int recv_fd = -1;
+    if (!rpc(SessionOp::VmOp, src_pid, kVmDupFrom, &req, sizeof(req), -1,
+        reply, rpay, &recv_fd, nullptr, ReplyMode::Deferred)) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        return STATUS_PROCESS_IS_TERMINATING;
+    }
+    auto st = static_cast<NTSTATUS>(static_cast<uint32_t>(reply.p0));
+    if (st != STATUS_SUCCESS || rpay.size() < sizeof(uint64_t) + sizeof(SessionDupMeta)) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        return st != STATUS_SUCCESS ? st : STATUS_INVALID_HANDLE;
+    }
+    SessionDupMeta meta{};
+    std::memcpy(&meta, rpay.data() + sizeof(uint64_t), sizeof(meta));
+    const size_t avail = rpay.size() - sizeof(uint64_t) - sizeof(meta);
+    if (meta.data_len > avail) {
+        if (recv_fd >= 0) ::close(recv_fd);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const uint8_t* dp = rpay.data() + sizeof(uint64_t) + sizeof(meta);
+    if (meta.kind == 1) {
+        auto obj = std::make_shared<NtObject>();
+        obj->type = NtObjectType::Section;
+        obj->fd = recv_fd;
+        recv_fd = -1;
+        obj->section_protect = meta.arg0;
+        obj->section_is_image = meta.flags != 0;
+        obj->section_size = meta.val0;
+        obj->name.assign(reinterpret_cast<const char*>(dp), meta.data_len);
+        out_obj = std::move(obj);
+        out_access = meta.granted;
+    } else if (meta.kind == 2) {
+        ULONG granted = meta.granted;
+        auto tok = deserialize_token_blob(dp, meta.data_len, &granted);
+        if (!tok) {
+            if (recv_fd >= 0) ::close(recv_fd);
+            return STATUS_INVALID_HANDLE;
+        }
+        tok->name = "\\Token\\Duplicated";
+        out_obj = std::move(tok);
+        out_access = granted;
+    } else if (meta.kind == 3 && recv_fd >= 0) {
+        auto obj = std::make_shared<NtObject>();
+        obj->type = NtObjectType::File;
+        obj->fd = recv_fd;
+        recv_fd = -1;
+        obj->file_access = meta.arg0;
+        obj->name.assign(reinterpret_cast<const char*>(dp), meta.data_len);
+        out_obj = std::move(obj);
+        out_access = meta.granted;
+    } else if (meta.kind == 4) {
+        auto obj = std::make_shared<NtObject>();
+        obj->type = NtObjectType::Event;
+        obj->manual_reset = meta.arg0 != 0;
+        obj->signaled = meta.arg1 != 0;
+        obj->session_sync_id = meta.val0;
+        obj->name.assign(reinterpret_cast<const char*>(dp), meta.data_len);
+        out_obj = std::move(obj);
+        out_access = meta.granted;
+    } else {
+        if (recv_fd >= 0) ::close(recv_fd);
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (recv_fd >= 0) ::close(recv_fd);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SessionClient::remote_dup_to(uint32_t dst_pid, const std::shared_ptr<NtObject>& obj,
+    ULONG granted_access, HANDLE& out_handle) {
+    out_handle = 0;
+    if (!obj) return STATUS_INVALID_HANDLE;
+    SessionDupMeta meta{};
+    std::vector<uint8_t> extra;
+    int pass_fd = -1;
+    if (obj->type == NtObjectType::Section) {
+        meta.kind = 1;
+        meta.granted = granted_access;
+        meta.arg0 = obj->section_protect;
+        meta.flags = obj->section_is_image ? 1u : 0u;
+        meta.val0 = obj->section_size;
+        extra.assign(obj->name.begin(), obj->name.end());
+        pass_fd = obj->fd;
+    } else if (obj->type == NtObjectType::Token) {
+        const auto* tok = as_token(obj.get());
+        if (!tok) return STATUS_INVALID_HANDLE;
+        meta.kind = 2;
+        meta.granted = granted_access;
+        extra = serialize_token_blob(*tok, granted_access);
+    } else if (obj->type == NtObjectType::File && obj->fd >= 0) {
+        meta.kind = 3;
+        meta.granted = granted_access;
+        meta.arg0 = obj->file_access;
+        auto loc = obj->file_location();
+        extra.assign(loc.name.begin(), loc.name.end());
+        pass_fd = obj->fd;
+    } else if (obj->type == NtObjectType::Event) {
+        meta.kind = 4;
+        meta.granted = granted_access;
+        meta.arg0 = obj->manual_reset ? 1u : 0u;
+        meta.arg1 = obj->signaled ? 1u : 0u;
+        meta.val0 = obj->session_sync_id;
+        extra.assign(obj->name.begin(), obj->name.end());
+    } else {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (sizeof(SessionVmReq) + sizeof(meta) + extra.size() > kMaxPayload)
+        return STATUS_INVALID_PARAMETER;
+    meta.data_len = static_cast<uint32_t>(extra.size());
+    std::vector<uint8_t> pay(sizeof(SessionVmReq) + sizeof(meta) + extra.size());
+    SessionVmReq req{0, sizeof(meta) + extra.size(), granted_access, 0};
+    std::memcpy(pay.data(), &req, sizeof(req));
+    std::memcpy(pay.data() + sizeof(req), &meta, sizeof(meta));
+    if (!extra.empty()) {
+        std::memcpy(pay.data() + sizeof(req) + sizeof(meta), extra.data(), extra.size());
+    }
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::VmOp, dst_pid, kVmDupTo, pay.data(),
+        static_cast<uint32_t>(pay.size()), pass_fd, reply, rpay, nullptr, nullptr, ReplyMode::Deferred))
+        return STATUS_PROCESS_IS_TERMINATING;
+    auto st = static_cast<NTSTATUS>(static_cast<uint32_t>(reply.p0));
+    if (st == STATUS_SUCCESS) out_handle = static_cast<HANDLE>(reply.p1);
+    return st;
+}
+
+bool SessionClient::register_user_api_hook(const std::string& dll, const std::string& func) {
+    if (fd_ < 0 || dll.empty() || func.empty()) return false;
+    std::vector<uint8_t> pay;
+    pay.reserve(dll.size() + 1 + func.size());
+    pay.insert(pay.end(), dll.begin(), dll.end());
+    pay.push_back(0);
+    pay.insert(pay.end(), func.begin(), func.end());
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    return rpc(SessionOp::UserApiHook, 1, 0, pay.data(), static_cast<uint32_t>(pay.size()), -1,
+        reply, rpay) && reply.p0 != 0;
+}
+
+bool SessionClient::query_user_api_hook(std::string& dll, std::string& func) {
+    dll.clear();
+    func.clear();
+    if (fd_ < 0) return false;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::UserApiHook, 0, 0, nullptr, 0, -1, reply, rpay) || !reply.p0)
+        return false;
+    auto nul = std::find(rpay.begin(), rpay.end(), uint8_t(0));
+    if (nul == rpay.end()) return false;
+    dll.assign(reinterpret_cast<const char*>(rpay.data()), static_cast<size_t>(nul - rpay.begin()));
+    const size_t fn_off = static_cast<size_t>(nul - rpay.begin()) + 1;
+    func.assign(reinterpret_cast<const char*>(rpay.data() + fn_off), rpay.size() - fn_off);
+    return !dll.empty() && !func.empty();
+}
+
+bool SessionClient::register_session_bitmap(const SessionBitmapMeta& meta, int section_fd) {
+    if (fd_ < 0 || !meta.handle || section_fd < 0) return false;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    return rpc(SessionOp::SessionBitmap, 1, 0, &meta, static_cast<uint32_t>(sizeof(meta)),
+        section_fd, reply, rpay) && reply.p0 != 0;
+}
+
+bool SessionClient::query_session_bitmap(uint64_t handle, SessionBitmapMeta& out_meta, int& out_fd) {
+    out_meta = {};
+    out_fd = -1;
+    if (fd_ < 0 || !handle) return false;
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::SessionBitmap, 0, handle, nullptr, 0, -1, reply, rpay, &out_fd) ||
+        !reply.p0 || rpay.size() != sizeof(out_meta) || out_fd < 0) {
+        if (out_fd >= 0) {
+            ::close(out_fd);
+            out_fd = -1;
+        }
+        return false;
+    }
+    std::memcpy(&out_meta, rpay.data(), sizeof(out_meta));
+    return true;
 }
 
 void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
@@ -1274,13 +1602,14 @@ void SessionClient::dispatch_pending_events(TrapFrame& tf) {
     std::unique_lock lock(io_mutex_);
     while (true) {
         auto event = std::find_if(async_q_.begin(), async_q_.end(), [](const auto& item) {
-            return item.first.op != static_cast<uint32_t>(SessionOp::Reply);
+            return item.hdr.op != static_cast<uint32_t>(SessionOp::Reply);
         });
         if (event == async_q_.end()) break;
         auto item = std::move(*event);
         async_q_.erase(event);
+        if (item.fd >= 0) ::close(item.fd);
         lock.unlock();
-        handle_async_event(tf, item.first, item.second);
+        handle_async_event(tf, item.hdr, item.bytes);
         lock.lock();
     }
 }
@@ -1317,8 +1646,7 @@ void SessionClient::receive_once(int timeout_ms, int wake_fd) {
             disconnect();
             return;
         }
-        if (in_fd >= 0) ::close(in_fd);
-        enqueue_event(hdr, std::move(pay));
+        enqueue_event(hdr, std::move(pay), in_fd);
     }
 }
 
@@ -1516,12 +1844,47 @@ void SessionServer::flush_alpc() {
                 if (item.event == alpc::Event::request || item.event == alpc::Event::reply)
                     rep.p1 = item.port_context;
                 msg.type = item.event == alpc::Event::connection ? 10 :
+                    item.event == alpc::Event::connect_reply ? 11 :
+                    item.event == alpc::Event::port_closed ? 5 :
                     item.event == alpc::Event::request ? 1 : 2;
-                // The optional ticket follows the guest frame; it never counts against the port limit.
-                bytes.resize(msg.total + (item.work_ticket ? sizeof(uint64_t) : 0));
-                std::memcpy(bytes.data(), &msg, sizeof(msg));
-                if (msg.length) std::memcpy(bytes.data() + sizeof(msg), item.body.data(), msg.length);
-                if (item.work_ticket) std::memcpy(bytes.data() + msg.total, &*item.work_ticket, sizeof(uint64_t));
+                // The optional ticket/handle/view trailer follows the guest frame.
+                const size_t ticket_bytes = item.work_ticket ? sizeof(uint64_t) : 0;
+                if (!item.handle && !item.view) {
+                    bytes.resize(msg.total + ticket_bytes);
+                    std::memcpy(bytes.data(), &msg, sizeof(msg));
+                    if (msg.length) std::memcpy(bytes.data() + sizeof(msg), item.body.data(), msg.length);
+                    if (item.work_ticket) std::memcpy(bytes.data() + msg.total, &*item.work_ticket, sizeof(uint64_t));
+                } else {
+                    const uint32_t blob_len = item.handle ? static_cast<uint32_t>(item.handle->blob.size()) : 0u;
+                    const uint32_t view_len = item.view ? static_cast<uint32_t>(item.view->size()) : 0u;
+                    const uint32_t tflags = (item.work_ticket ? 1u : 0u) |
+                        (item.handle ? 2u : 0u) | (item.view ? 4u : 0u);
+                    const uint32_t hobj = item.handle ? item.handle->object_type : 0u;
+                    const uint32_t hacc = item.handle ? item.handle->access : 0u;
+                    const uint32_t magic = 0x564C5041u;
+                    const size_t extra = ticket_bytes + 20 + blob_len + view_len + 8;
+                    bytes.resize(msg.total + extra);
+                    std::memcpy(bytes.data(), &msg, sizeof(msg));
+                    if (msg.length) std::memcpy(bytes.data() + sizeof(msg), item.body.data(), msg.length);
+                    size_t off = msg.total;
+                    if (item.work_ticket) {
+                        std::memcpy(bytes.data() + off, &*item.work_ticket, sizeof(uint64_t));
+                        off += sizeof(uint64_t);
+                    }
+                    std::memcpy(bytes.data() + off + 0, &tflags, 4);
+                    std::memcpy(bytes.data() + off + 4, &hobj, 4);
+                    std::memcpy(bytes.data() + off + 8, &hacc, 4);
+                    std::memcpy(bytes.data() + off + 12, &blob_len, 4);
+                    std::memcpy(bytes.data() + off + 16, &view_len, 4);
+                    off += 20;
+                    if (blob_len) std::memcpy(bytes.data() + off, item.handle->blob.data(), blob_len);
+                    off += blob_len;
+                    if (view_len) std::memcpy(bytes.data() + off, item.view->data(), view_len);
+                    off += view_len;
+                    const uint32_t extra_u32 = static_cast<uint32_t>(extra);
+                    std::memcpy(bytes.data() + off + 0, &extra_u32, 4);
+                    std::memcpy(bytes.data() + off + 4, &magic, 4);
+                }
             }
         }
         rep.payload_len = static_cast<uint32_t>(bytes.size());
@@ -1534,13 +1897,15 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
     const std::vector<uint8_t>& payload, int recv_fd) {
     alpc_.expire(alpc::now());
     flush_alpc();
-    auto finish = [&](NTSTATUS status, uint64_t endpoint = 0) {
+    auto finish = [&](NTSTATUS status, uint64_t endpoint = 0, const void* data = nullptr,
+        uint32_t data_len = 0) {
         SessionMsgHdr rep{};
         rep.op = static_cast<uint32_t>(SessionOp::Reply);
         rep.seq = hdr.seq;
         rep.p0 = static_cast<uint32_t>(status);
         rep.p1 = endpoint;
-        if (!send_msg(cli.fd, rep, nullptr, 0)) ::shutdown(cli.fd, SHUT_RDWR);
+        rep.payload_len = data_len;
+        if (!send_msg(cli.fd, rep, data, data_len)) ::shutdown(cli.fd, SHUT_RDWR);
     };
     if (recv_fd >= 0) ::close(recv_fd);
     alpc::Request req{};
@@ -1550,8 +1915,9 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
     std::memcpy(&req, payload.data(), sizeof(req));
     if (!req.tid || req.name_size > 255 || req.capacity > alpc::max_total ||
         req.has_work_ticket > 1 || req.limit < alpc::header_size || req.limit > alpc::max_total ||
-        sizeof(req) + req.name_size > payload.size() ||
-        payload.size() - sizeof(req) - req.name_size > alpc::max_total - alpc::header_size)
+        req.handle_blob_size > 4096 || req.view_size > alpc::max_view_bytes ||
+        sizeof(req) + req.name_size + req.handle_blob_size + req.view_size > payload.size() ||
+        payload.size() - sizeof(req) - req.name_size - req.handle_blob_size - req.view_size > alpc::max_total - alpc::header_size)
         return finish(STATUS_INVALID_PARAMETER);
     const auto op = static_cast<SessionOp>(hdr.op);
     const auto port = hdr.p0;
@@ -1571,13 +1937,30 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
     constexpr char rpc_prefix[] = "\\rpc control\\";
     constexpr char umdf_prefix[] = "\\umdfcommunicationports\\";
     const bool valid_name = (name.starts_with(rpc_prefix) && name.size() >= sizeof(rpc_prefix)) ||
-        (name.starts_with(umdf_prefix) && name.size() >= sizeof(umdf_prefix));
+        (name.starts_with(umdf_prefix) && name.size() >= sizeof(umdf_prefix)) ||
+        name == "\\themeapiport";
     if (named && (!valid_name || name.find(char(0)) != std::string::npos))
         return finish(STATUS_INVALID_PARAMETER);
-    alpc::Bytes body(payload.begin() + sizeof(req) + req.name_size, payload.end());
+    const size_t view_off = payload.size() - req.view_size;
+    const size_t body_end = view_off - req.handle_blob_size;
+    alpc::Bytes body(payload.begin() + sizeof(req) + req.name_size, payload.begin() + body_end);
+    std::optional<alpc::HandleTransfer> hxfer;
+    if (req.handle_blob_size) {
+        alpc::HandleTransfer h{};
+        h.object_type = req.handle_object_type;
+        h.access = req.handle_access;
+        h.blob.assign(payload.begin() + body_end, payload.begin() + view_off);
+        hxfer = std::move(h);
+    }
+    std::optional<alpc::Bytes> vxfer;
+    if (req.view_size) {
+        vxfer.emplace(payload.begin() + view_off, payload.end());
+    }
     alpc::Call call{cli.client_id, hdr.seq, req.tid};
     alpc::Endpoint endpoint = 0;
     auto code = alpc::Code::invalid;
+    uint32_t async_server_pid = 0;
+    bool has_async_server_pid = false;
     if (op == SessionOp::AlpcCreate && flags <= 1) {
         std::vector<alpc::Bytes> server_sids;
         bool ok_sids = true;
@@ -1604,22 +1987,40 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
         }
         code = ok_sids ? alpc_.create(call.client, name, req.limit, endpoint, flags != 0,
             std::move(server_sids)) : alpc::Code::invalid;
-    } else if (op == SessionOp::AlpcConnect && flags <= 1 && req.required_sid_len <= sizeof(req.required_sid)) {
-        code = alpc_.connect(call, name, std::move(body), req.capacity, req.deadline, req.limit, flags != 0,
-            std::span<const uint8_t>(req.required_sid, req.required_sid_len));
+    } else if (op == SessionOp::AlpcConnect && flags <= 3 && req.required_sid_len <= sizeof(req.required_sid)) {
+        const bool deny_connect = (flags & 1u) != 0;
+        const bool async_connect = (flags & 2u) != 0;
+        if (async_connect) {
+            alpc::Client server_owner = 0;
+            code = alpc_.connect_async(call.client, call.tid, name, std::move(body), req.limit,
+                deny_connect, endpoint, std::span<const uint8_t>(req.required_sid, req.required_sid_len),
+                &server_owner);
+            if (code == alpc::Code::ok) {
+                auto sit = clients_.find(server_owner);
+                if (sit != clients_.end()) {
+                    async_server_pid = sit->second.pid;
+                    has_async_server_pid = true;
+                }
+            }
+        } else {
+            code = alpc_.connect(call, name, std::move(body), req.capacity, req.deadline, req.limit,
+                deny_connect, std::span<const uint8_t>(req.required_sid, req.required_sid_len));
+        }
     } else if (op == SessionOp::AlpcAccept && flags <= 1 && req.message) {
         code = alpc_.accept(call.client, port, req.message, flags != 0, std::move(body),
             endpoint, call.tid, req.limit, req.port_context);
     } else if (op == SessionOp::AlpcExchange) {
-        if (!flags && body.empty() && !req.message) {
+        if (!flags && body.empty() && !req.message && !hxfer && !vxfer) {
             code = alpc_.receive(call, port, req.capacity, req.deadline);
         } else if ((flags == 0 || flags == 0x10000) && !req.message && !req.capacity) {
             code = alpc_.request_async(call.client, port, call.tid, std::move(body), ticket,
-                req.port_context, endpoint);
+                req.port_context, endpoint, std::move(hxfer), std::move(vxfer));
         } else if (flags == 0x20000 && !req.message) {
-            code = alpc_.request(call, port, std::move(body), req.capacity, req.deadline, ticket);
+            code = alpc_.request(call, port, std::move(body), req.capacity, req.deadline, ticket,
+                std::move(hxfer), std::move(vxfer));
         } else if (flags == 1 && req.message && !req.capacity) {
-            code = alpc_.reply(call.client, port, req.message, std::move(body), call.tid, ticket);
+            code = alpc_.reply(call.client, port, req.message, std::move(body), call.tid, ticket,
+                std::move(hxfer), std::move(vxfer));
         }
     } else if (op == SessionOp::AlpcAssociate && !flags && body.empty() &&
         !req.message && !req.capacity) {
@@ -1628,7 +2029,11 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
         code = alpc_.close(call.client, port);
     }
     if (code == alpc::Code::missing && !named) code = alpc::Code::closed;
-    if (code != alpc::Code::pending) finish(alpc_status(code), endpoint);
+    if (code != alpc::Code::pending) {
+        finish(alpc_status(code), endpoint,
+            has_async_server_pid ? &async_server_pid : nullptr,
+            has_async_server_pid ? static_cast<uint32_t>(sizeof(async_server_pid)) : 0u);
+    }
     alpc_.expire(alpc::now());
     flush_alpc();
 }
@@ -1841,7 +2246,11 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         return;
     }
 
-    if (recv_fd >= 0) ::close(recv_fd);
+    if (op != SessionOp::VmOp && op != SessionOp::VmReply && op != SessionOp::SessionBitmap &&
+        recv_fd >= 0) {
+        ::close(recv_fd);
+        recv_fd = -1;
+    }
 
     if (op == SessionOp::SurfaceDestroy) {
         uint64_t hwnd = hdr.p0;
@@ -2066,6 +2475,7 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
             }
         }
         if (!target || payload.size() < sizeof(SessionVmReq)) {
+            if (recv_fd >= 0) ::close(recv_fd);
             rep.p0 = static_cast<uint32_t>(
                 target ? STATUS_INVALID_PARAMETER : STATUS_PROCESS_IS_TERMINATING);
             send_msg(cli.fd, rep, nullptr, 0);
@@ -2080,18 +2490,24 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         fwd.seq = ticket;
         fwd.payload_len = static_cast<uint32_t>(payload.size());
         fwd.p0 = hdr.p1;
-        send_msg(target->fd, fwd, payload.data(), fwd.payload_len);
+        send_msg(target->fd, fwd, payload.data(), fwd.payload_len, recv_fd);
+        if (recv_fd >= 0) ::close(recv_fd);
         return;
     }
 
     if (op == SessionOp::VmReply) {
-        if (recv_fd >= 0) ::close(recv_fd);
         auto it = pending_vm_.find(hdr.seq);
-        if (it == pending_vm_.end()) return;
+        if (it == pending_vm_.end()) {
+            if (recv_fd >= 0) ::close(recv_fd);
+            return;
+        }
         const auto pending = it->second;
         pending_vm_.erase(it);
         auto caller = clients_.find(pending.caller_cid);
-        if (caller == clients_.end()) return;
+        if (caller == clients_.end()) {
+            if (recv_fd >= 0) ::close(recv_fd);
+            return;
+        }
         SessionMsgHdr fwd{};
         fwd.magic = kSessionMagic;
         fwd.op = static_cast<uint32_t>(SessionOp::Reply);
@@ -2099,7 +2515,77 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         fwd.payload_len = static_cast<uint32_t>(payload.size());
         fwd.p0 = hdr.p0;
         fwd.p1 = hdr.p1;
-        send_msg(caller->second.fd, fwd, payload.data(), fwd.payload_len);
+        send_msg(caller->second.fd, fwd, payload.data(), fwd.payload_len, recv_fd);
+        if (recv_fd >= 0) ::close(recv_fd);
+        return;
+    }
+
+    if (op == SessionOp::UserApiHook) {
+        if (hdr.p0 == 1) {
+            auto nul = std::find(payload.begin(), payload.end(), uint8_t(0));
+            if (nul != payload.end()) {
+                user_api_hook_dll_.assign(reinterpret_cast<const char*>(payload.data()),
+                    static_cast<size_t>(nul - payload.begin()));
+                const size_t fn_off = static_cast<size_t>(nul - payload.begin()) + 1;
+                user_api_hook_func_.assign(reinterpret_cast<const char*>(payload.data() + fn_off),
+                    payload.size() - fn_off);
+                rep.p0 = (!user_api_hook_dll_.empty() && !user_api_hook_func_.empty()) ? 1 : 0;
+            }
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        if (!user_api_hook_dll_.empty() && !user_api_hook_func_.empty()) {
+            std::vector<uint8_t> out;
+            out.reserve(user_api_hook_dll_.size() + 1 + user_api_hook_func_.size());
+            out.insert(out.end(), user_api_hook_dll_.begin(), user_api_hook_dll_.end());
+            out.push_back(0);
+            out.insert(out.end(), user_api_hook_func_.begin(), user_api_hook_func_.end());
+            rep.p0 = 1;
+            rep.payload_len = static_cast<uint32_t>(out.size());
+            send_msg(cli.fd, rep, out.data(), rep.payload_len);
+        } else {
+            rep.p0 = 0;
+            send_msg(cli.fd, rep, nullptr, 0);
+        }
+        return;
+    }
+
+    if (op == SessionOp::SessionBitmap) {
+        if (hdr.p0 == 1) {
+            if (payload.size() == sizeof(SessionBitmapMeta) && recv_fd >= 0) {
+                SessionBitmapMeta meta{};
+                std::memcpy(&meta, payload.data(), sizeof(meta));
+                struct stat st{};
+                if (::fstat(recv_fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    uint64_t fd_key = (static_cast<uint64_t>(st.st_dev) << 32) ^
+                        static_cast<uint64_t>(st.st_ino);
+                    if (session_bitmap_fds_.contains(fd_key)) {
+                        ::close(recv_fd);
+                    } else {
+                        session_bitmap_fds_[fd_key] = recv_fd;
+                    }
+                    recv_fd = -1;
+                    session_bitmaps_[meta.handle & ~0x800000ULL] = SharedBitmapObj{meta, fd_key};
+                    rep.p0 = 1;
+                }
+            }
+            if (recv_fd >= 0) ::close(recv_fd);
+            send_msg(cli.fd, rep, nullptr, 0);
+            return;
+        }
+        if (recv_fd >= 0) ::close(recv_fd);
+        auto it = session_bitmaps_.find(hdr.p1 & ~0x800000ULL);
+        if (it != session_bitmaps_.end()) {
+            auto fdit = session_bitmap_fds_.find(it->second.fd_key);
+            if (fdit != session_bitmap_fds_.end() && fdit->second >= 0) {
+                rep.p0 = 1;
+                rep.payload_len = static_cast<uint32_t>(sizeof(SessionBitmapMeta));
+                send_msg(cli.fd, rep, &it->second.meta, rep.payload_len, fdit->second);
+                return;
+            }
+        }
+        rep.p0 = 0;
+        send_msg(cli.fd, rep, nullptr, 0);
         return;
     }
 
@@ -2515,16 +3001,19 @@ int SessionServer::run(const Config& cfg) {
     }
 
     active_ = true;
-    {
-        SharedSyncObj ksec{};
-        ksec.id = next_sync_id_++;
-        ksec.kind = 1;
-        ksec.manual_reset = true;
-        ksec.signaled = false;
-        ksec.name = "\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED";
-        ksec.refs = 1; // kernel-owned reference keeps the boot event alive
-        sync_objs_[ksec.id] = ksec;
-        sync_by_name_[ksec.name] = ksec.id;
+    for (const char* boot_event : {
+        "\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED",
+        "\\BaseNamedObjects\\TermSrvReadyEvent"
+    }) {
+        SharedSyncObj ev{};
+        ev.id = next_sync_id_++;
+        ev.kind = 1;
+        ev.manual_reset = true;
+        ev.signaled = false;
+        ev.name = boot_event;
+        ev.refs = 1; // kernel-owned reference keeps the boot event alive
+        sync_objs_[ev.id] = ev;
+        sync_by_name_[ev.name] = ev.id;
     }
     if (!cfg.listen_spec.empty()) {
         if (!RemoteDisplayServer::instance().start(cfg.listen_spec)) {

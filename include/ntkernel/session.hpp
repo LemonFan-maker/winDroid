@@ -59,6 +59,8 @@ enum class SessionOp : uint32_t {
     SyncCloseMutant = 31,
     VmOp = 32,
     VmReply = 33,
+    UserApiHook = 34,
+    SessionBitmap = 35,
     Reply = 50,
     EvPostMsg = 100,
     EvInput = 101,
@@ -129,6 +131,16 @@ struct SessionMessage {
 };
 
 uint64_t dispatch_session_message(TrapFrame& tf, SessionMessage& message);
+
+struct SessionBitmapMeta {
+    uint64_t handle = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    uint32_t bpp = 32;
+    uint32_t top_down = 0;
+    uint32_t offset = 0;
+    uint32_t bytes = 0;
+};
 
 struct SessionWindowInfo {
     uint64_t hwnd = 0;
@@ -217,6 +229,14 @@ public:
         ULONG granted_access, HANDLE& out_handle);
     NTSTATUS remote_query_token(uint32_t target_pid, uint32_t target_tid,
         std::vector<uint8_t>& out_blob);
+    NTSTATUS remote_dup_from(uint32_t src_pid, HANDLE src_handle, ULONG desired_access,
+        ULONG options, std::shared_ptr<NtObject>& out_obj, ULONG& out_access);
+    NTSTATUS remote_dup_to(uint32_t dst_pid, const std::shared_ptr<NtObject>& obj,
+        ULONG granted_access, HANDLE& out_handle);
+    bool register_user_api_hook(const std::string& dll, const std::string& func);
+    bool query_user_api_hook(std::string& dll, std::string& func);
+    bool register_session_bitmap(const SessionBitmapMeta& meta, int section_fd);
+    bool query_session_bitmap(uint64_t handle, SessionBitmapMeta& out_meta, int& out_fd);
     void pump_once(TrapFrame& tf, int timeout_ms);
 
 private:
@@ -239,13 +259,19 @@ private:
     SessionClient() = default;
     ~SessionClient();
 
+    struct AsyncPacket {
+        SessionMsgHdr hdr{};
+        std::vector<uint8_t> bytes;
+        int fd = -1;
+    };
+
     enum class ReplyMode { Immediate, Deferred };
     bool rpc(SessionOp op, uint64_t p0, uint64_t p1,
         const void* payload, uint32_t payload_len, int send_fd,
         SessionMsgHdr& reply_hdr, std::vector<uint8_t>& reply_payload,
         int* out_recv_fd = nullptr, TrapFrame* waiting = nullptr,
         ReplyMode mode = ReplyMode::Immediate, uint64_t generation = 0);
-    void enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t> bytes);
+    void enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t> bytes, int in_fd = -1);
     NTSTATUS ensure_io_thread();
     void run_alpc_io(std::stop_token stop);
     void wake_alpc_io();
@@ -265,7 +291,7 @@ private:
     std::deque<uint64_t> alpc_ready_;
     std::unordered_set<uint64_t> wait_tokens_;
     std::vector<std::pair<uint64_t, bool>> wait_ready_;
-    std::deque<std::pair<SessionMsgHdr, std::vector<uint8_t>>> vm_requests_;
+    std::deque<AsyncPacket> vm_requests_;
     std::condition_variable_any alpc_cv_;
     std::jthread alpc_thread_;
     int alpc_wake_ = -1;
@@ -278,7 +304,7 @@ private:
     std::atomic<bool> quit_requested_{false};
     std::string sock_path_;
     std::unordered_map<uint64_t, LocalSurface> surfaces_;
-    std::deque<std::pair<SessionMsgHdr, std::vector<uint8_t>>> async_q_;
+    std::deque<AsyncPacket> async_q_;
 };
 
 class SessionServer {
@@ -367,6 +393,11 @@ private:
         uint64_t size = 0;
     };
 
+    struct SharedBitmapObj {
+        SessionBitmapMeta meta{};
+        uint64_t fd_key = 0;
+    };
+
     struct RegLogEntry {
         uint32_t op = 0;
         std::string path;
@@ -416,6 +447,10 @@ private:
     std::unordered_map<uint64_t, RemoteSurface> surfaces_;
     std::vector<uint64_t> z_order_;
     std::unordered_map<uint32_t, std::vector<uint8_t>> clipboard_;
+    std::string user_api_hook_dll_;
+    std::string user_api_hook_func_;
+    std::unordered_map<uint64_t, SharedBitmapObj> session_bitmaps_;
+    std::unordered_map<uint64_t, int> session_bitmap_fds_;
     std::unordered_map<uint32_t, PendingSend> pending_sends_;
     std::unordered_map<uint32_t, PendingSend> pending_vm_;
     alpc::Broker alpc_;
