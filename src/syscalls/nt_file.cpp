@@ -1685,6 +1685,22 @@ NTSTATUS sys_NtQueryVolumeInformationFile(TrapFrame& tf) {
             return STATUS_SUCCESS;
         }
     }
+    if (info_cls == 11) {
+        struct SectorSizeInfo {
+            ULONG logical_bps;
+            ULONG physical_atomicity;
+            ULONG physical_perf;
+            ULONG effective_atomicity;
+            ULONG flags;
+            ULONG sector_align_off;
+            ULONG partition_align_off;
+        } out{512, 4096, 4096, 4096, 3, 0, 0};
+        if (!buf || buf_len < sizeof(out)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!writable_user_buffer(buf, sizeof(out))) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(buf, &out, sizeof(out));
+        if (iosb) { iosb->Status = STATUS_SUCCESS; iosb->Information = sizeof(out); }
+        return STATUS_SUCCESS;
+    }
     if (info_cls == 4) {
         if (!buf || buf_len < 8) return STATUS_INFO_LENGTH_MISMATCH;
         ULONG dev[2] = {
@@ -2134,7 +2150,8 @@ NTSTATUS file_lock_call(TrapFrame& tf, bool unlock) {
     auto* file = dynamic_cast<DiskFile*>(obj.get());
     if (!file || !file->regular) return STATUS_INVALID_DEVICE_REQUEST;
     if (!(access & 3u)) return STATUS_ACCESS_DENIED;
-    if (!unlock && (arg_at(tf, 1) || arg_at(tf, 2) || arg_at(tf, 3))) return STATUS_NOT_SUPPORTED;
+    // KernelBase!LockFileEx passes ApcContext=IoStatusBlock even without Event/ApcRoutine
+    if (!unlock && (arg_at(tf, 1) || arg_at(tf, 2))) return STATUS_NOT_SUPPORTED;
 
     const size_t index = unlock ? 1 : 4;
     auto* iosb = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, index));

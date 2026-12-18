@@ -1837,6 +1837,42 @@ NTSTATUS sys_NtRaiseHardError(TrapFrame& tf) {
 
 REGISTER_NT_SYSCALL(NtSetInformationThread, 0x000D, sys_NtSetInformationThread);
 REGISTER_NT_SYSCALL(NtQueryInformationProcess, 0x0019, sys_NtQueryInformationProcess);
+NTSTATUS sys_NtGetContextThread(TrapFrame& tf) {
+    HANDLE th_h = arg_at(tf, 0);
+    auto* ctx = reinterpret_cast<ARM64_CONTEXT*>(arg_at(tf, 1));
+    if (!ctx) return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(ctx, sizeof(ARM64_CONTEXT)) ||
+        !writable_user_buffer(ctx, sizeof(ARM64_CONTEXT)))
+        return STATUS_ACCESS_VIOLATION;
+    bool self = (th_h == NT_CURRENT_THREAD);
+    if (!self) {
+        auto obj = ObjectManager::instance().get(th_h);
+        if (!obj) return STATUS_INVALID_HANDLE;
+        if (obj->type != NtObjectType::Thread) return STATUS_OBJECT_TYPE_MISMATCH;
+        self = obj->thread_is_local && obj->thread_tid == static_cast<int>(::gettid());
+    }
+    if (!self) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            std::fprintf(stderr, "[ntkernel] NtGetContextThread on non-current thread not supported\n");
+        return STATUS_NOT_SUPPORTED;
+    }
+    ULONG flags = ctx->ContextFlags;
+    if ((flags & CONTEXT_ARM64) == 0) return STATUS_SUCCESS;
+    if (flags & 0x1u) {
+        ctx->Cpsr = static_cast<ULONG>(tf.pstate);
+        ctx->Fp = tf.x[29];
+        ctx->Lr = tf.x[30];
+        ctx->Sp = tf.sp;
+        ctx->Pc = tf.pc;
+    }
+    if (flags & 0x2u) {
+        for (int i = 0; i < 29; ++i) ctx->X[i] = tf.x[i]; // preserves guest x18
+    }
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtGetContextThread, 0xFFFF, sys_NtGetContextThread);
 REGISTER_NT_SYSCALL(NtSetInformationProcess, 0x001C, sys_NtSetInformationProcess);
 REGISTER_NT_SYSCALL(NtQueryInformationThread, 0x0025, sys_NtQueryInformationThread);
 REGISTER_NT_SYSCALL(NtOpenProcess, 0x0026, sys_NtOpenProcess);
