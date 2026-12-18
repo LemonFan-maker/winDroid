@@ -36,6 +36,10 @@ struct D3dkmtOpenAdapterFromLuid {
     uint32_t adapter;
 };
 
+struct D3dkmtCloseAdapter {
+    uint32_t adapter;
+};
+
 struct D3dkmtQueryAdapterInfo {
     uint32_t adapter;
     uint32_t type;
@@ -45,6 +49,24 @@ struct D3dkmtQueryAdapterInfo {
 
 struct D3dkmtAdapterType {
     uint32_t value;
+};
+
+struct D3dkmtPhysicalAdapterCount {
+    uint32_t count;
+};
+
+struct D3dkmtDeviceIds {
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t subvendor_id;
+    uint32_t subsystem_id;
+    uint32_t revision_id;
+    uint32_t bus_type;
+};
+
+struct D3dkmtQueryDeviceIds {
+    uint32_t physical_adapter_index;
+    D3dkmtDeviceIds device_ids;
 };
 
 struct D3dkmtUmdFilenameInfo {
@@ -65,10 +87,26 @@ static_assert(offsetof(D3dkmtEnumAdapters3, count) == 8);
 static_assert(offsetof(D3dkmtEnumAdapters3, adapters) == 16);
 static_assert(sizeof(D3dkmtOpenAdapterFromLuid) == 12);
 static_assert(offsetof(D3dkmtOpenAdapterFromLuid, adapter) == 8);
+static_assert(sizeof(D3dkmtCloseAdapter) == 4);
+static_assert(alignof(D3dkmtCloseAdapter) == 4);
 static_assert(sizeof(D3dkmtQueryAdapterInfo) == 24);
 static_assert(offsetof(D3dkmtQueryAdapterInfo, data) == 8);
 static_assert(offsetof(D3dkmtQueryAdapterInfo, data_size) == 16);
 static_assert(sizeof(D3dkmtAdapterType) == 4);
+static_assert(sizeof(D3dkmtPhysicalAdapterCount) == 4);
+static_assert(alignof(D3dkmtPhysicalAdapterCount) == 4);
+static_assert(sizeof(D3dkmtDeviceIds) == 24);
+static_assert(alignof(D3dkmtDeviceIds) == 4);
+static_assert(offsetof(D3dkmtDeviceIds, vendor_id) == 0);
+static_assert(offsetof(D3dkmtDeviceIds, device_id) == 4);
+static_assert(offsetof(D3dkmtDeviceIds, subvendor_id) == 8);
+static_assert(offsetof(D3dkmtDeviceIds, subsystem_id) == 12);
+static_assert(offsetof(D3dkmtDeviceIds, revision_id) == 16);
+static_assert(offsetof(D3dkmtDeviceIds, bus_type) == 20);
+static_assert(sizeof(D3dkmtQueryDeviceIds) == 28);
+static_assert(alignof(D3dkmtQueryDeviceIds) == 4);
+static_assert(offsetof(D3dkmtQueryDeviceIds, physical_adapter_index) == 0);
+static_assert(offsetof(D3dkmtQueryDeviceIds, device_ids) == 4);
 static_assert(sizeof(D3dkmtUmdFilenameInfo) == 524);
 static_assert(offsetof(D3dkmtUmdFilenameInfo, filename) == 4);
 static_assert(sizeof(D3dkmtDriverDescription) == 8192);
@@ -78,6 +116,8 @@ constexpr D3dkmtLuid kWarpLuid{0x57415250u, 1};
 constexpr uint64_t kEnumAdapterFilters = 0xf;
 constexpr uint32_t kQueryUmdDriverName = 1;
 constexpr uint32_t kQueryAdapterType = 15;
+constexpr uint32_t kQueryPhysicalAdapterCount = 30;
+constexpr uint32_t kQueryPhysicalAdapterDeviceIds = 31;
 constexpr uint32_t kQueryDriverDescription = 65;
 constexpr uint32_t kUmdDx10 = 1;
 constexpr uint32_t kUmdDx12 = 3;
@@ -144,6 +184,12 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     case kQueryAdapterType:
         required = sizeof(D3dkmtAdapterType);
         break;
+    case kQueryPhysicalAdapterCount:
+        required = sizeof(D3dkmtPhysicalAdapterCount);
+        break;
+    case kQueryPhysicalAdapterDeviceIds:
+        required = sizeof(D3dkmtQueryDeviceIds);
+        break;
     case kQueryDriverDescription:
         required = sizeof(D3dkmtDriverDescription);
         break;
@@ -170,6 +216,17 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     } else if (request.type == kQueryAdapterType) {
         const D3dkmtAdapterType type{0x5};
         std::memcpy(request.data, &type, sizeof(type));
+    } else if (request.type == kQueryPhysicalAdapterCount) {
+        const D3dkmtPhysicalAdapterCount count{1};
+        std::memcpy(request.data, &count, sizeof(count));
+    } else if (request.type == kQueryPhysicalAdapterDeviceIds) {
+        D3dkmtQueryDeviceIds info{};
+        std::memcpy(&info.physical_adapter_index, request.data,
+            sizeof(info.physical_adapter_index));
+        if (info.physical_adapter_index != 0)
+            return STATUS_INVALID_PARAMETER;
+        info.device_ids = {0x1414, 0x008c, 0, 0, 0, 0};
+        std::memcpy(request.data, &info, sizeof(info));
     } else {
         D3dkmtDriverDescription description{};
         write_utf16(description.text, 4096, "Microsoft Basic Render Driver");
@@ -223,6 +280,20 @@ NTSTATUS sys_NtGdiDdDDIOpenAdapterFromLuid(TrapFrame &tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtGdiDdDDICloseAdapter(TrapFrame &tf) {
+    const auto *user_request =
+        reinterpret_cast<const D3dkmtCloseAdapter *>(arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtCloseAdapter request{};
+    std::memcpy(&request, user_request, sizeof(request));
+    if (request.adapter != kWarpAdapter)
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS sys_NtGdiDdDDIQueryAdapterInfo(TrapFrame &tf) {
     auto *user_request =
         reinterpret_cast<D3dkmtQueryAdapterInfo *>(arg_at(tf, 0));
@@ -242,6 +313,8 @@ REGISTER_NT_SYSCALL(NtGdiDdDDIOpenAdapterFromLuid, 0xFFFF,
     sys_NtGdiDdDDIOpenAdapterFromLuid);
 REGISTER_NT_SYSCALL(NtGdiDdDDIQueryAdapterInfo, 0xFFFF,
     sys_NtGdiDdDDIQueryAdapterInfo);
+REGISTER_NT_SYSCALL(NtGdiDdDDICloseAdapter, 0xFFFF,
+    sys_NtGdiDdDDICloseAdapter);
 
 void link_syscalls_win32k_dxgk() {}
 }
