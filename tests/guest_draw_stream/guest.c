@@ -29,11 +29,18 @@ IMPORT U GetObjectType(H);
 IMPORT H SelectObject(H, H);
 IMPORT H CreateRectRgn(int, int, int, int);
 IMPORT int SelectClipRgn(H, H);
+IMPORT int SetViewportOrgEx(H, int, int, void*);
 IMPORT int GdiFlush(void);
 IMPORT int DeleteObject(H);
 IMPORT int DeleteDC(H);
 IMPORT H NtGdiCreateDIBSection(H, H, U, const U*, U, U, U, H, volatile U**);
 IMPORT U NtGdiDrawStream(H, U, const Draw*);
+IMPORT int NtGdiTransformPoints(H, const int*, int*, int, int);
+IMPORT int NtGdiPolyPatBlt(H, U, const void*, U, U);
+IMPORT H NtGdiSelectPen(H, H);
+IMPORT unsigned long long NtGdiPolyPolyDraw(H, const int*, const U*, U, int);
+IMPORT H CreatePen(int, int, U);
+IMPORT H GetStockObject(int);
 
 static U handle(H h) {
     return (U)(unsigned long long)h;
@@ -238,6 +245,98 @@ void Entry(void) {
     bad = draw;
     bad.dst.bottom = bad.dst.top;
     reject(dc, bad, sizeof(bad), 28);
+
+    // 9-slice stretch (flags=0x01 opaque, 0x05 alpha) and tile (0x06)
+    Draw slice = draw;
+    slice.flags = 0x01;
+    slice.clip = (Rect){0, 0, 6, 5};
+    slice.dst = (Rect){0, 0, 6, 5};
+    slice.src = (Rect){0, 0, 3, 3};
+    slice.margins[0] = 1;
+    slice.margins[1] = 1;
+    slice.margins[2] = 1;
+    slice.margins[3] = 1;
+    reset(0xffffffffu);
+    if (NtGdiDrawStream(dc, sizeof(slice), &slice) != 1 || !GdiFlush()) ExitProcess(33);
+    if (out[0] != pixels[0] || out[2] != pixels[1] || out[5] != pixels[2]
+        || out[14] != pixels[5] || out[29] != pixels[10]) ExitProcess(34);
+
+    Draw bad_m = slice;
+    bad_m.margins[0] = 2;
+    bad_m.margins[1] = 2;
+    reject(dc, bad_m, sizeof(bad_m), 35);
+
+    slice.flags = 0x05;
+    reset(0xff202020u);
+    if (NtGdiDrawStream(dc, sizeof(slice), &slice) != 1 || !GdiFlush()) ExitProcess(36);
+    if (out[0] != pixels[0] || out[1] != 0xff202020u) ExitProcess(37);
+
+    Draw tiled = draw;
+    tiled.flags = 0x06;
+    tiled.clip = (Rect){0, 0, 6, 5};
+    tiled.dst = (Rect){0, 0, 6, 5};
+    tiled.src = (Rect){0, 0, 4, 3};
+    tiled.margins[0] = 1;
+    tiled.margins[1] = 1;
+    tiled.margins[2] = 1;
+    tiled.margins[3] = 1;
+    reset(0xff101010u);
+    if (NtGdiDrawStream(dc, sizeof(tiled), &tiled) != 1 || !GdiFlush()) ExitProcess(38);
+    if (out[0] != pixels[0] || out[1] != 0xff101010u || out[3] != 0xff101010u || out[5] != pixels[3])
+        ExitProcess(39);
+
+    Draw shifted = slice;
+    shifted.flags = 0x01;
+    shifted.clip = (Rect){5, 5, 11, 10};
+    shifted.dst = (Rect){5, 5, 11, 10};
+    reset(0xffffffffu);
+    if (!SetViewportOrgEx(dc, -5, -5, 0) || NtGdiDrawStream(dc, sizeof(shifted), &shifted) != 1
+        || !SetViewportOrgEx(dc, 0, 0, 0) || !GdiFlush()) ExitProcess(40);
+    if (out[0] != pixels[0] || out[5] != pixels[2] || out[29] != pixels[10]) ExitProcess(41);
+
+    int pt[2] = {10, 20};
+    if (!SetViewportOrgEx(dc, -7, 13, 0)) ExitProcess(42);
+    if (!NtGdiTransformPoints(dc, pt, pt, 1, 1) || pt[0] != 3 || pt[1] != 33) ExitProcess(43);
+    if (!NtGdiTransformPoints(dc, pt, pt, 1, 0) || pt[0] != 10 || pt[1] != 20) ExitProcess(44);
+    if (NtGdiTransformPoints(dc, pt, pt, 1, 2) || NtGdiTransformPoints(dc, 0, pt, 1, 1)
+        || !SetViewportOrgEx(dc, 0, 0, 0)) ExitProcess(45);
+
+    struct {
+        int x, y, w, h;
+        H brush;
+    } fill = {0, 0, 6, 5, GetStockObject(0)};
+    if (!NtGdiPolyPatBlt(dc, 0xf00021u, &fill, 1, 0) || !GdiFlush()) ExitProcess(46);
+    if (out[0] != 0x00ffffffu) ExitProcess(47);
+    if (NtGdiDrawStream(dc, sizeof(draw), &draw) != 1 || !GdiFlush()) ExitProcess(48);
+    if (out[8] != 0x00ffffffu || out[14] != 0x80402010u || out[15] != 0xff123456u) ExitProcess(49);
+
+    int line_pts[4] = {0, 1, 4, 1};
+    U line_cnt = 2;
+    H pen = CreatePen(0, 1, 0x00332211u);
+    H old_pen = NtGdiSelectPen(dc, pen);
+    if (!pen || !old_pen) ExitProcess(50);
+    if (!NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 1, 2) || !GdiFlush()) ExitProcess(51);
+    if (out[6] != 0x00112233u || out[8] != 0x00112233u || out[10] != 0x00112233u) ExitProcess(52);
+    if (out[11] != 0x00ffffffu) ExitProcess(53);
+
+    int poly_pts[8] = {1, 1, 4, 1, 4, 4, 1, 4};
+    U poly_cnt = 4;
+    H null_pen = CreatePen(5, 1, 0x000000ffu);
+    H old_br = SelectObject(dc, GetStockObject(4));
+    if (!null_pen) ExitProcess(54);
+    NtGdiSelectPen(dc, null_pen);
+    reset(0x00ffffffu);
+    if (!NtGdiPolyPolyDraw(dc, poly_pts, &poly_cnt, 1, 1) || !GdiFlush()) ExitProcess(55);
+    if (out[7] != 0x00000000u || out[14] != 0x00000000u || out[10] != 0x00ffffffu) ExitProcess(56);
+    if (NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 1, 3)) ExitProcess(57);
+    if (NtGdiPolyPolyDraw(dc, line_pts, 0, 1, 2)) ExitProcess(58);
+    if (NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 0, 2)) ExitProcess(59);
+    U bad_cnt = 1;
+    if (NtGdiPolyPolyDraw(dc, line_pts, &bad_cnt, 1, 2)) ExitProcess(60);
+    SelectObject(dc, old_br);
+    NtGdiSelectPen(dc, old_pen);
+    DeleteObject(null_pen);
+    DeleteObject(pen);
 
     unsigned long long length = 4096;
     H section = 0;

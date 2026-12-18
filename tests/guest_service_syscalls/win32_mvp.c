@@ -26,6 +26,27 @@ __declspec(dllimport) U NtCreateSection(H *, U, void *, uint64_t *, U, U, H);
 __declspec(dllimport) U NtOpenSection(H *, U, void *);
 __declspec(dllimport) U NtOpenThread(H *, U, void *, void *);
 __declspec(dllimport) U NtOpenThreadToken(H, U, U, H *);
+__declspec(dllimport) U NtGetContextThread(H, void *);
+__declspec(dllimport) U NtUserInvalidateRgn(H, H, U);
+__declspec(dllimport) U NtUserGetUpdateRect(H, int32_t *, U);
+__declspec(dllimport) U GetWindowRect(H, int32_t *);
+__declspec(dllimport) U NtUserValidateRect(H, const void *);
+__declspec(dllimport) H NtUserCreateAcceleratorTable(const void *, U);
+__declspec(dllimport) U NtUserDestroyAcceleratorTable(H);
+__declspec(dllimport) H NtUserSetWindowsHookEx(H, void *, int32_t, U, void *, U);
+__declspec(dllimport) U NtUserUnhookWindowsHookEx(H);
+__declspec(dllimport) U NtUserAddClipboardFormatListener(H);
+__declspec(dllimport) U NtUserRemoveClipboardFormatListener(H);
+__declspec(dllimport) U NtUserGetClipboardSequenceNumber(void);
+__declspec(dllimport) H NtUserGetClipboardOwner(void);
+__declspec(dllimport) U NtUserOpenClipboard(H, void *);
+__declspec(dllimport) U NtUserCloseClipboard(void);
+__declspec(dllimport) U NtUserEmptyClipboard(void);
+__declspec(dllimport) H NtGdiCreateRectRgn(int32_t, int32_t, int32_t, int32_t);
+__declspec(dllimport) U NtGdiDeleteObjectApp(H);
+__declspec(dllimport) H CreateWindowExW(U, const uint16_t *, const uint16_t *, U,
+    int32_t, int32_t, int32_t, int32_t, H, H, H, void *);
+__declspec(dllimport) U DestroyWindow(H);
 __declspec(dllimport) H CreateMenu(void);
 __declspec(dllimport) U InsertMenuItemW(H, U, U, const void *);
 __declspec(dllimport) U GetMenuItemInfoW(H, U, U, void *);
@@ -226,10 +247,88 @@ static void check_theme_and_session_syscalls(void) {
     CHECK(NtOpenThreadToken((H)-2, 8, 0, &htok) == 0xc000007cu && !htok);
 }
 
+static void check_win32_handles_and_context(void) {
+    H hwnd = CreateWindowExW(0, L"Static", L"wd", 0, 0, 0, 40, 20, 0, 0, 0, 0);
+    CHECK(hwnd != 0);
+
+    H empty_rgn = NtGdiCreateRectRgn(0, 0, 0, 0);
+    H rgn = NtGdiCreateRectRgn(0, 0, 10, 10);
+    CHECK(empty_rgn && rgn);
+    CHECK(NtUserValidateRect(hwnd, 0) == 1);
+    int32_t rc[4] = {9, 9, 9, 9};
+    CHECK(NtUserGetUpdateRect(hwnd, rc, 0) == 0);
+    CHECK(NtUserInvalidateRgn(0, 0, 1) == 0);
+    CHECK(NtUserInvalidateRgn(hwnd, (H)0x1234, 1) == 0);
+    CHECK(NtUserInvalidateRgn(hwnd, empty_rgn, 1) == 1);
+    CHECK(NtUserGetUpdateRect(hwnd, rc, 0) == 0);
+    CHECK(NtUserInvalidateRgn(hwnd, rgn, 1) == 1);
+    CHECK(NtUserGetUpdateRect(hwnd, rc, 0) == 1 && rc[2] == 40 && rc[3] == 20);
+    CHECK(NtGdiDeleteObjectApp(empty_rgn) && NtGdiDeleteObjectApp(rgn));
+
+    struct {
+        uint8_t virt;
+        uint8_t pad;
+        uint16_t key;
+        uint16_t cmd;
+    } accel = {1, 0, 0x41, 101};
+    H hacc = NtUserCreateAcceleratorTable(&accel, 1);
+    CHECK(hacc != 0);
+    CHECK(NtUserDestroyAcceleratorTable(0) == 0);
+    CHECK(NtUserDestroyAcceleratorTable(hacc) == 1);
+    CHECK(NtUserDestroyAcceleratorTable(hacc) == 0);
+
+    H hook = NtUserSetWindowsHookEx(0, 0, 2, 0, (void *)0x10000, 0);
+    CHECK(hook != 0);
+    CHECK(NtUserUnhookWindowsHookEx(0xdeadbeefu) == 0);
+    CHECK(NtUserUnhookWindowsHookEx(hook) == 1);
+    CHECK(NtUserUnhookWindowsHookEx(hook) == 0);
+
+    CHECK(NtUserAddClipboardFormatListener(0xdeadbeefu) == 0);
+    CHECK(NtUserAddClipboardFormatListener(hwnd) == 1);
+    CHECK(NtUserAddClipboardFormatListener(hwnd) == 0);
+    CHECK(NtUserRemoveClipboardFormatListener(hwnd) == 1);
+    CHECK(NtUserRemoveClipboardFormatListener(hwnd) == 0);
+
+    U seq0 = NtUserGetClipboardSequenceNumber();
+    CHECK(NtUserOpenClipboard(hwnd, 0) == 1);
+    CHECK(NtUserGetClipboardOwner() == hwnd);
+    CHECK(NtUserEmptyClipboard() == 1);
+    CHECK(NtUserGetClipboardSequenceNumber() > seq0);
+    CHECK(NtUserCloseClipboard() == 1);
+    CHECK(DestroyWindow(hwnd) == 1);
+    CHECK(NtUserGetClipboardOwner() == 0);
+
+    H top = CreateWindowExW(0, L"Static", L"top", 0x00c00000u, 100, 50, 200, 120, 0, 0, 0, 0);
+    H child = CreateWindowExW(0, L"Static", L"ch", 0x40000000u, 10, 20, 40, 30, top, 0, 0, 0);
+    CHECK(top && child);
+    int32_t trc[4] = {0}, crc[4] = {0};
+    CHECK(GetWindowRect(top, trc) == 1);
+    CHECK(trc[0] == 100 && trc[1] == 50 && trc[2] == 300 && trc[3] == 204);
+    CHECK(GetWindowRect(child, crc) == 1);
+    CHECK(crc[0] == 110 && crc[1] == 104 && crc[2] == 150 && crc[3] == 134);
+    CHECK(DestroyWindow(child) == 1 && DestroyWindow(top) == 1);
+
+    _Alignas(16) uint8_t ctx[0x390];
+    for (U i = 0; i < sizeof(ctx); ++i) ctx[i] = 0;
+    U flags = 0x00400003u; // CONTEXT_CONTROL_ARM64 | CONTEXT_INTEGER_ARM64
+    for (U i = 0; i < 4; ++i) ctx[i] = (uint8_t)(flags >> (i * 8));
+    CHECK(NtGetContextThread((H)-2, 0) == 0xc000000du);
+    CHECK(NtGetContextThread(0xdeadbeefu, ctx) == 0xc0000008u);
+    CHECK(!NtGetContextThread((H)-2, ctx));
+    H x18 = 0, sp = 0, pc = 0;
+    for (U i = 0; i < 8; ++i) {
+        x18 |= (H)ctx[0x08 + 18 * 8 + i] << (i * 8);
+        sp |= (H)ctx[0x100 + i] << (i * 8);
+        pc |= (H)ctx[0x108 + i] << (i * 8);
+    }
+    CHECK(x18 != 0 && sp != 0 && pc != 0);
+}
+
 void Entry(void) {
     check_dcomp();
     check_display_config();
     check_menu_and_dpi();
     check_theme_and_session_syscalls();
-    PASS("NtDComposition DisplayConfig Menu DPI ThemeDesktop");
+    check_win32_handles_and_context();
+    PASS("NtDComposition DisplayConfig Menu DPI ThemeDesktop Win32Ctx");
 }

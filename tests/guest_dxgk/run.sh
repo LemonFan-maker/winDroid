@@ -16,10 +16,12 @@ for file in ntdll.dll kernel32.dll KernelBase.dll apisetschema.dll win32u.dll \
   cp --reflink=auto "$win/Windows/System32/$file" "$root/Windows/System32/$file"
 done
 
-printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS NtWriteFile NtTerminateProcess >"$tmp/ntdll.def"
+printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS NtWriteFile NtTerminateProcess \
+  NtAllocateVirtualMemory NtFreeVirtualMemory >"$tmp/ntdll.def"
 printf '%s\n' 'LIBRARY win32u.dll' EXPORTS \
   NtDxgkEnumAdapters3 NtGdiDdDDIEnumAdapters2 \
-  NtGdiDdDDIOpenAdapterFromLuid NtGdiDdDDIQueryAdapterInfo >"$tmp/win32u.def"
+  NtGdiDdDDIOpenAdapterFromLuid NtGdiDdDDIQueryAdapterInfo \
+  NtGdiDdDDICloseAdapter NtDxgkGetProperties >"$tmp/win32u.def"
 llvm-dlltool -m arm64 -d "$tmp/ntdll.def" -l "$tmp/ntdll.lib"
 llvm-dlltool -m arm64 -d "$tmp/win32u.def" -l "$tmp/win32u.lib"
 clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \

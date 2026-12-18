@@ -332,7 +332,7 @@ static void check_clip(HANDLE out, HANDLE dc, HANDLE brush, uint32_t* pixels) {
     for (int i = 0; i < 64; ++i) pixels[i] = 0xff123456;
     NtGdiPolyPatBlt_raw(dc, 0xf00021, (uint64_t)&fill, 1, 0, 0, 0, 0, 0, 0, 0, 0);
     for (int i = 0; i < 64; ++i) {
-        if (pixels[i] != (i < 56 ? 0xff123456 : 0xff0078d4)) fail_test(out, "Strip PATCOPY", 113);
+        if (pixels[i] != (i < 56 ? 0xff123456 : 0x000078d4)) fail_test(out, "Strip PATCOPY", 113);
     }
     if (NtGdiExtSelectClipRgn_raw(dc, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 2
         || NtGdiExcludeClipRect_raw(dc, 2, 1, 6, 7, 0, 0, 0, 0, 0, 0, 0) != 3
@@ -346,7 +346,7 @@ static void check_clip(HANDLE out, HANDLE dc, HANDLE brush, uint32_t* pixels) {
         fail_test(out, "Complex bounds", 130);
     NtGdiPatBlt_raw(dc, 0, 0, 8, 8, 0xff0062, 0, 0, 0, 0, 0, 0);
     for (int i = 0; i < 64; ++i) {
-        if (pixels[i] != (i < 56 ? 0xff123456 : 0xff0078d4)) fail_test(out, "Empty PAT", 115);
+        if (pixels[i] != (i < 56 ? 0xff123456 : 0x000078d4)) fail_test(out, "Empty PAT", 115);
     }
     if (NtGdiExtSelectClipRgn_raw(dc, save, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 3
         || !clip_box(dc, 3, 0, 0, 8, 8)) fail_test(out, "Clip restore", 116);
@@ -354,7 +354,7 @@ static void check_clip(HANDLE out, HANDLE dc, HANDLE brush, uint32_t* pixels) {
     for (int y = 0; y < 8; ++y) {
         for (int x = 0; x < 8; ++x) {
             int hole = x >= 2 && x < 6 && y >= 1 && y < 7;
-            if (pixels[y * 8 + x] != (hole ? 0xff123456 : 0xff0078d4))
+            if (pixels[y * 8 + x] != (hole ? 0xff123456 : 0x000078d4))
                 fail_test(out, "Complex PATCOPY", 117);
         }
     }

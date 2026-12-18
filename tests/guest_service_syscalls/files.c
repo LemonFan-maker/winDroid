@@ -5,6 +5,7 @@ NT(NtDeviceIoControlFile, 0x0007, H, H, H, H, H *, U, const void *, U, void *, U
 NT(NtLockFile, 0x0114, H, H, H, H, H *, const H *, const H *, U, U, U)
 NT(NtUnlockFile, 0x01db, H, H *, const H *, const H *, U)
 NT(NtReadFile, 0x0006, H, H, H, H, H *, void *, U, const H *, const U *)
+NT(NtQueryVolumeInformationFile, 0x0049, H, H *, void *, U, U)
 
 static const Name path = NAME(L"\\??\\C:\\service-lock.bin");
 static const Name ksec = NAME(L"\\Device\\KsecDD");
@@ -37,6 +38,11 @@ static void controls(H file) {
     CHECK(NtDeviceIoControlFile(console, 0, 0, 0, io, 0x0050003b, 0, 0, out, sizeof(out)) ==
         0xc0000010u);
     CHECK(!NtClose(console));
+
+    U sector[7] = {0};
+    CHECK(NtQueryVolumeInformationFile(file, io, sector, 24, 11) == 0xc0000004u);
+    CHECK(!NtQueryVolumeInformationFile(file, io, sector, sizeof(sector), 11));
+    CHECK(!io[0] && io[1] == sizeof(sector) && sector[0] == 512 && sector[1] == 4096 && sector[4] == 3);
 }
 
 void Entry(void) {
@@ -50,7 +56,7 @@ void Entry(void) {
     H start = 8, size = 4, overlap = 10, adjacent = 12;
     U data = 0x12345678, readback = 0;
     CHECK(!NtWriteFile(first, 0, 0, 0, io, &data, sizeof(data), (H)&start, 0));
-    CHECK(!NtLockFile(first, 0, 0, 0, io, &start, &size, 0, 1, 1));
+    CHECK(!NtLockFile(first, 0, 0, (H)io, io, &start, &size, 0, 1, 1));
     CHECK(!io[0] && !io[1]);
     CHECK(NtLockFile(second, 0, 0, 0, io, &overlap, &size, 0, 1, 0) == denied);
     CHECK((U)io[0] == denied && !io[1]);

@@ -81,7 +81,7 @@ python3 "$src/run_alpc.py" "$kernel" "$win"
 if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.dll" ]]; then
     printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS \
         NtWriteFile NtClose NtTerminateProcess \
-        NtCreateSection NtOpenSection NtOpenThread NtOpenThreadToken >"$tmp/w32_nt.def"
+        NtCreateSection NtOpenSection NtOpenThread NtOpenThreadToken NtGetContextThread >"$tmp/w32_nt.def"
     printf '%s\n' 'LIBRARY win32u.dll' EXPORTS \
         NtDCompositionCreateChannel NtDCompositionDestroyChannel \
         NtDCompositionCommitChannel NtDCompositionProcessChannelBatchBuffer \
@@ -93,8 +93,15 @@ if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.
         NtUserGetProcessDpiAwarenessContext NtUserGetKeyboardState \
         NtUserGetCursorInfo NtUserGetProcessWindowStation \
         NtUserBuildNameList NtUserOpenDesktop NtUserCloseDesktop \
-        NtUserRegisterUserApiHook NtUserSystemParametersInfo >"$tmp/w32_u.def"
-    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu >"$tmp/w32_usr.def"
+        NtUserRegisterUserApiHook NtUserSystemParametersInfo \
+        NtUserInvalidateRgn NtUserGetUpdateRect NtUserValidateRect \
+        NtUserCreateAcceleratorTable NtUserDestroyAcceleratorTable \
+        NtUserSetWindowsHookEx NtUserUnhookWindowsHookEx \
+        NtUserAddClipboardFormatListener NtUserRemoveClipboardFormatListener \
+        NtUserGetClipboardSequenceNumber NtUserGetClipboardOwner \
+        NtUserOpenClipboard NtUserCloseClipboard NtUserEmptyClipboard \
+        NtGdiCreateRectRgn NtGdiDeleteObjectApp >"$tmp/w32_u.def"
+    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu CreateWindowExW DestroyWindow GetWindowRect >"$tmp/w32_usr.def"
     llvm-dlltool -m arm64 -d "$tmp/w32_nt.def" -l "$tmp/w32_nt.lib"
     llvm-dlltool -m arm64 -d "$tmp/w32_u.def" -l "$tmp/w32_u.lib"
     llvm-dlltool -m arm64 -d "$tmp/w32_usr.def" -l "$tmp/w32_usr.lib"
