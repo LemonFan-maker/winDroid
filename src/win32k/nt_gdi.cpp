@@ -1523,8 +1523,8 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
 
     if (type == 0x0A) {
         if (!pv) return 92;
-        if (cb < 92) return 0;
-        std::memset(pv, 0, cb);
+        if (cb < 92 || !writable_user_buffer(pv, 92)) return 0;
+        std::memset(pv, 0, 92);
         int32_t h = obj ? -std::max(10, obj->font_height) : -12;
         int32_t w = obj ? obj->font_weight : 400;
         std::memcpy(pv + 0, &h, 4);
@@ -1564,8 +1564,8 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
     }
     if (type == 0x10) {
         if (!pv) return 16;
-        if (cb < 16) return 0;
-        std::memset(pv, 0, cb);
+        if (cb < 16 || !writable_user_buffer(pv, 16)) return 0;
+        std::memset(pv, 0, 16);
         if (obj) {
             uint32_t cr = ((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu);
             std::memcpy(pv + 4, &cr, 4);
@@ -1575,7 +1575,7 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
     if (type == 0x30) {
         if (!pv) return 16;
         if (cb < 16 || !writable_user_buffer(pv, 16)) return 0;
-        std::memset(pv, 0, cb);
+        std::memset(pv, 0, 16);
         uint32_t style = (obj && (obj->color >> 24) == 0) ? 5u : 0u;
         uint32_t width = (obj && obj->width > 0) ? static_cast<uint32_t>(obj->width) : 1u;
         uint32_t cr = obj ? (((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu)) : 0u;
@@ -2294,6 +2294,46 @@ bool dib_readable(uint64_t at, size_t size) {
     return true;
 }
 
+bool decode_rle8(const uint8_t* bits, size_t size, int bw, int bh, std::vector<uint8_t>& out) {
+    if (!bits || !size || bw < 1 || bh < 1 || bw > 4096 || bh > 4096) return false;
+    out.assign(static_cast<size_t>(bw) * bh, 0);
+    int x = 0, y = 0;
+    size_t pos = 0;
+    while (pos + 2 <= size) {
+        uint8_t count = bits[pos++];
+        uint8_t value = bits[pos++];
+        if (count > 0) {
+            if (y < bh && x < bw) {
+                int n = std::min<int>(count, bw - x);
+                std::memset(out.data() + static_cast<size_t>(y) * bw + x, value, n);
+            }
+            x += count;
+            continue;
+        }
+        if (value == 0) {
+            x = 0;
+            ++y;
+        } else if (value == 1) {
+            return true;
+        } else if (value == 2) {
+            if (pos + 2 > size) return false;
+            x += bits[pos++];
+            y += bits[pos++];
+        } else {
+            size_t n = value;
+            size_t pad = (n + 1u) & ~size_t{1};
+            if (pos + pad > size) return false;
+            if (y < bh && x < bw) {
+                int c = std::min<int>(n, bw - x);
+                std::memcpy(out.data() + static_cast<size_t>(y) * bw + x, bits + pos, c);
+            }
+            x += static_cast<int>(n);
+            pos += pad;
+        }
+    }
+    return y > 0 || x > 0;
+}
+
 NTSTATUS blit_indexed(const TrapFrame& tf, const SurfaceTarget& dst, int bw, int height,
     uint16_t bpp, bool stretch) {
     uint64_t bits_va = arg_at(tf, 9);
@@ -2303,18 +2343,25 @@ NTSTATUS blit_indexed(const TrapFrame& tf, const SurfaceTarget& dst, int bw, int
     if (bw < 1 || bw > 4096 || !height || height < -4096 || height > 4096
         || bmi_bytes < 40 || !dib_readable(bmi_va, 40)
         || static_cast<uint32_t>(arg_at(tf, 11)) != 0) return 0;
-    int bh = std::abs(height);
-    size_t stride = ((bw * bpp + 31) / 32) * 4;
-    if (bits_bytes < stride * bh || !dib_readable(bits_va, stride * bh)) return 0;
-
     const auto* bmi = reinterpret_cast<const uint8_t*>(bmi_va);
-    uint32_t header, compression, colors;
+    uint32_t header, compression, size_image, colors;
     uint16_t planes;
     std::memcpy(&header, bmi, 4);
     std::memcpy(&planes, bmi + 12, 2);
     std::memcpy(&compression, bmi + 16, 4);
+    std::memcpy(&size_image, bmi + 20, 4);
     std::memcpy(&colors, bmi + 32, 4);
-    if ((header != 40 && header != 108 && header != 124) || compression || planes != 1) return 0;
+    const bool rle8 = (compression == 1 && bpp == 8 && height > 0);
+    if ((header != 40 && header != 108 && header != 124) || (compression && !rle8) || planes != 1)
+        return 0;
+    int bh = std::abs(height);
+    size_t stride = rle8 ? static_cast<size_t>(bw) : ((bw * bpp + 31) / 32) * 4;
+    if (rle8) {
+        size_t need = (size_image > 0 && size_image <= bits_bytes) ? size_image : bits_bytes;
+        if (!need || !dib_readable(bits_va, need)) return 0;
+    } else if (bits_bytes < stride * bh || !dib_readable(bits_va, stride * bh)) {
+        return 0;
+    }
     if (!colors) colors = 1u << bpp;
     if (colors > (1u << bpp) || bmi_bytes < header + 4 * colors
         || !dib_readable(bmi_va + header, 4 * colors)) return 0;
@@ -2340,6 +2387,12 @@ NTSTATUS blit_indexed(const TrapFrame& tf, const SurfaceTarget& dst, int bw, int
     int bottom = std::min<int64_t>(dst.height, int64_t(dy) + dh);
     if (std::max(0, dx) >= right || std::max(0, dy) >= bottom) return 0;
     const auto* bits = reinterpret_cast<const uint8_t*>(bits_va);
+    std::vector<uint8_t> decoded;
+    if (rle8) {
+        size_t n = (size_image > 0 && size_image <= bits_bytes) ? size_image : bits_bytes;
+        if (!decode_rle8(bits, n, bw, bh, decoded)) return 0;
+        bits = decoded.data();
+    }
     auto index = [=](int x, int y) {
         const auto* row = bits + y * stride;
         return bpp == 8 ? row[x] : (row[x / 2] >> ((x & 1) ? 0 : 4)) & 15;
@@ -2438,13 +2491,15 @@ NTSTATUS sys_NtGdiCreateDIBitmapInternal(TrapFrame& tf) {
     if ((finit & 4u) && bits_va > 0x10000ULL && bmi_va > 0x10000ULL) {
         const auto* bmi = reinterpret_cast<const uint8_t*>(bmi_va);
         const auto* bits = reinterpret_cast<const uint8_t*>(bits_va);
-        uint32_t hdr_sz = 0, colors = 0;
+        uint32_t hdr_sz = 0, compression = 0, size_image = 0, colors = 0;
         int32_t bw = 0, bh_raw = 0;
         uint16_t bpp = 0;
         std::memcpy(&hdr_sz, bmi, 4);
         std::memcpy(&bw, bmi + 4, 4);
         std::memcpy(&bh_raw, bmi + 8, 4);
         std::memcpy(&bpp, bmi + 14, 2);
+        std::memcpy(&compression, bmi + 16, 4);
+        std::memcpy(&size_image, bmi + 20, 4);
         std::memcpy(&colors, bmi + 32, 4);
         bool top_down = (bh_raw < 0);
         int bh = top_down ? -bh_raw : bh_raw;
@@ -2460,13 +2515,23 @@ NTSTATUS sys_NtGdiCreateDIBitmapInternal(TrapFrame& tf) {
                     palette[1] = 0x00FFFFFFu;
                 }
             }
+            const bool rle8 = (bpp == 8 && compression == 1 && !top_down);
+            std::vector<uint8_t> decoded;
+            const uint8_t* src_bits = bits;
             size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+            bool ok = true;
+            if (rle8) {
+                ok = size_image > 0 && dib_readable(bits_va, size_image) &&
+                    decode_rle8(bits, size_image, bw, bh, decoded);
+                src_bits = decoded.data();
+                stride = static_cast<size_t>(bw);
+            }
             int cw = std::min(w, bw), ch = std::min(h, bh);
             bool has_alpha = false;
-            if (bpp == 32) {
+            if (ok && bpp == 32) {
                 for (int y = 0; y < ch && !has_alpha; ++y) {
                     int sy = top_down ? y : (bh - 1 - y);
-                    const uint8_t* srow = bits + static_cast<size_t>(sy) * stride;
+                    const uint8_t* srow = src_bits + static_cast<size_t>(sy) * stride;
                     for (int x = 0; x < cw; ++x) {
                         uint32_t v = 0;
                         std::memcpy(&v, srow + x * 4, 4);
@@ -2474,26 +2539,28 @@ NTSTATUS sys_NtGdiCreateDIBitmapInternal(TrapFrame& tf) {
                     }
                 }
             }
-            for (int y = 0; y < ch; ++y) {
-                int sy = top_down ? y : (bh - 1 - y);
-                const uint8_t* srow = bits + static_cast<size_t>(sy) * stride;
-                uint32_t* drow = bmp.pixels.data() + static_cast<size_t>(y) * w;
-                for (int x = 0; x < cw; ++x) {
-                    if (bpp == 32) {
-                        uint32_t v = 0;
-                        std::memcpy(&v, srow + x * 4, 4);
-                        drow[x] = has_alpha ? v : (0xFF000000u | (v & 0x00FFFFFFu));
-                    } else if (bpp == 24) {
-                        drow[x] = 0xFF000000u | (static_cast<uint32_t>(srow[x * 3 + 2]) << 16) |
-                            (static_cast<uint32_t>(srow[x * 3 + 1]) << 8) | srow[x * 3 + 0];
-                    } else if (bpp == 8) {
-                        drow[x] = 0xFF000000u | (palette[srow[x]] & 0x00FFFFFFu);
-                    } else if (bpp == 4) {
-                        uint8_t idx = (srow[x >> 1] >> ((x & 1) ? 0 : 4)) & 0x0Fu;
-                        drow[x] = 0xFF000000u | (palette[idx] & 0x00FFFFFFu);
-                    } else if (bpp == 1) {
-                        uint8_t idx = (srow[x >> 3] >> (7 - (x & 7))) & 1u;
-                        drow[x] = 0xFF000000u | (palette[idx] & 0x00FFFFFFu);
+            if (ok) {
+                for (int y = 0; y < ch; ++y) {
+                    int sy = top_down ? y : (bh - 1 - y);
+                    const uint8_t* srow = src_bits + static_cast<size_t>(sy) * stride;
+                    uint32_t* drow = bmp.pixels.data() + static_cast<size_t>(y) * w;
+                    for (int x = 0; x < cw; ++x) {
+                        if (bpp == 32) {
+                            uint32_t v = 0;
+                            std::memcpy(&v, srow + x * 4, 4);
+                            drow[x] = has_alpha ? v : (0xFF000000u | (v & 0x00FFFFFFu));
+                        } else if (bpp == 24) {
+                            drow[x] = 0xFF000000u | (static_cast<uint32_t>(srow[x * 3 + 2]) << 16) |
+                                (static_cast<uint32_t>(srow[x * 3 + 1]) << 8) | srow[x * 3 + 0];
+                        } else if (bpp == 8) {
+                            drow[x] = 0xFF000000u | (palette[srow[x]] & 0x00FFFFFFu);
+                        } else if (bpp == 4) {
+                            uint8_t idx = (srow[x >> 1] >> ((x & 1) ? 0 : 4)) & 0x0Fu;
+                            drow[x] = 0xFF000000u | (palette[idx] & 0x00FFFFFFu);
+                        } else if (bpp == 1) {
+                            uint8_t idx = (srow[x >> 3] >> (7 - (x & 7))) & 1u;
+                            drow[x] = 0xFF000000u | (palette[idx] & 0x00FFFFFFu);
+                        }
                     }
                 }
             }
