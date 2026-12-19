@@ -178,7 +178,7 @@ bool load_pe64_image(const std::string& file_path,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
             -1, 0);
         if (mapped != MAP_FAILED && reinterpret_cast<uint64_t>(mapped) != pref_base) {
-            munmap(mapped, image_size);
+            unmap_win_va_range(reinterpret_cast<uint64_t>(mapped), image_size);
             mapped = MAP_FAILED;
         }
     }
@@ -209,7 +209,7 @@ bool load_pe64_image(const std::string& file_path,
         if (static_cast<size_t>(sec.PointerToRawData) + sec.SizeOfRawData > file_size ||
             static_cast<size_t>(sec.VirtualAddress) + sec.SizeOfRawData > image_size) {
             err = "Section out of bounds in PE image";
-            munmap(mapped, image_size);
+            unmap_win_va_range(reinterpret_cast<uint64_t>(mapped), image_size);
             return false;
         }
         std::memcpy(base_ptr + sec.VirtualAddress,

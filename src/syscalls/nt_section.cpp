@@ -485,10 +485,16 @@ NTSTATUS sys_NtQuerySection(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtUnmapViewOfSection(TrapFrame& tf) {
+    const HANDLE process = arg_at(tf, 0);
+    if (process != NT_CURRENT_PROCESS) {
+        auto target = ObjectManager::instance().get(process);
+        if (!target || target->type != NtObjectType::Process) return STATUS_INVALID_HANDLE;
+        if (target->child_pid >= 0 || target->sender_pid != 0 || target->name != "\\Process\\Self")
+            return STATUS_NOT_SUPPORTED;
+    }
     uint64_t base = arg_at(tf, 1);
     if (base == 0) return STATUS_INVALID_PARAMETER;
-    VirtualMemoryManager::instance().unregister_view(base);
-    return STATUS_SUCCESS;
+    return VirtualMemoryManager::instance().unregister_view(base);
 }
 
 REGISTER_NT_SYSCALL(NtCreateSection, 0x004A, sys_NtCreateSection);

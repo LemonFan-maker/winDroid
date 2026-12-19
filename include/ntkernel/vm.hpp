@@ -18,6 +18,7 @@ struct VmRegion {
 };
 
 void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t alignment = 65536);
+bool unmap_win_va_range(uint64_t base, size_t size);
 
 bool readable_user_buffer(const void* buffer, size_t length);
 bool writable_user_buffer(const void* buffer, size_t length);
@@ -66,7 +67,7 @@ public:
 
     void register_view(uint64_t base, size_t size, const std::string& nt_path,
         uint64_t dev = 0, uint64_t ino = 0, bool has_file_id = false);
-    void unregister_view(uint64_t base);
+    NTSTATUS unregister_view(uint64_t base);
     NTSTATUS flush_view(uint64_t& base, size_t& size);
     bool find_view(uint64_t addr, uint64_t& out_base, size_t& out_size, std::string& out_path);
     bool find_view_by_basename(const std::string& basename, uint64_t& out_base, size_t& out_size);

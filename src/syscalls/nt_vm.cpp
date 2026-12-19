@@ -15,6 +15,8 @@
 namespace ntkernel {
 namespace {
 constexpr NTSTATUS STATUS_PROCESS_IS_TERMINATING = static_cast<NTSTATUS>(0xC000010Au);
+constexpr ULONG MEM_FREE_STATE = 0x00010000u;
+constexpr NTSTATUS STATUS_INVALID_ADDRESS = static_cast<NTSTATUS>(0xC0000141u);
 
 struct ChildVmMsg {
     uint32_t op;
@@ -387,11 +389,8 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
                 mri.CommitSize = vsz;
             } else {
                 VmRegion reg{};
-                if (VirtualMemoryManager::instance().query(addr, reg) != STATUS_SUCCESS) {
-                    reg.base = addr & ~0xFFFULL;
-                    reg.size = 0x10000;
-                    reg.protect = PAGE_READONLY;
-                }
+                if (VirtualMemoryManager::instance().query(addr, reg) != STATUS_SUCCESS)
+                    return STATUS_INVALID_ADDRESS;
                 mri.AllocationBase = reg.base;
                 mri.AllocationProtect = reg.protect;
                 mri.RegionType = 0x00000002u;
@@ -416,17 +415,8 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
         }
         uint64_t base = 0;
         size_t img_sz = 0;
-        if (!VirtualMemoryManager::instance().find_image(addr, base, img_sz)) {
-            base = addr & ~0xFFFULL;
-            img_sz = 0x10000;
-            if (base >= 0x10000 && *reinterpret_cast<const uint16_t*>(base) == IMAGE_DOS_SIGNATURE) {
-                const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-                const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-                if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                    img_sz = nt->OptionalHeader.SizeOfImage;
-                }
-            }
-        }
+        if (!VirtualMemoryManager::instance().find_image(addr, base, img_sz))
+            return STATUS_INVALID_ADDRESS;
         MEMORY_IMAGE_INFORMATION mii{};
         mii.ImageBase = base;
         mii.SizeOfImage = img_sz;
@@ -464,16 +454,23 @@ NTSTATUS sys_NtQueryVirtualMemory(TrapFrame& tf) {
 
     VmRegion reg{};
     NTSTATUS st = VirtualMemoryManager::instance().query(addr, reg);
-    if (st != STATUS_SUCCESS) return st;
-
     MEMORY_BASIC_INFORMATION mbi{};
-    mbi.BaseAddress = reg.base;
-    mbi.AllocationBase = reg.base;
-    mbi.AllocationProtect = reg.protect;
-    mbi.RegionSize = reg.size;
-    mbi.State = reg.state;
-    mbi.Protect = reg.protect;
-    mbi.Type = 0x20000;
+    if (st == STATUS_SUCCESS) {
+        mbi.BaseAddress = reg.base;
+        mbi.AllocationBase = reg.base;
+        mbi.AllocationProtect = reg.protect;
+        mbi.RegionSize = reg.size;
+        mbi.State = reg.state;
+        mbi.Protect = reg.protect;
+        mbi.Type = 0x20000;
+    } else {
+        if (!addr) return st;
+        mbi.BaseAddress = addr & ~0xFFFULL;
+        mbi.RegionSize = 0x1000;
+        mbi.State = MEM_FREE_STATE;
+        mbi.Protect = PAGE_NOACCESS;
+        mbi.Type = 0;
+    }
     std::memcpy(buf, &mbi, sizeof(mbi));
     return STATUS_SUCCESS;
 }

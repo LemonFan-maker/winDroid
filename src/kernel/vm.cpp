@@ -30,6 +30,45 @@ std::mutex write_mutex;
 std::vector<PendingUserWrite*> pending_writes;
 std::mutex g_win_va_mu;
 std::atomic<uint64_t> g_win_va_cursor{0x00006F0000000000ULL};
+struct WinVaFreeRange {
+    uint64_t base = 0;
+    size_t size = 0;
+};
+
+std::vector<WinVaFreeRange> g_win_va_free;
+
+void remember_win_va_range(uint64_t base, size_t size) {
+    if (!base || !size) return;
+    const size_t ps = page_size();
+    const uint64_t aligned_base = align_down(base, ps);
+    const size_t aligned_size = align_up((base - aligned_base) + size, ps);
+    std::lock_guard<std::mutex> lk(g_win_va_mu);
+    auto it = std::lower_bound(g_win_va_free.begin(), g_win_va_free.end(), aligned_base,
+        [](const WinVaFreeRange& range, uint64_t address) { return range.base < address; });
+    it = g_win_va_free.insert(it, {aligned_base, aligned_size});
+    if (it != g_win_va_free.begin()) {
+        auto previous = it - 1;
+        if (previous->base + previous->size >= it->base) {
+            const uint64_t end = std::max(previous->base + previous->size,
+                it->base + it->size);
+            previous->size = static_cast<size_t>(end - previous->base);
+            it = g_win_va_free.erase(it);
+            it = previous;
+        }
+    }
+    auto next = it + 1;
+    if (next != g_win_va_free.end() && it->base + it->size >= next->base) {
+        const uint64_t end = std::max(it->base + it->size, next->base + next->size);
+        it->size = static_cast<size_t>(end - it->base);
+        g_win_va_free.erase(next);
+    }
+}
+}
+
+bool unmap_win_va_range(uint64_t base, size_t size) {
+    if (::munmap(reinterpret_cast<void*>(base), size) != 0) return false;
+    remember_win_va_range(base, size);
+    return true;
 }
 
 PendingUserWrite::~PendingUserWrite() {
@@ -84,6 +123,37 @@ void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t
     const size_t ps = page_size();
     const size_t gran = std::max<size_t>({ps, 65536u, alignment});
     const size_t map_size = align_up(size, ps);
+
+    for (auto it = g_win_va_free.begin(); it != g_win_va_free.end(); ++it) {
+        const uint64_t range_end = it->base + it->size;
+        const uint64_t candidate = align_down(it->base + gran - 1, gran);
+        if (candidate < it->base || candidate > range_end ||
+            map_size > range_end - candidate) {
+            continue;
+        }
+
+        void* p = mmap(reinterpret_cast<void*>(candidate), map_size, prot,
+            flags | MAP_FIXED_NOREPLACE, fd, offset);
+        if (p == MAP_FAILED || reinterpret_cast<uint64_t>(p) != candidate) {
+            if (p != MAP_FAILED) munmap(p, map_size);
+            continue;
+        }
+
+        const size_t before = static_cast<size_t>(candidate - it->base);
+        const size_t after = static_cast<size_t>(range_end - candidate - map_size);
+        if (!before && !after) {
+            g_win_va_free.erase(it);
+        } else if (!before) {
+            it->base = candidate + map_size;
+            it->size = after;
+        } else if (!after) {
+            it->size = before;
+        } else {
+            it->size = before;
+            g_win_va_free.insert(it + 1, {candidate + map_size, after});
+        }
+        return p;
+    }
 
     for (int attempt = 0; attempt < 64; ++attempt) {
         uint64_t cur = g_win_va_cursor.load(std::memory_order_relaxed);
@@ -227,7 +297,7 @@ NTSTATUS VirtualMemoryManager::free(uint64_t& base_addr,
         uint64_t b = it->base;
         size_t s = it->size;
         auto guard = PendingUserWrite::revoke(b, s);
-        munmap(reinterpret_cast<void*>(b), s);
+        if (!unmap_win_va_range(b, s)) return STATUS_UNSUCCESSFUL;
         regions_.erase(it);
         base_addr = b;
         region_size = s;
@@ -373,6 +443,12 @@ NTSTATUS VirtualMemoryManager::query(uint64_t addr, VmRegion& out_region) {
 void VirtualMemoryManager::register_image(uint64_t base, size_t size) {
     if (base == 0 || size == 0) return;
     std::lock_guard<std::mutex> lk(mu_);
+    for (auto& image : images_) {
+        if (image.first == base) {
+            image.second = size;
+            return;
+        }
+    }
     images_.emplace_back(base, size);
 }
 
@@ -397,15 +473,42 @@ void VirtualMemoryManager::register_view(uint64_t base, size_t size, const std::
     views_.push_back(MappedView{base, size, nt_path, dev, ino, has_file_id});
 }
 
-void VirtualMemoryManager::unregister_view(uint64_t base) {
+NTSTATUS VirtualMemoryManager::unregister_view(uint64_t base) {
+    if (base == 0) return STATUS_INVALID_PARAMETER;
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& v : views_) {
-        if (base >= v.base && base < v.base + v.size) PendingUserWrite::revoke(v.base, v.size);
+
+    uint64_t map_base = 0;
+    size_t map_size = 0;
+    for (const auto& view : views_) {
+        if (base >= view.base && base < view.base + view.size) {
+            map_base = view.base;
+            map_size = view.size;
+            break;
+        }
     }
+    if (!map_base) {
+        for (const auto& image : images_) {
+            if (base >= image.first && base < image.first + image.second) {
+                map_base = image.first;
+                map_size = image.second;
+                break;
+            }
+        }
+    }
+    if (!map_base) return STATUS_NOT_MAPPED_VIEW;
+
+    auto guard = PendingUserWrite::revoke(map_base, map_size);
+    if (!unmap_win_va_range(map_base, map_size)) return STATUS_UNSUCCESSFUL;
+
+    const uint64_t map_end = map_base + map_size;
+    const auto overlaps = [&](uint64_t range_base, size_t range_size) {
+        return range_base < map_end && map_base < range_base + range_size;
+    };
     views_.erase(std::remove_if(views_.begin(), views_.end(),
-        [&](const MappedView& v) { return base >= v.base && base < v.base + v.size; }), views_.end());
+        [&](const MappedView& view) { return overlaps(view.base, view.size); }), views_.end());
     images_.erase(std::remove_if(images_.begin(), images_.end(),
-        [&](const auto& img) { return base >= img.first && base < img.first + img.second; }), images_.end());
+        [&](const auto& image) { return overlaps(image.first, image.second); }), images_.end());
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS VirtualMemoryManager::flush_view(uint64_t& base, size_t& size) {
