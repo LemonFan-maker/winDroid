@@ -14,6 +14,8 @@ typedef struct {
 
 _Static_assert(sizeof(Draw) == 96, "ARM64 draw stream");
 
+#define OBJ_PEN 1u
+#define OBJ_BRUSH 2u
 #define IMPORT __declspec(dllimport)
 IMPORT __declspec(noreturn) void ExitProcess(U);
 IMPORT H CreateDIBSection(H, const U*, U, volatile U**, H, U);
@@ -27,6 +29,7 @@ IMPORT U NtClose(H);
 IMPORT H CreateSessionMappedDIBSection(H, const U*, U, H, U);
 IMPORT U GetObjectType(H);
 IMPORT H SelectObject(H, H);
+IMPORT H GetCurrentObject(H, U);
 IMPORT H CreateRectRgn(int, int, int, int);
 IMPORT int SelectClipRgn(H, H);
 IMPORT int SetViewportOrgEx(H, int, int, void*);
@@ -37,7 +40,6 @@ IMPORT H NtGdiCreateDIBSection(H, H, U, const U*, U, U, U, H, volatile U**);
 IMPORT U NtGdiDrawStream(H, U, const Draw*);
 IMPORT int NtGdiTransformPoints(H, const int*, int*, int, int);
 IMPORT int NtGdiPolyPatBlt(H, U, const void*, U, U);
-IMPORT H NtGdiSelectPen(H, H);
 IMPORT unsigned long long NtGdiPolyPolyDraw(H, const int*, const U*, U, int);
 IMPORT H CreatePen(int, int, U);
 IMPORT H GetStockObject(int);
@@ -310,35 +312,41 @@ void Entry(void) {
     if (NtGdiDrawStream(dc, sizeof(draw), &draw) != 1 || !GdiFlush()) ExitProcess(48);
     if (out[8] != 0x00ffffffu || out[14] != 0x80402010u || out[15] != 0xff123456u) ExitProcess(49);
 
-    int line_pts[4] = {0, 1, 4, 1};
-    U line_cnt = 2;
+    int line_pts[6] = {0, 1, 4, 1, 0, 1};
+    U line_cnt = 3;
     H pen = CreatePen(0, 1, 0x00332211u);
     U lp[4] = {0};
     if (!pen || GetObjectW(pen, sizeof(lp), lp) != sizeof(lp)
         || lp[0] != 0 || lp[1] != 1 || lp[3] != 0x00332211u) ExitProcess(50);
-    H old_pen = NtGdiSelectPen(dc, pen);
-    if (!old_pen) ExitProcess(50);
-    if (!NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 1, 2) || !GdiFlush()) ExitProcess(51);
+    H old_pen = SelectObject(dc, pen);
+    if (!old_pen || GetCurrentObject(dc, OBJ_PEN) != pen) ExitProcess(50);
+    if (!NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 1, 2) || !GdiFlush()
+        || GetCurrentObject(dc, OBJ_PEN) != pen) ExitProcess(51);
     if (out[6] != 0x00112233u || out[8] != 0x00112233u || out[10] != 0x00112233u) ExitProcess(52);
     if (out[11] != 0x00ffffffu) ExitProcess(53);
 
     int poly_pts[8] = {1, 1, 4, 1, 4, 4, 1, 4};
     U poly_cnt = 4;
     H null_pen = CreatePen(5, 1, 0x000000ffu);
-    H old_br = SelectObject(dc, GetStockObject(4));
-    if (!null_pen || GetObjectW(null_pen, sizeof(lp), lp) != sizeof(lp) || lp[0] != 5)
-        ExitProcess(54);
-    NtGdiSelectPen(dc, null_pen);
+    H black_brush = GetStockObject(4);
+    H old_br = SelectObject(dc, black_brush);
+    if (!null_pen || GetObjectW(null_pen, sizeof(lp), lp) != sizeof(lp) || lp[0] != 5
+        || !old_br || GetCurrentObject(dc, OBJ_BRUSH) != black_brush) ExitProcess(54);
+    if (SelectObject(dc, null_pen) != pen || GetCurrentObject(dc, OBJ_PEN) != null_pen)
+        ExitProcess(61);
     reset(0x00ffffffu);
-    if (!NtGdiPolyPolyDraw(dc, poly_pts, &poly_cnt, 1, 1) || !GdiFlush()) ExitProcess(55);
+    if (!NtGdiPolyPolyDraw(dc, poly_pts, &poly_cnt, 1, 1) || !GdiFlush()
+        || GetCurrentObject(dc, OBJ_PEN) != null_pen) ExitProcess(55);
     if (out[7] != 0x00000000u || out[14] != 0x00000000u || out[10] != 0x00ffffffu) ExitProcess(56);
     if (NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 1, 3)) ExitProcess(57);
     if (NtGdiPolyPolyDraw(dc, line_pts, 0, 1, 2)) ExitProcess(58);
     if (NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 0, 2)) ExitProcess(59);
     U bad_cnt = 1;
     if (NtGdiPolyPolyDraw(dc, line_pts, &bad_cnt, 1, 2)) ExitProcess(60);
-    SelectObject(dc, old_br);
-    NtGdiSelectPen(dc, old_pen);
+    if (SelectObject(dc, old_br) != black_brush || GetCurrentObject(dc, OBJ_BRUSH) != old_br)
+        ExitProcess(62);
+    if (SelectObject(dc, old_pen) != null_pen || GetCurrentObject(dc, OBJ_PEN) != old_pen)
+        ExitProcess(63);
     DeleteObject(null_pen);
     DeleteObject(pen);
 

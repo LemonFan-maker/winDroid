@@ -14,8 +14,23 @@ __declspec(dllimport) int32_t DeleteObject(H object);
 __declspec(dllimport) int32_t DeleteDC(H dc);
 __declspec(dllimport) H NtGdiSelectPen(H dc, H pen);
 
+typedef struct {
+    int32_t style;
+    struct { int32_t x, y; } width;
+    U color;
+} LogPen;
+_Static_assert(sizeof(LogPen) == 16, "LOGPEN size");
+
+__declspec(dllimport) H CreateDIBSection(H dc, const U *bmi, U usage, volatile U **bits,
+    H section, U offset);
+__declspec(dllimport) int32_t GetObjectW(H object, int32_t size, void *buffer);
+__declspec(dllimport) int32_t GdiFlush(void);
+__declspec(dllimport) unsigned long long NtGdiPolyPolyDraw(H dc, const int32_t *points,
+    const U *counts, U polygons, int32_t function);
+
 #define OBJ_PEN 1u
 #define OBJ_BRUSH 2u
+#define OBJ_BITMAP 7u
 #define PS_SOLID 0
 #define PS_NULL 5
 #define CLR_INVALID 0xffffffffu
@@ -214,6 +229,71 @@ static void native_selection(H dc, H pen) {
     }
 }
 
+static void draw_pixels(H dc, H solid, H invisible, H dc_pen) {
+    U bmi[10] = {40, 8, (U)-6, 0x200001, 0, 0, 0, 0, 0, 0};
+    volatile U *bits = 0;
+    H dib = CreateDIBSection(dc, bmi, 0, &bits, 0, 0);
+    report(dib != 0 && bits != 0, "CreateDIBSection pen target", "creates 8x6 DIB");
+    if (!dib || !bits)
+        return;
+    H old_bitmap = SelectObject(dc, dib);
+    report(old_bitmap != 0 && GetCurrentObject(dc, OBJ_BITMAP) == dib,
+        "SelectObject pen target", "selects DIB and reports selected state");
+    if (!old_bitmap || GetCurrentObject(dc, OBJ_BITMAP) != dib) {
+        if (old_bitmap)
+            SelectObject(dc, old_bitmap);
+        DeleteObject(dib);
+        return;
+    }
+    H original_pen = GetCurrentObject(dc, OBJ_PEN);
+    H expected_pen = original_pen;
+    U original_color = SetDCPenColor(dc, 0x0000ff00u);
+    report(original_color != CLR_INVALID, "SetDCPenColor pixels", "sets DC_PEN green");
+    struct {
+        H pen;
+        U color;
+        U background;
+        U visible;
+        const char *name;
+    } cases[] = {
+        {solid, 0x00112233u, 0x00ffffffu, 1, "PS_SOLID pixels"},
+        {invisible, 0, 0x00ffffffu, 0, "PS_NULL pixels"},
+        {dc_pen, 0x0000ff00u, 0x00ffffffu, 1, "DC_PEN pixels"},
+        {GetStockObject(6), 0x00ffffffu, 0x00303030u, 1, "WHITE_PEN pixels"},
+        {GetStockObject(7), 0, 0x00ffffffu, 1, "BLACK_PEN pixels"},
+        {GetStockObject(8), 0, 0x00ffffffu, 0, "NULL_PEN pixels"}
+    };
+    int32_t points[] = {1, 1, 5, 1, 5, 4, 1, 4, 1, 1};
+    U count = 5;
+    for (U i = 0; i < COUNT(cases); ++i) {
+        H previous = SelectObject(dc, cases[i].pen);
+        U selected = previous == expected_pen && GetCurrentObject(dc, OBJ_PEN) == cases[i].pen;
+        report(selected, cases[i].name, "SelectObject returns previous pen and selects target");
+        for (U pixel = 0; pixel < 48; ++pixel)
+            bits[pixel] = cases[i].background;
+        U drawn = selected && NtGdiPolyPolyDraw(dc, points, &count, 1, 2) && GdiFlush();
+        U exact = 1;
+        for (U y = 0; y < 6; ++y) {
+            for (U x = 0; x < 8; ++x) {
+                U border = ((y == 1 || y == 4) && x >= 1 && x <= 5)
+                    || ((x == 1 || x == 5) && y >= 1 && y <= 4);
+                U expected = border && cases[i].visible ? cases[i].color : cases[i].background;
+                if ((bits[y * 8 + x] & 0x00ffffffu) != expected)
+                    exact = 0;
+            }
+        }
+        report(drawn && exact, cases[i].name, "outline and background pixels match");
+        expected_pen = cases[i].pen;
+    }
+    report(SelectObject(dc, original_pen) == expected_pen && GetCurrentObject(dc, OBJ_PEN) == original_pen,
+        "Restore pixel pen", "restores previous pen selection");
+    report(SetDCPenColor(dc, original_color) == 0x0000ff00u,
+        "Restore DC pen color", "restores previous DC_PEN color");
+    report(SelectObject(dc, old_bitmap) == dib && GetCurrentObject(dc, OBJ_BITMAP) == old_bitmap,
+        "Restore pen target", "restores previous bitmap selection");
+    report(DeleteObject(dib) != 0, "DeleteObject pen target", "releases DIB");
+}
+
 void Entry(void) {
     static const uint16_t modules[][14] = {
         L"gdi32.dll", L"gdi32full.dll", L"win32u.dll"
@@ -242,8 +322,18 @@ void Entry(void) {
     report(native_dc != 0, "CreateCompatibleDC native probe", "creates memory DC");
 
     H solid = CreatePen(PS_SOLID, 1, 0x00332211u);
-    H invisible = CreatePen(PS_NULL, 3, 0x00665544u);
+    H invisible = CreatePen(PS_NULL, 1, 0);
     H brush = CreateSolidBrush(0x00998877u);
+    LogPen solid_info = {0};
+    LogPen null_info = {0};
+    report(solid && GetObjectW(solid, sizeof(solid_info), &solid_info) == sizeof(solid_info)
+        && solid_info.style == PS_SOLID && solid_info.width.x == 1 && solid_info.width.y == 0
+        && solid_info.color == 0x00332211u, "GetObjectW PS_SOLID LOGPEN",
+        "returns LOGPEN style width and COLORREF fields");
+    report(invisible && GetObjectW(invisible, sizeof(null_info), &null_info) == sizeof(null_info)
+        && null_info.style == PS_NULL && null_info.width.x == 1 && null_info.width.y == 0
+        && null_info.color == 0, "GetObjectW PS_NULL LOGPEN",
+        "returns PS_NULL LOGPEN fields");
     object_type(solid, OBJ_PEN, "CreatePen PS_SOLID");
     object_type(invisible, OBJ_PEN, "CreatePen PS_NULL");
     object_type(brush, OBJ_BRUSH, "CreateSolidBrush");
@@ -268,6 +358,7 @@ void Entry(void) {
         round_trip(dc, solid, OBJ_PEN, "SelectObject CreatePen PS_SOLID");
         round_trip(dc, invisible, OBJ_PEN, "SelectObject CreatePen PS_NULL");
         dc_color(dc, dc_pen);
+        draw_pixels(dc, solid, invisible, dc_pen);
         round_trip(dc, brush, OBJ_BRUSH, "SelectObject CreateSolidBrush");
     } else {
         write_text("SKIP Win32 DC operations / CreateCompatibleDC failed\n");

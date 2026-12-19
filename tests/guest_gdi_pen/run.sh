@@ -22,8 +22,8 @@ printf '%s\n' 'LIBRARY kernel32.dll' EXPORTS LoadLibraryW >"$tmp/kernel32.def"
 printf '%s\n' 'LIBRARY gdi32.dll' EXPORTS \
   CreateCompatibleDC CreatePen CreateSolidBrush GetStockObject GetObjectType \
   GetCurrentObject SelectObject SetDCPenColor GetDCPenColor DeleteObject \
-  DeleteDC >"$tmp/gdi32.def"
-printf '%s\n' 'LIBRARY win32u.dll' EXPORTS NtGdiSelectPen >"$tmp/win32u.def"
+  DeleteDC CreateDIBSection GetObjectW GdiFlush >"$tmp/gdi32.def"
+printf '%s\n' 'LIBRARY win32u.dll' EXPORTS NtGdiSelectPen NtGdiPolyPolyDraw >"$tmp/win32u.def"
 for library in ntdll kernel32 gdi32 win32u; do
   llvm-dlltool -m arm64 -d "$tmp/$library.def" -l "$tmp/$library.lib"
 done

@@ -26,11 +26,11 @@ lib ntdll NtCreateSection NtClose
 lib kernel32 ExitProcess
 lib user32 CopyImage
 lib gdi32 CreateCompatibleBitmap GetObjectW GdiAlphaBlend \
-    CreateDIBSection CreateCompatibleDC SelectObject SelectClipRgn \
+    CreateDIBSection CreateCompatibleDC SelectObject GetCurrentObject SelectClipRgn \
     CreateRectRgn GdiFlush DeleteObject DeleteDC CreateSessionMappedDIBSection \
     GetObjectType SetViewportOrgEx GetStockObject CreatePen
 lib win32u NtGdiDrawStream NtGdiCreateDIBSection NtGdiTransformPoints NtGdiPolyPatBlt \
-    NtGdiSelectPen NtGdiPolyPolyDraw
+    NtGdiPolyPolyDraw
 clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
     -Wall -Wextra -Werror -O2 -c tests/guest_draw_stream/guest.c -o "$tmp/guest.obj"
 lld-link /entry:Entry /subsystem:console /machine:arm64 /nodefaultlib \
