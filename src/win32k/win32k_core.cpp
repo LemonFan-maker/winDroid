@@ -39,7 +39,11 @@ struct RgnAttr {
 static_assert(sizeof(RgnAttr) == 24);
 
 constexpr uint32_t rgn_dirty = 0x20;
-constexpr size_t rgn_pool = 0x200000;
+constexpr uint64_t dc_attr_stride = 0x400ULL;
+constexpr size_t dc_attr_slots = 4096;
+constexpr size_t dc_pool = 0x190000;
+constexpr size_t paint_pool = dc_pool + dc_attr_slots * dc_attr_stride;
+constexpr size_t rgn_pool = paint_pool + 128 * dc_attr_stride;
 constexpr size_t rgn_stride = 32;
 
 inline void blend_px(uint32_t* fb, int fw, int fh, int x, int y, uint32_t argb) {
@@ -1875,6 +1879,10 @@ uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
         slot = next_gdi_slot_++;
         handle = ((spec.type & 0x7Fu) << 16) | (1u << 24) | slot;
     }
+    if (spec.type == 1 && !spec.paint_tid && gdi_shared_table_addr_ != 0 &&
+        free_dc_attr_slots_.empty() && next_dc_attr_slot_ >= dc_attr_slots) {
+        return 0;
+    }
     GdiObject obj = spec;
     obj.handle = handle;
     if (spec.type == 5) bitmaps_[handle] = std::make_shared<GdiObject>(std::move(obj));
@@ -1890,11 +1898,21 @@ uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
         // pens share kernel BRUSH_TYPE (0x10) in GDI_TABLE_ENTRY.Type
         ent[0x0E] = (spec.type == 0x30 || spec.type == 0x50) ? 0x10u : static_cast<uint8_t>(spec.type);
         if (spec.type == 1) {
-            // Separate from live GetDC attributes
-            uint64_t offset = spec.paint_tid ? 0x1E0000ULL + (slot - first_paint) * 0x400ULL :
-                0x190000ULL + (slot & 0xFFu) * 0x400ULL;
+            uint64_t offset = 0;
+            if (spec.paint_tid) {
+                offset = paint_pool + (slot - first_paint) * dc_attr_stride;
+            } else {
+                uint32_t dc_slot = 0;
+                if (!free_dc_attr_slots_.empty()) {
+                    dc_slot = free_dc_attr_slots_.back();
+                    free_dc_attr_slots_.pop_back();
+                } else {
+                    dc_slot = next_dc_attr_slot_++;
+                }
+                offset = dc_pool + static_cast<uint64_t>(dc_slot) * dc_attr_stride;
+            }
             uint64_t dc_attr_va = gdi_shared_table_addr_ + offset;
-            std::memset(reinterpret_cast<void*>(dc_attr_va), 0, 0x400);
+            std::memset(reinterpret_cast<void*>(dc_attr_va), 0, dc_attr_stride);
             gdi_objects_[handle].dc_attr_va = dc_attr_va;
             gdi_objects_[handle].sync_to_dc_attr();
             gdi_objects_[handle].sync_visible_bounds();
@@ -1909,6 +1927,27 @@ uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
         }
     }
     return handle;
+}
+
+bool Win32kState::delete_dc(uint64_t hdc) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = gdi_objects_.find(hdc);
+    if (it == gdi_objects_.end()) return false;
+    const auto& dc = it->second;
+    if (dc.type != 1 || dc.paint_tid) return false;
+    if (gdi_shared_table_addr_) {
+        auto entry = gdi_shared_table_addr_ + (hdc & 0xFFFFu) * 24;
+        std::memset(reinterpret_cast<void*>(entry), 0, 24);
+        if (dc.dc_attr_va >= gdi_shared_table_addr_ + dc_pool &&
+            dc.dc_attr_va < gdi_shared_table_addr_ + paint_pool) {
+            std::memset(reinterpret_cast<void*>(dc.dc_attr_va), 0, dc_attr_stride);
+            uint32_t dc_slot = static_cast<uint32_t>(
+                (dc.dc_attr_va - (gdi_shared_table_addr_ + dc_pool)) / dc_attr_stride);
+            free_dc_attr_slots_.push_back(dc_slot);
+        }
+    }
+    gdi_objects_.erase(it);
+    return true;
 }
 
 bool Win32kState::release_paint_dc(uint64_t hwnd, uint64_t hdc, uint32_t tid, bool internal) {

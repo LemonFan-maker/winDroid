@@ -143,6 +143,43 @@ static void test_dib_sizes(H dc, H target) {
     SetTextColor(dc, prev_fg);
     SetBkMode(dc, prev_mode);
     DeleteObject(font);
+    H live[300];
+    for (U i = 0; i < 300; ++i) {
+        live[i] = CreateCompatibleDC(dc);
+        if (!live[i]) ExitProcess(82);
+        SetTextColor(live[i], 0x00010203u + i);
+        SetBkMode(live[i], (i & 1u) ? 1 : 2);
+    }
+    for (U i = 0; i < 300; ++i) {
+        if (GetTextColor(live[i]) != 0x00010203u + i
+            || GetBkMode(live[i]) != ((i & 1u) ? 1 : 2)) ExitProcess(83);
+    }
+    for (U i = 0; i < 300; ++i) {
+        if (!DeleteDC(live[i]) || GetObjectType(live[i])) ExitProcess(84);
+    }
+    U a_bmi[10] = {40, 2, (U)-1, 0x200001};
+    volatile U* sbits = 0;
+    volatile U* dbits2 = 0;
+    H sb = CreateDIBSection(dc, a_bmi, 0, &sbits, 0, 0);
+    H db = CreateDIBSection(dc, a_bmi, 0, &dbits2, 0, 0);
+    H sdc = CreateCompatibleDC(dc);
+    H ddc = CreateCompatibleDC(dc);
+    if (!sb || !db || !sbits || !dbits2 || !sdc || !ddc) ExitProcess(85);
+    H os = SelectObject(sdc, sb);
+    H od = SelectObject(ddc, db);
+    sbits[0] = 0x00000000u;
+    sbits[1] = 0x00112233u;
+    dbits2[0] = 0xffff0000u;
+    dbits2[1] = 0xff00ff00u;
+    if (!GdiAlphaBlend(ddc, 0, 0, 2, 1, sdc, 0, 0, 2, 1, 0x01ff0000u) || !GdiFlush())
+        ExitProcess(86);
+    if (dbits2[0] != 0xffff0000u || dbits2[1] != 0xff00ff00u) ExitProcess(87);
+    SelectObject(sdc, os);
+    SelectObject(ddc, od);
+    DeleteObject(sb);
+    DeleteObject(db);
+    DeleteDC(sdc);
+    DeleteDC(ddc);
 }
 
 static void test_compatible(H dc, H target, Draw draw) {

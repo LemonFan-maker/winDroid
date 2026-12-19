@@ -120,7 +120,10 @@ NTSTATUS sys_NtGdiCreateCompatibleDC(TrapFrame& tf) {
 
 NTSTATUS sys_NtGdiDeleteObjectApp(TrapFrame& tf) {
     auto h = arg_at(tf, 0);
-    if (((h >> 16) & 0x7f) == 1) flush_dc_batch(tf, h);
+    if (((h >> 16) & 0x7f) == 1) {
+        flush_dc_batch(tf, h);
+        return Win32kState::instance().delete_dc(h);
+    }
     if (((h >> 16) & 0x7f) == 4) return Win32kState::instance().retire_region(h);
     if (((h >> 16) & 0x7f) == 5) return Win32kState::instance().delete_bitmap(h);
     return 1;
@@ -821,17 +824,17 @@ NTSTATUS sys_NtGdiAlphaBlend(TrapFrame& tf) {
     int sw = static_cast<int>(arg_at(tf, 8));
     int sh = static_cast<int>(arg_at(tf, 9));
     uint32_t bf = static_cast<uint32_t>(arg_at(tf, 10));
+    uint32_t sca = (bf >> 16) & 0xFFu;
+    bool src_alpha = ((bf >> 24) & 0x01u) != 0;
 
     SurfaceTarget dst{}, src{};
-    if (!resolve_dc_surface(dc_dst, dst) || !resolve_dc_surface(dc_src, src)) return 1;
+    if (!resolve_dc_surface(dc_dst, dst) || !resolve_dc_surface(dc_src, src, src_alpha)) return 1;
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return 1;
     dx += dc_dst->vp_org_x - dc_dst->win_org_x;
     dy += dc_dst->vp_org_y - dc_dst->win_org_y;
     sx += dc_src->vp_org_x - dc_src->win_org_x;
     sy += dc_src->vp_org_y - dc_src->win_org_y;
 
-    uint32_t sca = (bf >> 16) & 0xFFu;
-    bool src_alpha = ((bf >> 24) & 0x01u) != 0;
     if (sca == 0) return 1;
     const bool dib_alpha = dst.bmp && dst.bmp->dib_bits_va && dst.bmp->dib_bpp == 32;
 

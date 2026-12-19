@@ -2062,7 +2062,7 @@ NTSTATUS sys_NtUserReleaseDC(TrapFrame& tf) {
     auto* dc = state.get_gdi_object(hdc);
     if (!dc || dc->type != 1) return 0;
     flush_dc_batch(tf, hdc);
-    if (!dc->paint_tid) return 1;
+    if (!dc->paint_tid) return state.delete_dc(hdc);
     return !dc->hwnd && state.release_paint_dc(0, hdc, current_guest_tid(tf), false);
 }
 

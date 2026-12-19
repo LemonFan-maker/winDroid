@@ -378,6 +378,7 @@ public:
     uint64_t quit_code() const { return quit_code_; }
 
     uint64_t create_gdi_object(const GdiObject& spec);
+    bool delete_dc(uint64_t hdc);
     bool release_paint_dc(uint64_t hwnd, uint64_t hdc, uint32_t tid, bool internal);
     void discard_paint_dcs(uint32_t tid, uint64_t hwnd = 0);
     uint64_t window_from_dc(uint64_t hdc);
@@ -443,6 +444,8 @@ private:
 
     uint32_t next_hwnd_slot_ = primary_monitor_slot + 1;
     uint32_t next_gdi_slot_ = 0x100;
+    uint32_t next_dc_attr_slot_ = 0;
+    std::vector<uint32_t> free_dc_attr_slots_;
     std::array<uint32_t, 128> paint_handles_{};
     uint16_t next_class_atom_ = 0xC200;
     uint64_t next_clip_mem_handle_ = 0xC1B00001ULL;
