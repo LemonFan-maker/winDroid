@@ -331,8 +331,12 @@ NTSTATUS sys_NtQuerySystemInformationEx(TrapFrame& tf) {
 
     if (info_cls == 0xD2) {
         if (!in_b || in_len < 8 || !out_b || out_len < 24) {
-            if (ret_len) *ret_len = 24;
+            if (ret_len && writable_user_buffer(ret_len, sizeof(*ret_len))) *ret_len = 24;
             return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        if (!readable_user_buffer(in_b, 8) || !writable_user_buffer(out_b, 24) ||
+            (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len)))) {
+            return STATUS_ACCESS_VIOLATION;
         }
         uint32_t feature_id = 0;
         std::memcpy(&feature_id, in_b + 4, 4);
