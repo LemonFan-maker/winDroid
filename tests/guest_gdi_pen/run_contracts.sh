@@ -3,10 +3,10 @@ set -euo pipefail
 
 mode=${1:-all}
 case "$mode" in
-  wide-pen|open-polyline) modes=("$mode") ;;
-  all) modes=(wide-pen open-polyline) ;;
+  wide-pen|logpen-buffer|open-polyline) modes=("$mode") ;;
+  all) modes=(wide-pen logpen-buffer open-polyline) ;;
   *)
-    printf 'Usage: %s [wide-pen|open-polyline|all] [kernel] [Windows root]\n' "$0" >&2
+    printf 'Usage: %s [wide-pen|logpen-buffer|open-polyline|all] [kernel] [Windows root]\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -37,6 +37,10 @@ for contract in "${modes[@]}"; do
   case "$contract" in
     wide-pen)
       define=CONTRACT_WIDE_PEN
+      gdi_exports+=(GetObjectW)
+      ;;
+    logpen-buffer)
+      define=CONTRACT_LOGPEN_BUFFER
       gdi_exports+=(GetObjectW)
       ;;
     open-polyline)

@@ -21,8 +21,12 @@ typedef struct {
 #define PS_NULL 5
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
+#if defined(CONTRACT_WIDE_PEN) || defined(CONTRACT_LOGPEN_BUFFER)
 #if defined(CONTRACT_WIDE_PEN)
 #define CONTRACT_NAME "wide-pen"
+#else
+#define CONTRACT_NAME "logpen-buffer"
+#endif
 __declspec(dllimport) int32_t GetObjectW(H object, int32_t size, void *buffer);
 
 typedef struct {
@@ -48,7 +52,7 @@ __declspec(dllimport) unsigned long long NtGdiPolyPolyDraw(H dc, const Point *po
 #define HEIGHT 10u
 _Static_assert(sizeof(Point) == 8, "ARM64 POINT size");
 #else
-#error Select CONTRACT_WIDE_PEN or CONTRACT_OPEN_POLYLINE
+#error Select CONTRACT_WIDE_PEN, CONTRACT_LOGPEN_BUFFER or CONTRACT_OPEN_POLYLINE
 #endif
 
 static U failures;
@@ -133,6 +137,28 @@ static void run_contract(void) {
         expect(cases[i].name, "DeleteObject", DeleteObject(pen) != 0, 1);
     }
     expect("wide-pen", "DeleteDC", DeleteDC(dc) != 0, 1);
+}
+#elif defined(CONTRACT_LOGPEN_BUFFER)
+static void run_contract(void) {
+    const U color = 0x003d81b7u;
+    const H sentinel = 0x6a59c37ed428b10full;
+    H pen = CreatePen(PS_SOLID, 1, color);
+    expect(CONTRACT_NAME, "CreatePen valid", pen != 0, 1);
+    if (!pen)
+        return;
+
+    struct {
+        LogPen info;
+        H tail;
+    } buffer = {{0xffffffffu, {-1, -1}, 0xffffffffu}, sentinel};
+    int32_t copied = GetObjectW(pen, sizeof(buffer), &buffer);
+    expect(CONTRACT_NAME, "GetObjectW bytes", (U)copied, 16);
+    expect(CONTRACT_NAME, "LOGPEN style", buffer.info.style, PS_SOLID);
+    expect(CONTRACT_NAME, "LOGPEN width.x", (U)buffer.info.width.x, 1);
+    expect(CONTRACT_NAME, "LOGPEN width.y", (U)buffer.info.width.y, 0);
+    expect(CONTRACT_NAME, "LOGPEN COLORREF", buffer.info.color, color);
+    expect(CONTRACT_NAME, "tail bytes", buffer.tail, sentinel);
+    expect(CONTRACT_NAME, "DeleteObject", DeleteObject(pen) != 0, 1);
 }
 #else
 static void write_uint(U number) {
