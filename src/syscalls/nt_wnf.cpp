@@ -22,6 +22,13 @@ struct State {
     std::vector<uint8_t> data;
 };
 
+struct NameMetadata {
+    ULONG maximum;
+    ULONG scope = 0;
+    bool has_type = false;
+    uint8_t type[16]{};
+};
+
 struct Delivery {
     uint64_t id;
     uint64_t name;
@@ -37,7 +44,7 @@ uint64_t last_id = 0;
 uint64_t next_order = 0;
 uint64_t next_temp_tag = 1;
 std::unordered_map<uint64_t, State> states;
-std::unordered_map<uint64_t, ULONG> created_names;
+std::unordered_map<uint64_t, NameMetadata> created_names;
 
 template<class T> T read(const void* p) {
     T value;
@@ -45,12 +52,13 @@ template<class T> T read(const void* p) {
     return value;
 }
 
-NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum) {
+NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum, bool* created = nullptr) {
     {
         std::lock_guard lock(wnf_mutex);
         auto it = created_names.find(name);
+        if (created) *created = it != created_names.end();
         if (it != created_names.end()) {
-            maximum = it->second;
+            maximum = it->second.maximum;
             return STATUS_SUCCESS;
         }
     }
@@ -98,6 +106,29 @@ NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum) {
     if (pos != end) return STATUS_NOT_SUPPORTED;
     maximum = read<ULONG>(sd + end);
     return (granted & desired) == desired ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
+// Called with wnf_mutex held, before touching state or query outputs.
+NTSTATUS data_contract(uint64_t name, bool created, const uint8_t* type, uint64_t scope) {
+    auto it = created_names.find(name);
+    if (created && it == created_names.end()) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (scope && (scope != NT_CURRENT_PROCESS || it == created_names.end() || it->second.scope != 3)) {
+        std::fprintf(stderr, "[WNF] unsupported ExplicitScope=0x%llx for state 0x%llx\n",
+            static_cast<unsigned long long>(scope), static_cast<unsigned long long>(name));
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!type) return STATUS_SUCCESS;
+    if (it == created_names.end() || !it->second.has_type) {
+        std::fprintf(stderr, "[WNF] unsupported TypeId without local type metadata for state 0x%llx\n",
+            static_cast<unsigned long long>(name));
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (std::memcmp(type, it->second.type, sizeof(it->second.type))) {
+        std::fprintf(stderr, "[WNF] unsupported TypeId mismatch for state 0x%llx\n",
+            static_cast<unsigned long long>(name));
+        return STATUS_NOT_SUPPORTED;
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtSetWnfProcessNotificationEvent(TrapFrame& tf) {
@@ -200,9 +231,15 @@ NTSTATUS sys_NtQueryWnfStateNameInformation(TrapFrame& tf) {
 NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
     uint64_t name;
     if (auto error = input_name(tf, name)) return error;
-    if (arg_at(tf, 1) || arg_at(tf, 2)) return STATUS_NOT_SUPPORTED;
+    const auto* type_id = reinterpret_cast<const void*>(arg_at(tf, 1));
+    uint8_t type[16];
+    if (type_id) {
+        if (!readable_user_buffer(type_id, sizeof(type))) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(type, type_id, sizeof(type));
+    }
     ULONG maximum;
-    if (auto error = public_access(name, 1, maximum)) return error;
+    bool created;
+    if (auto error = public_access(name, 1, maximum, &created)) return error;
     auto* stamp = reinterpret_cast<void*>(arg_at(tf, 3));
     auto* buffer = reinterpret_cast<void*>(arg_at(tf, 4));
     auto* count = reinterpret_cast<void*>(arg_at(tf, 5));
@@ -210,12 +247,15 @@ NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
         !writable_user_buffer(count, 4)) return STATUS_ACCESS_VIOLATION;
     // A readable well-known name exists before its first publication.
     std::lock_guard lock(wnf_mutex);
+    if (auto error = data_contract(name, created, type_id ? type : nullptr, arg_at(tf, 2)))
+        return error;
     auto it = states.find(name);
     const State* state = it == states.end() ? nullptr : &it->second;
     const ULONG size = state ? static_cast<ULONG>(state->data.size()) : 0;
     const ULONG change = state ? state->stamp : 0;
     if (read<ULONG>(count) < size) {
         std::memcpy(count, &size, sizeof(size));
+        std::memcpy(stamp, &change, sizeof(change));
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (size && !writable_user_buffer(buffer, size)) return STATUS_ACCESS_VIOLATION;
@@ -228,17 +268,29 @@ NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
 NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
     uint64_t name;
     if (auto error = input_name(tf, name)) return error;
-    if (arg_at(tf, 3) || arg_at(tf, 4) || static_cast<ULONG>(arg_at(tf, 6)))
-        return STATUS_NOT_SUPPORTED;
+    const auto* type_id = reinterpret_cast<const void*>(arg_at(tf, 3));
+    uint8_t type[16];
+    if (type_id) {
+        if (!readable_user_buffer(type_id, sizeof(type))) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(type, type_id, sizeof(type));
+    }
     ULONG maximum;
-    if (auto error = public_access(name, 3, maximum)) return error;
+    bool created;
+    if (auto error = public_access(name, 3, maximum, &created)) return error;
     const auto size = static_cast<ULONG>(arg_at(tf, 2));
     if (size > maximum || size > 4096) return STATUS_INVALID_PARAMETER;
     const auto* buffer = reinterpret_cast<const void*>(arg_at(tf, 1));
     if (size && !readable_user_buffer(buffer, size)) return STATUS_ACCESS_VIOLATION;
+    const auto matching_stamp = static_cast<ULONG>(arg_at(tf, 5));
+    const bool check_stamp = static_cast<ULONG>(arg_at(tf, 6)) != 0;
     std::shared_ptr<NtObject> event;
     {
         std::lock_guard lock(wnf_mutex);
+        if (auto error = data_contract(name, created, type_id ? type : nullptr, arg_at(tf, 4)))
+            return error;
+        auto it = states.find(name);
+        const auto current_stamp = it == states.end() ? 0 : it->second.stamp;
+        if (check_stamp && current_stamp != matching_stamp) return STATUS_UNSUCCESSFUL;
         auto& state = states[name];
         state.data.resize(size);
         if (size) std::memcpy(state.data.data(), buffer, size);
@@ -310,7 +362,10 @@ NTSTATUS sys_NtGetCompleteWnfStateSubscription(TrapFrame& tf) {
     const auto size = static_cast<ULONG>(state.data.size());
     if (capacity < sizeof(Delivery) + size) return STATUS_BUFFER_TOO_SMALL;
     if (!writable_user_buffer(output, sizeof(Delivery) + size)) return STATUS_ACCESS_VIOLATION;
-    const Delivery packet{state.id, selected->first, state.stamp, size, 1, {}, sizeof(Delivery)};
+    Delivery packet{state.id, selected->first, state.stamp, size, 1, {}, sizeof(Delivery)};
+    auto metadata = created_names.find(selected->first);
+    if (metadata != created_names.end())
+        std::memcpy(packet.type, metadata->second.type, sizeof(packet.type));
     std::memcpy(output, &packet, sizeof(packet));
     if (size) std::memcpy(output + sizeof(packet), state.data.data(), size);
     state.ready = 0;
@@ -333,6 +388,11 @@ NTSTATUS sys_NtCreateWnfStateName(TrapFrame& tf) {
     if (!max_size || max_size > 4096) return STATUS_INVALID_PARAMETER;
     if (!sd) return STATUS_INVALID_PARAMETER;
     if (!readable_user_buffer(sd, 20)) return STATUS_ACCESS_VIOLATION;
+    NameMetadata metadata{max_size, scope};
+    if (type_id) {
+        metadata.has_type = true;
+        std::memcpy(metadata.type, type_id, sizeof(metadata.type));
+    }
 
     constexpr uint64_t key = 0x41C64E6DA3BC0074ULL;
     uint64_t name = 0;
@@ -342,7 +402,7 @@ NTSTATUS sys_NtCreateWnfStateName(TrapFrame& tf) {
         const uint64_t decoded = 1ULL | (uint64_t{lifetime} << 4) |
             (uint64_t{scope} << 6) | (uint64_t{persist ? 1u : 0u} << 10) | (tag << 11);
         name = decoded ^ key;
-        created_names[name] = max_size;
+        created_names[name] = metadata;
     }
     std::memcpy(out, &name, sizeof(name));
     return STATUS_SUCCESS;
@@ -379,7 +439,7 @@ uint64_t create_kernel_temp_wnf_state() {
     const uint64_t tag = next_temp_tag++;
     const uint64_t decoded = 1ULL | (3ULL << 4) | (tag << 11);
     const uint64_t name = decoded ^ key;
-    created_names[name] = 4096;
+    created_names[name] = NameMetadata{4096};
     return name;
 }
 }
