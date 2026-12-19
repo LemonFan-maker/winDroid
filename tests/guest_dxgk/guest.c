@@ -95,13 +95,6 @@ struct QueryRegistryInfo {
     };
 };
 
-struct AdapterRegistryInfo {
-    uint16_t adapter_string[260];
-    uint16_t bios_string[260];
-    uint16_t dac_type[260];
-    uint16_t chip_type[260];
-};
-
 struct AdapterUniqueGuid {
     uint16_t text[40];
 };
@@ -164,7 +157,12 @@ enum {
     KMTUMDVERSION_DX12 = 3,
     KMTUMDVERSION_DX12_WSA32 = 4,
     KMTUMDVERSION_DX12_WSA64 = 5,
-    NUM_KMTUMDVERSIONS = 6
+    NUM_KMTUMDVERSIONS = 6,
+    D3DDDI_QUERYREGISTRY_SERVICEKEY = 0,
+    D3DDDI_QUERYREGISTRY_ADAPTERKEY = 1,
+    D3DDDI_QUERYREGISTRY_DRIVERSTOREPATH = 2,
+    D3DDDI_QUERYREGISTRY_DRIVERIMAGEPATH = 3,
+    D3DDDI_QUERYREGISTRY_MAX = 4
 };
 
 NT(NtDxgkEnumAdapters3, 0xffff, struct EnumAdapters3 *)
@@ -220,27 +218,68 @@ _Static_assert(offsetof(struct Wddm12Caps, value) == 8, "WDDM 1.2 caps bits offs
 _Static_assert(sizeof(struct UmdDriverVersion) == 8, "UMD version layout");
 _Static_assert(_Alignof(struct UmdDriverVersion) == 8, "UMD version alignment");
 _Static_assert(sizeof(struct QueryRegistryInfo) == 552, "registry query layout");
+_Static_assert(_Alignof(struct QueryRegistryInfo) == 8, "registry query alignment");
+_Static_assert(offsetof(struct QueryRegistryInfo, query_type) == 0,
+    "registry query type offset");
+_Static_assert(offsetof(struct QueryRegistryInfo, query_flags) == 4,
+    "registry query flags offset");
 _Static_assert(offsetof(struct QueryRegistryInfo, value_name) == 8,
     "registry value name offset");
+_Static_assert(offsetof(struct QueryRegistryInfo, value_type) == 528,
+    "registry value type offset");
 _Static_assert(offsetof(struct QueryRegistryInfo, physical_adapter_index) == 532,
     "registry adapter index offset");
+_Static_assert(offsetof(struct QueryRegistryInfo, output_value_size) == 536,
+    "registry output size offset");
+_Static_assert(offsetof(struct QueryRegistryInfo, status) == 540,
+    "registry status offset");
 _Static_assert(offsetof(struct QueryRegistryInfo, output_qword) == 544,
     "registry output offset");
-_Static_assert(sizeof(struct AdapterRegistryInfo) == 2080,
-    "adapter registry layout");
 _Static_assert(sizeof(struct AdapterUniqueGuid) == 80, "adapter unique GUID layout");
+_Static_assert(_Alignof(struct AdapterUniqueGuid) == 2,
+    "adapter unique GUID alignment");
+_Static_assert(offsetof(struct AdapterUniqueGuid, text) == 0,
+    "adapter unique GUID offset");
 _Static_assert(sizeof(struct NodePerfData) == 56, "node performance layout");
+_Static_assert(_Alignof(struct NodePerfData) == 8, "node performance alignment");
+_Static_assert(offsetof(struct NodePerfData, node_ordinal) == 0,
+    "node ordinal offset");
 _Static_assert(offsetof(struct NodePerfData, physical_adapter_index) == 4,
     "node physical adapter index offset");
 _Static_assert(offsetof(struct NodePerfData, frequency) == 8,
     "node frequency offset");
+_Static_assert(offsetof(struct NodePerfData, max_frequency) == 16,
+    "node maximum frequency offset");
+_Static_assert(offsetof(struct NodePerfData, max_frequency_oc) == 24,
+    "node overclock frequency offset");
+_Static_assert(offsetof(struct NodePerfData, voltage) == 32, "node voltage offset");
+_Static_assert(offsetof(struct NodePerfData, voltage_max) == 36,
+    "node maximum voltage offset");
+_Static_assert(offsetof(struct NodePerfData, voltage_max_oc) == 40,
+    "node overclock voltage offset");
 _Static_assert(offsetof(struct NodePerfData, max_transition_latency) == 48,
     "node transition latency offset");
 _Static_assert(sizeof(struct AdapterPerfData) == 64, "adapter performance layout");
+_Static_assert(_Alignof(struct AdapterPerfData) == 8,
+    "adapter performance alignment");
+_Static_assert(offsetof(struct AdapterPerfData, physical_adapter_index) == 0,
+    "adapter performance index offset");
 _Static_assert(offsetof(struct AdapterPerfData, memory_frequency) == 8,
     "adapter memory frequency offset");
+_Static_assert(offsetof(struct AdapterPerfData, max_memory_frequency) == 16,
+    "adapter maximum memory frequency offset");
+_Static_assert(offsetof(struct AdapterPerfData, max_memory_frequency_oc) == 24,
+    "adapter overclock memory frequency offset");
+_Static_assert(offsetof(struct AdapterPerfData, memory_bandwidth) == 32,
+    "adapter memory bandwidth offset");
+_Static_assert(offsetof(struct AdapterPerfData, pcie_bandwidth) == 40,
+    "adapter PCIe bandwidth offset");
 _Static_assert(offsetof(struct AdapterPerfData, fan_rpm) == 48,
     "adapter fan speed offset");
+_Static_assert(offsetof(struct AdapterPerfData, power) == 52,
+    "adapter power offset");
+_Static_assert(offsetof(struct AdapterPerfData, temperature) == 56,
+    "adapter temperature offset");
 _Static_assert(offsetof(struct AdapterPerfData, power_state_override) == 60,
     "adapter power state offset");
 
@@ -252,6 +291,20 @@ static int wide_eq_ascii(const uint16_t *wide, const char *ascii) {
         ++i;
     }
     return wide[i] == 0;
+}
+
+static void check_rejected_query(struct QueryAdapterInfo *query, U status,
+    const void *buffer, const void *expected, U size) {
+    const struct QueryAdapterInfo before = *query;
+    CHECK(NtGdiDdDDIQueryAdapterInfo(query) == status);
+    CHECK(query->adapter == before.adapter);
+    CHECK(query->type == before.type);
+    CHECK(query->data == before.data);
+    CHECK(query->data_size == before.data_size);
+    const uint8_t *actual_bytes = buffer;
+    const uint8_t *expected_bytes = expected;
+    for (U i = 0; i < size; ++i)
+        CHECK(actual_bytes[i] == expected_bytes[i]);
 }
 
 void Entry(void) {
@@ -515,46 +568,111 @@ void Entry(void) {
         {KMTQAITYPE_WDDM_1_2_CAPS, sizeof(struct Wddm12Caps)},
         {KMTQAITYPE_UMD_DRIVER_VERSION, sizeof(struct UmdDriverVersion)},
         {KMTQAITYPE_QUERYREGISTRY, sizeof(struct QueryRegistryInfo)},
-        {KMTQAITYPE_QUERYREGISTRY, sizeof(struct AdapterRegistryInfo)},
         {KMTQAITYPE_DRIVERVERSION_RENDER, sizeof(U)},
         {KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID, sizeof(struct AdapterUniqueGuid)},
         {KMTQAITYPE_NODEPERFDATA, sizeof(struct NodePerfData)},
         {KMTQAITYPE_ADAPTERPERFDATA, sizeof(struct AdapterPerfData)}
     };
-    uint64_t unsupported_buffer[262];
-    for (U i = 0; i < sizeof(unsupported_buffer) / sizeof(uint64_t); ++i)
+    uint64_t unsupported_buffer[(sizeof(struct QueryRegistryInfo) + 24) / 8];
+    uint64_t unsupported_before[sizeof(unsupported_buffer) / 8];
+    const U unsupported_buffer_size = sizeof(unsupported_buffer);
+    for (U i = 0; i < sizeof(unsupported_buffer) / 8; ++i) {
         unsupported_buffer[i] = UINT64_C(0xdeadbeefdeadbeef);
-    query.data = unsupported_buffer;
+        unsupported_before[i] = unsupported_buffer[i];
+    }
     for (U i = 0; i < sizeof(unsupported_queries) / sizeof(unsupported_queries[0]);
         ++i) {
-        query.type = unsupported_queries[i].type;
-        const U sizes[] = {0, unsupported_queries[i].size - 1,
-            unsupported_queries[i].size, unsupported_queries[i].size + 8};
-        for (U j = 0; j < sizeof(sizes) / sizeof(U); ++j) {
-            query.data_size = sizes[j];
-            CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc0000003u);
-            for (U k = 0; k < sizeof(unsupported_buffer) / sizeof(uint64_t); ++k)
-                CHECK(unsupported_buffer[k] == UINT64_C(0xdeadbeefdeadbeef));
+        const U size = unsupported_queries[i].size;
+        void *data = unsupported_buffer + 1;
+        const struct {
+            U adapter;
+            void *data;
+            U size;
+            U status;
+        } rejected_cases[] = {
+            {open.adapter, data, 0, 0xc0000003u},
+            {open.adapter, data, size - 1, 0xc0000003u},
+            {open.adapter, data, size, 0xc0000003u},
+            {open.adapter, data, size + 8, 0xc0000003u},
+            {0, data, size, 0xc0000008u},
+            {0xdead, data, size, 0xc0000008u},
+            {open.adapter, 0, size, 0xc000000du},
+            {open.adapter, (void *)(uintptr_t)1, size, 0xc0000003u},
+            {open.adapter, readonly_page, 0, 0xc0000003u},
+            {open.adapter, readonly_page, size - 1, 0xc0000003u},
+            {open.adapter, readonly_page, size, 0xc0000003u},
+            {open.adapter, readonly_page, size + 8, 0xc0000003u}
+        };
+        for (U j = 0; j < sizeof(rejected_cases) / sizeof(rejected_cases[0]); ++j) {
+            struct QueryAdapterInfo rejected = {rejected_cases[j].adapter,
+                unsupported_queries[i].type, rejected_cases[j].data,
+                rejected_cases[j].size};
+            check_rejected_query(&rejected, rejected_cases[j].status,
+                unsupported_buffer, unsupported_before, unsupported_buffer_size);
+            const uint8_t *readonly_bytes = readonly_page;
+            for (U k = 0; k < unsupported_buffer_size; ++k)
+                CHECK(readonly_bytes[k] == 0);
         }
     }
-    struct NodePerfData node_perf = {0};
-    struct AdapterPerfData adapter_perf = {0};
+
+    struct QueryRegistryInfo registry;
+    registry.query_flags = 0;
+    registry.value_name[0] = 'x';
+    registry.value_type = 0;
+    registry.physical_adapter_index = 0;
+    registry.output_value_size = 0xdeadbeefu;
+    registry.status = 0xdeadbeefu;
+    registry.output_qword = UINT64_C(0xdeadbeefdeadbeef);
+    uint8_t registry_before[sizeof(registry)];
+    const U registry_types[] = {D3DDDI_QUERYREGISTRY_SERVICEKEY,
+        D3DDDI_QUERYREGISTRY_ADAPTERKEY, D3DDDI_QUERYREGISTRY_DRIVERSTOREPATH,
+        D3DDDI_QUERYREGISTRY_DRIVERIMAGEPATH, D3DDDI_QUERYREGISTRY_MAX, UINT32_MAX};
     const U perf_indices[] = {0, 1, UINT32_MAX};
+    query.adapter = open.adapter;
+    query.type = KMTQAITYPE_QUERYREGISTRY;
+    query.data = &registry;
+    query.data_size = sizeof(registry);
+    for (U i = 0; i < sizeof(registry_types) / sizeof(U); ++i) {
+        registry.query_type = registry_types[i];
+        registry.value_type = registry.query_type <= D3DDDI_QUERYREGISTRY_ADAPTERKEY
+            ? 1 : 0;
+        for (U j = 0; j < sizeof(perf_indices) / sizeof(U); ++j) {
+            registry.physical_adapter_index = perf_indices[j];
+            for (U k = 0; k < sizeof(registry); ++k)
+                registry_before[k] = ((const uint8_t *)&registry)[k];
+            check_rejected_query(&query, 0xc0000003u, &registry, registry_before,
+                sizeof(registry));
+        }
+    }
+
+    struct NodePerfData node_perf;
+    struct AdapterPerfData adapter_perf;
+    uint8_t node_before[sizeof(node_perf)];
+    uint8_t adapter_before[sizeof(adapter_perf)];
+    for (U i = 0; i < sizeof(node_perf); ++i)
+        ((uint8_t *)&node_perf)[i] = 0xa5;
+    for (U i = 0; i < sizeof(adapter_perf); ++i)
+        ((uint8_t *)&adapter_perf)[i] = 0xa5;
     for (U i = 0; i < sizeof(perf_indices) / sizeof(U); ++i) {
-        node_perf.node_ordinal = perf_indices[i];
         node_perf.physical_adapter_index = perf_indices[i];
         query.type = KMTQAITYPE_NODEPERFDATA;
         query.data = &node_perf;
         query.data_size = sizeof(node_perf);
-        CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc0000003u);
-        CHECK(node_perf.node_ordinal == perf_indices[i]);
-        CHECK(node_perf.physical_adapter_index == perf_indices[i]);
+        for (U j = 0; j < sizeof(perf_indices) / sizeof(U); ++j) {
+            node_perf.node_ordinal = perf_indices[j];
+            for (U k = 0; k < sizeof(node_perf); ++k)
+                node_before[k] = ((const uint8_t *)&node_perf)[k];
+            check_rejected_query(&query, 0xc0000003u, &node_perf, node_before,
+                sizeof(node_perf));
+        }
         adapter_perf.physical_adapter_index = perf_indices[i];
         query.type = KMTQAITYPE_ADAPTERPERFDATA;
         query.data = &adapter_perf;
         query.data_size = sizeof(adapter_perf);
-        CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc0000003u);
-        CHECK(adapter_perf.physical_adapter_index == perf_indices[i]);
+        for (U k = 0; k < sizeof(adapter_perf); ++k)
+            adapter_before[k] = ((const uint8_t *)&adapter_perf)[k];
+        check_rejected_query(&query, 0xc0000003u, &adapter_perf, adapter_before,
+            sizeof(adapter_perf));
     }
     query.type = UINT32_MAX;
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc0000003u);

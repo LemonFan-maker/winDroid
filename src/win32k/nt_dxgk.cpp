@@ -225,19 +225,19 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         unsupported = "UMD driver version unavailable";
         break;
     case kQueryRegistry:
-        unsupported = "driver installation registry and paths unavailable";
+        unsupported = "driver installation keys, driver-store and KMD image paths unavailable";
         break;
     case kQueryDriverVersionRender:
-        unsupported = "render KMD WDDM version unavailable";
+        unsupported = "render KMD WDDM level unavailable";
         break;
     case kQueryAdapterUniqueGuid:
         unsupported = "persistent adapter GUID identity unavailable";
         break;
     case kQueryNodePerfData:
-        unsupported = "GPU engine performance telemetry unavailable";
+        unsupported = "per-node GPU frequency, voltage and transition telemetry unavailable";
         break;
     case kQueryAdapterPerfData:
-        unsupported = "GPU adapter performance telemetry unavailable";
+        unsupported = "GPU memory, PCIe, fan, power and temperature telemetry unavailable";
         break;
     default:
         unsupported = "query class unavailable";
