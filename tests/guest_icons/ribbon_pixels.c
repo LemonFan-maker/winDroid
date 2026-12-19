@@ -566,7 +566,9 @@ static void bitmap_paths(void) {
         bitmap_header(data, size, "selected_resource_header");
         int width = (int)dword(data + 4), height = (int)dword(data + 8);
         U32 colors = dword(data + 32);
-        U32 bits_offset = dword(data) + (colors ? colors : 1u << word(data + 14)) * 4;
+        U32 bpp = word(data + 14);
+        U32 pal_n = colors ? colors : (bpp <= 8 ? (1u << bpp) : 0u);
+        U32 bits_offset = dword(data) + pal_n * 4;
         context("resource_blob");
         put(",\"offset\":");
         number(offset);
