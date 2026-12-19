@@ -47,7 +47,46 @@ __declspec(dllimport) U NtGdiDeleteObjectApp(H);
 __declspec(dllimport) H CreateWindowExW(U, const uint16_t *, const uint16_t *, U,
     int32_t, int32_t, int32_t, int32_t, H, H, H, void *);
 __declspec(dllimport) U DestroyWindow(H);
+__declspec(dllimport) U ShowWindow(H, int32_t);
+__declspec(dllimport) U SetWindowPos(H, H, int32_t, int32_t, int32_t, int32_t, U);
+__declspec(dllimport) U GetClientRect(H, int32_t *);
+__declspec(dllimport) H GetParent(H);
+__declspec(dllimport) U IsChild(H, H);
+__declspec(dllimport) H SetParent(H, H);
+__declspec(dllimport) U RegisterClassExW(const void *);
+__declspec(dllimport) H DefWindowProcW(H, U, H, H);
+__declspec(dllimport) U GetLastError(void);
 __declspec(dllimport) H CreateMenu(void);
+
+static struct {
+    U parent_notify;
+    H notify_child;
+    U notify_wp;
+    U saw_show;
+    U saw_wp_changing;
+    U saw_wp_changed;
+    U wp_flags;
+    H target_child;
+} g_abi_ev;
+
+static H test_wndproc(H hwnd, U msg, H wp, H lp) {
+    if (msg == 0x0210u && (wp & 0xffffu) == 1u) {
+        g_abi_ev.parent_notify = 1;
+        g_abi_ev.notify_wp = (U)wp;
+        g_abi_ev.notify_child = lp;
+    } else if (hwnd == g_abi_ev.target_child) {
+        if (msg == 0x0018u && wp == 1) g_abi_ev.saw_show = 1;
+        if (msg == 0x0046u) g_abi_ev.saw_wp_changing = 1;
+        if (msg == 0x0047u && lp) {
+            uint32_t flags = 0;
+            const uint8_t *p = (const uint8_t *)lp + 32;
+            for (U i = 0; i < 4; ++i) flags |= (uint32_t)p[i] << (i * 8);
+            g_abi_ev.saw_wp_changed = 1;
+            g_abi_ev.wp_flags = flags;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
 __declspec(dllimport) U InsertMenuItemW(H, U, U, const void *);
 __declspec(dllimport) U GetMenuItemInfoW(H, U, U, void *);
 __declspec(dllimport) U DestroyMenu(H);
@@ -307,6 +346,50 @@ static void check_win32_handles_and_context(void) {
     CHECK(GetWindowRect(child, crc) == 1);
     CHECK(crc[0] == 110 && crc[1] == 104 && crc[2] == 150 && crc[3] == 134);
     CHECK(DestroyWindow(child) == 1 && DestroyWindow(top) == 1);
+
+    // WS_CHILD without parent must fail with ERROR_TLW_WITH_WSCHILD (1406)
+    CHECK(CreateWindowExW(0, L"Static", L"bad", 0x56000000u, 0, 0, 10, 10, 0, 0, 0, 0) == 0);
+    CHECK(GetLastError() == 1406u);
+
+    H ctop = CreateWindowExW(0, L"Static", L"ctop", 0x00c00000u, 10, 10, 200, 100, 0, 0, 0, 0);
+    H ch1 = CreateWindowExW(0, L"Static", L"c1", 0x40000000u, 0, 0, 20, 20, ctop, 0, 0, 0);
+    H ch2 = CreateWindowExW(0, L"Static", L"c2", 0x40000000u, 20, 0, 20, 20, ctop, 0, 0, 0);
+    H ch3 = CreateWindowExW(0, L"Static", L"c3", 0x40000000u, 40, 0, 20, 20, ctop, 0, 0, 0);
+    H cother = CreateWindowExW(0, L"Static", L"co", 0x00c00000u, 30, 30, 100, 80, 0, 0, 0, 0);
+    CHECK(ctop && ch1 && ch2 && ch3 && cother);
+    CHECK(GetParent(ch1) == ctop && IsChild(ctop, ch1) == 1);
+    CHECK(SetParent(ch2, cother) == ctop);
+    CHECK(GetParent(ch2) == cother && IsChild(cother, ch2) == 1 && IsChild(ctop, ch2) == 0);
+    CHECK(SetWindowPos(ch1, 0, 0, 0, 10, -16, 0x0016u) == 1);
+    int32_t clrc[4] = {0};
+    CHECK(GetClientRect(ch1, clrc) == 1 && clrc[2] == 10 && clrc[3] == 0);
+    CHECK(DestroyWindow(ch2) && DestroyWindow(cother));
+    CHECK(DestroyWindow(ch1) && DestroyWindow(ch3) && DestroyWindow(ctop));
+
+    struct {
+        U cbSize;
+        U style;
+        H (*lpfnWndProc)(H, U, H, H);
+        int32_t cbClsExtra;
+        int32_t cbWndExtra;
+        H hInstance;
+        H hIcon;
+        H hCursor;
+        H hbrBackground;
+        const uint16_t *lpszMenuName;
+        const uint16_t *lpszClassName;
+        H hIconSm;
+    } wc = {80, 0, test_wndproc, 0, 0, 0, 0, 0, 0, 0, L"WdAbiCheck", 0};
+    CHECK(RegisterClassExW(&wc) != 0);
+    H pwin = CreateWindowExW(0, L"WdAbiCheck", L"p", 0x00c00000u, 0, 0, 120, 80, 0, 0, 0, 0);
+    H cwin = CreateWindowExW(0, L"WdAbiCheck", L"c", 0x40000000u, 0, 0, 40, 20, pwin, (H)0x3e9u, 0, 0);
+    CHECK(pwin && cwin);
+    CHECK(g_abi_ev.parent_notify == 1 && g_abi_ev.notify_child == cwin && g_abi_ev.notify_wp == 0x03e90001u);
+    g_abi_ev.target_child = cwin;
+    CHECK(ShowWindow(cwin, 5) == 0);
+    CHECK(g_abi_ev.saw_show == 1 && g_abi_ev.saw_wp_changing == 1 && g_abi_ev.saw_wp_changed == 1);
+    CHECK((g_abi_ev.wp_flags & 0x0040u) != 0);
+    CHECK(DestroyWindow(cwin) && DestroyWindow(pwin));
 
     _Alignas(16) uint8_t ctx[0x390];
     for (U i = 0; i < sizeof(ctx); ++i) ctx[i] = 0;

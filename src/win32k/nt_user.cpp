@@ -1463,6 +1463,9 @@ NTSTATUS sys_NtUserCreateWindowEx(TrapFrame& tf) {
             reinterpret_cast<const TEB*>(tf.x[18])->ClientId.UniqueThread);
     }
 
+    if ((spec.style & 0x40000000u) != 0 && (spec.style & 0x80000000u) == 0 && spec.parent == 0) {
+        return user_failure(tf, 1406, STATUS_INVALID_PARAMETER); // ERROR_TLW_WITH_WSCHILD
+    }
     uint64_t hwnd = Win32kState::instance().create_window(spec, pti);
     auto* created = Win32kState::instance().get_window(hwnd);
     if (created && created->wnd_struct) {
@@ -1562,6 +1565,19 @@ NTSTATUS sys_NtUserCreateWindowEx(TrapFrame& tf) {
                 if (w_vis->visible && !w_vis->initial_paint_queued) {
                     w_vis->initial_paint_queued = true;
                     Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
+                }
+            }
+            if ((spec.style & 0x40000000u) != 0 && (spec.ex_style & 0x00000004u) == 0 && spec.parent != 0) {
+                uint64_t notify_p = spec.parent;
+                for (int d = 0; d < 16 && notify_p != 0; ++d) {
+                    auto* pw = Win32kState::instance().get_window(notify_p);
+                    if (!pw) break;
+                    if (pw->wnd_proc > 0x10000ULL) {
+                        uint64_t wp = ((spec.menu_or_id & 0xFFFFULL) << 16) | 0x0001u;
+                        invoke_guest_wndproc(tf, pw->wnd_proc, notify_p, 0x0210u, wp, hwnd);
+                    }
+                    if ((pw->style & 0x40000000u) == 0 || (pw->ex_style & 0x00000004u) != 0) break;
+                    notify_p = pw->parent;
                 }
             }
         }
@@ -1714,6 +1730,17 @@ void Win32kState::apply_window_action(TrapFrame& tf, uint64_t hwnd, WindowAction
 }
 
 namespace {
+struct GuestWindowPos {
+    uint64_t hwnd;
+    uint64_t after;
+    int32_t x;
+    int32_t y;
+    int32_t cx;
+    int32_t cy;
+    uint32_t flags;
+    uint32_t pad;
+};
+
 NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     int32_t cmd = static_cast<int32_t>(arg_at(tf, 1));
@@ -1731,6 +1758,20 @@ NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
         invoke_guest_wndproc(tf, proc, hwnd, 0x0018u, win->visible ? 1 : 0, 0);
         win = Win32kState::instance().get_window(hwnd);
         if (!win) return prev ? 1 : 0;
+        GuestWindowPos wp{hwnd, 0, win->x, win->y, win->w, win->h,
+            static_cast<uint32_t>(0x0017u | (win->visible ? 0x0040u : 0x0080u)), 0};
+        proc = win->wnd_proc;
+        if (proc > 0x10000ULL) {
+            invoke_guest_wndproc(tf, proc, hwnd, 0x0046u, 0, reinterpret_cast<uint64_t>(&wp));
+            win = Win32kState::instance().get_window(hwnd);
+            if (!win) return prev ? 1 : 0;
+            proc = win->wnd_proc;
+            if (proc > 0x10000ULL) {
+                invoke_guest_wndproc(tf, proc, hwnd, 0x0047u, 0, reinterpret_cast<uint64_t>(&wp));
+                win = Win32kState::instance().get_window(hwnd);
+                if (!win) return prev ? 1 : 0;
+            }
+        }
     }
     if (win->visible && !win->parent) {
         auto& w32 = Win32kState::instance();
@@ -1765,17 +1806,6 @@ NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
     return prev ? 1 : 0;
 }
 
-struct GuestWindowPos {
-    uint64_t hwnd;
-    uint64_t after;
-    int32_t x;
-    int32_t y;
-    int32_t cx;
-    int32_t cy;
-    uint32_t flags;
-    uint32_t pad;
-};
-
 void apply_window_pos_change(TrapFrame& tf, uint64_t hwnd, uint64_t after,
     int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags, bool force_repaint) {
     auto* win = Win32kState::instance().get_window(hwnd);
@@ -1795,8 +1825,10 @@ void apply_window_pos_change(TrapFrame& tf, uint64_t hwnd, uint64_t after,
         win->y = wp.y;
     }
     if (!(wp.flags & 0x0001u)) {
-        size_changed = (win->w != wp.cx || win->h != wp.cy);
-        win->resize_client(wp.cx, wp.cy);
+        int32_t nw = std::max(0, wp.cx);
+        int32_t nh = std::max(0, wp.cy);
+        size_changed = (win->w != nw || win->h != nh);
+        win->resize_client(nw, nh);
     }
     bool vis_changed = false;
     if (wp.flags & 0x0040u) {

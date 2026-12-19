@@ -104,15 +104,17 @@ if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.
         NtUserGetClipboardSequenceNumber NtUserGetClipboardOwner \
         NtUserOpenClipboard NtUserCloseClipboard NtUserEmptyClipboard \
         NtGdiCreateRectRgn NtGdiDeleteObjectApp >"$tmp/w32_u.def"
-    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu CreateWindowExW DestroyWindow GetWindowRect >"$tmp/w32_usr.def"
+    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu CreateWindowExW DestroyWindow GetWindowRect ShowWindow SetWindowPos GetClientRect GetParent IsChild SetParent RegisterClassExW DefWindowProcW >"$tmp/w32_usr.def"
+    printf '%s\n' 'LIBRARY kernel32.dll' EXPORTS GetLastError >"$tmp/w32_k32.def"
     llvm-dlltool -m arm64 -d "$tmp/w32_nt.def" -l "$tmp/w32_nt.lib"
     llvm-dlltool -m arm64 -d "$tmp/w32_u.def" -l "$tmp/w32_u.lib"
     llvm-dlltool -m arm64 -d "$tmp/w32_usr.def" -l "$tmp/w32_usr.lib"
+    llvm-dlltool -m arm64 -d "$tmp/w32_k32.def" -l "$tmp/w32_k32.lib"
     clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
         -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Werror -O2 -DGUEST_DYNAMIC \
         -c "$src/win32_mvp.c" -o "$tmp/win32_mvp.obj"
     lld-link /subsystem:console /machine:arm64 /entry:Entry /nodefaultlib /fixed:no \
-        "$tmp/win32_mvp.obj" "$tmp/w32_nt.lib" "$tmp/w32_u.lib" "$tmp/w32_usr.lib" \
+        "$tmp/win32_mvp.obj" "$tmp/w32_nt.lib" "$tmp/w32_u.lib" "$tmp/w32_usr.lib" "$tmp/w32_k32.lib" \
         /out:"$tmp/win32_mvp.exe"
     timeout -k 1 20 "${runner[@]}" "$kernel" --root "$win" "$trap_mode" \
         --boot-ntdll "$tmp/win32_mvp.exe"
