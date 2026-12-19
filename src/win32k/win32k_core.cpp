@@ -1849,7 +1849,8 @@ uint64_t Win32kState::create_gdi_object(const GdiObject& spec) {
         uint16_t upper = static_cast<uint16_t>((handle >> 16) & 0xFFFFu);
         std::memcpy(ent + 0x08, &owner_pid, 4);
         std::memcpy(ent + 0x0C, &upper, 2);
-        ent[0x0E] = static_cast<uint8_t>(spec.type);
+        // pens share kernel BRUSH_TYPE (0x10) in GDI_TABLE_ENTRY.Type
+        ent[0x0E] = (spec.type == 0x30 || spec.type == 0x50) ? 0x10u : static_cast<uint8_t>(spec.type);
         if (spec.type == 1) {
             // Separate from live GetDC attributes
             uint64_t offset = spec.paint_tid ? 0x1E0000ULL + (slot - first_paint) * 0x400ULL :

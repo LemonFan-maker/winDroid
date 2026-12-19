@@ -1557,6 +1557,18 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
         }
         return 16;
     }
+    if (type == 0x30) {
+        if (!pv) return 16;
+        if (cb < 16 || !writable_user_buffer(pv, 16)) return 0;
+        std::memset(pv, 0, cb);
+        uint32_t style = (obj && (obj->color >> 24) == 0) ? 5u : 0u;
+        uint32_t width = 1u;
+        uint32_t cr = obj ? (((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu)) : 0u;
+        std::memcpy(pv + 0, &style, 4);
+        std::memcpy(pv + 4, &width, 4);
+        std::memcpy(pv + 12, &cr, 4);
+        return 16;
+    }
     return 0;
 }
 

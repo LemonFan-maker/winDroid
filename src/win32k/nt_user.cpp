@@ -1726,6 +1726,12 @@ NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
     if (win->wnd_struct) {
         std::memcpy(reinterpret_cast<uint8_t*>(win->wnd_struct) + 0x1C, &win->style, 4);
     }
+    if (prev != win->visible && win->wnd_proc > 0x10000ULL) {
+        uint64_t proc = win->wnd_proc;
+        invoke_guest_wndproc(tf, proc, hwnd, 0x0018u, win->visible ? 1 : 0, 0);
+        win = Win32kState::instance().get_window(hwnd);
+        if (!win) return prev ? 1 : 0;
+    }
     if (win->visible && !win->parent) {
         auto& w32 = Win32kState::instance();
         switch (cmd) {
