@@ -784,9 +784,10 @@ int FontEngine::measure_text_width(const std::string& utf8, int pixel_height) {
 }
 
 int FontEngine::measure_codepoint_advance(uint32_t codepoint, int pixel_height) {
+    const int render_height = std::clamp(pixel_height, 8, 96);
     if (is_invisible_control(codepoint) || codepoint == '\r' || codepoint == '\n') return 0;
-    if (codepoint == '\t') return get_glyph(' ', pixel_height).advance * 4;
-    return get_glyph(codepoint, pixel_height).advance;
+    if (codepoint == '\t') return get_glyph(' ', render_height).advance * 4;
+    return get_glyph(codepoint, render_height).advance;
 }
 
 int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
@@ -800,18 +801,18 @@ int FontEngine::draw_text_line(uint32_t* dst, int dst_w, int dst_h,
     if (!dst || utf8.empty()) return 0;
     if (!initialized_) init("");
 
-    int baseline_y = y_top + static_cast<int>(std::lround(pixel_height * 0.82f));
+    const int render_height = std::clamp(pixel_height, 8, 96);
+    int baseline_y = y_top + static_cast<int>(std::lround(render_height * 0.82f));
     int pen_x = x;
 
     for (uint32_t cp : utf8_to_codepoints(utf8)) {
         if (cp == '\r' || cp == '\n') continue;
         if (is_invisible_control(cp)) continue;
-        if (cp == '&') continue;
         if (cp == '\t') {
-            pen_x += get_glyph(' ', pixel_height).advance * 4;
+            pen_x += get_glyph(' ', render_height).advance * 4;
             continue;
         }
-        const auto& g = get_glyph(cp, pixel_height);
+        const auto& g = get_glyph(cp, render_height);
         for (int gy = 0; gy < g.height; ++gy) {
             const uint8_t* src_row = g.alpha.data() + static_cast<size_t>(gy) * g.width;
             for (int gx = 0; gx < g.width; ++gx) {
@@ -899,11 +900,12 @@ void FontEngine::draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
             (cp >= 0xFF00u && cp <= 0xFFEFu);
     };
 
-    int line_step = std::max(pixel_height + 4, static_cast<int>(std::lround(pixel_height * 1.32f)));
+    const int render_height = std::clamp(pixel_height, 8, 96);
+    int line_step = std::max(render_height + 4, static_cast<int>(std::lround(render_height * 1.32f)));
     int cur_y = by;
 
     size_t idx = 0;
-    while (idx < chars.size() && cur_y + pixel_height <= by + bh + 4) {
+    while (idx < chars.size() && cur_y + render_height <= by + bh + 4) {
         if (chars[idx].cp == '\r') { ++idx; continue; }
         if (chars[idx].cp == '\n') { cur_y += line_step; ++idx; continue; }
 
@@ -914,7 +916,7 @@ void FontEngine::draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
         while (line_end < chars.size()) {
             uint32_t cp = chars[line_end].cp;
             if (cp == '\r' || cp == '\n') break;
-            int adv = get_glyph(cp, pixel_height).advance;
+            int adv = measure_codepoint_advance(cp, render_height);
             if (cur_w + adv > bw && line_end > idx) {
                 if (last_break > idx) {
                     line_end = last_break;
@@ -930,32 +932,38 @@ void FontEngine::draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
             }
         }
 
-        int baseline_y = cur_y + static_cast<int>(std::lround(pixel_height * 0.82f));
+        int baseline_y = cur_y + static_cast<int>(std::lround(render_height * 0.82f));
         int pen_x = bx;
         for (size_t k = idx; k < line_end; ++k) {
             uint32_t cp = chars[k].cp;
             if (cp == '\r') continue;
-            const auto& g = get_glyph(cp, pixel_height);
+            int adv = measure_codepoint_advance(cp, render_height);
+            if (cp == '\t') {
+                pen_x += adv;
+                continue;
+            }
+            const auto& g = get_glyph(cp, render_height);
             uint32_t col = chars[k].is_link ? link_color : text_color;
             for (int gy = 0; gy < g.height; ++gy) {
                 const uint8_t* src_row = g.alpha.data() + static_cast<size_t>(gy) * g.width;
                 for (int gx = 0; gx < g.width; ++gx) {
                     uint8_t cov = src_row[gx];
                     if (cov) {
-                        blend_pixel_argb(dst, dst_w, dst_h,
-                            pen_x + g.x_offset + gx,
-                            baseline_y + g.y_offset + gy,
-                            col, cov);
+                        int px = pen_x + g.x_offset + gx;
+                        int py = baseline_y + g.y_offset + gy;
+                        if (px >= bx && px < bx + bw && py >= by && py < by + bh)
+                            blend_pixel_argb(dst, dst_w, dst_h, px, py, col, cov);
                     }
                 }
             }
-            if (chars[k].is_link && g.advance > 0) {
+            if (chars[k].is_link && adv > 0) {
                 int uy = baseline_y + 2;
-                for (int ux = pen_x; ux < pen_x + g.advance; ++ux) {
-                    blend_pixel_argb(dst, dst_w, dst_h, ux, uy, link_color, 230);
+                for (int ux = pen_x; ux < pen_x + adv; ++ux) {
+                    if (ux >= bx && ux < bx + bw && uy >= by && uy < by + bh)
+                        blend_pixel_argb(dst, dst_w, dst_h, ux, uy, link_color, 230);
                 }
             }
-            pen_x += g.advance;
+            pen_x += adv;
         }
 
         idx = line_end;
