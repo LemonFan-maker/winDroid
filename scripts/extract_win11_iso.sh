@@ -161,6 +161,7 @@ if command -v wimextract >/dev/null 2>&1; then
     shell_packages="$(WIMLIB_IMAGEX_IGNORE_CASE=0 wimdir "$WIM_FILE" "$WIM_INDEX" --path=/ \
       | LC_ALL=C awk '
         /^\/Windows\/SystemApps\/MicrosoftWindows\.Client\.(CBS|Core|FileExp)_[^\/]+$/ ||
+        /^\/Windows\/SystemApps\/Microsoft\.WindowsAppRuntime\.[^\/]+$/ ||
         /^\/Program Files\/WindowsApps\/Microsoft\.(VCLibs\.|UI\.Xaml\.|WindowsAppRuntime\.|NET\.Native\.(Framework|Runtime)\.)[^\/]+$/ ||
         /^\/Program Files\/WindowsApps\/(Microsoft|MicrosoftCorporationII)\.WinAppRuntime\.[^\/]+$/ {
           print
@@ -179,7 +180,10 @@ if command -v wimextract >/dev/null 2>&1; then
         "$OUT_DIR"/Windows/SystemApps/Microsoft.UI.Xaml.CBS_*/AppxManifest.xml \
         "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.Core_*/Taskbar.View.dll \
         "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.FileExp_*/FileExplorerExtensions.dll \
+        "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.FileExp_*/appxmanifest.xml \
+        "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.Core_*/appxmanifest.xml \
         "$OUT_DIR"/Windows/SystemApps/MicrosoftWindows.Client.CBS_*/appxmanifest.xml \
+        "$OUT_DIR"/Windows/SystemApps/Microsoft.WindowsAppRuntime.CBS_*/AppxManifest.xml \
         "$OUT_DIR/Windows/ImmersiveControlPanel/SystemSettings.exe" \
         "$OUT_DIR/Windows/System32/services.exe" "$OUT_DIR/Windows/System32/svchost.exe" \
         "$OUT_DIR/Windows/System32/sihost.exe"; do

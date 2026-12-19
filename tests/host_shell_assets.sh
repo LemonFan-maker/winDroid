@@ -18,10 +18,17 @@ files+=(Globalization/Sorting/SortDefault.nls)
 files+=(SystemApps/Microsoft.Windows.StartMenuExperienceHost_fixture/StartMenuExperienceHost.exe)
 files+=(SystemApps/ShellExperienceHost_fixture/ShellExperienceHost.exe)
 files+=(SystemApps/Microsoft.UI.Xaml.CBS_fixture/AppxManifest.xml)
+files+=(SystemApps/MicrosoftWindows.Client.CBS_fixture/appxmanifest.xml)
+files+=(SystemApps/MicrosoftWindows.Client.Core_fixture/{appxmanifest.xml,Taskbar.View.dll})
+files+=(SystemApps/MicrosoftWindows.Client.FileExp_fixture/{appxmanifest.xml,FileExplorerExtensions.dll})
+files+=(SystemApps/Microsoft.WindowsAppRuntime.CBS_fixture/{AppxManifest.xml,Microsoft.WindowsAppRuntime.dll})
 for file in "${files[@]}"; do
   mkdir -p "$(dirname -- "$src/$file")"
   printf '%s\n' "$file" >"$src/$file"
 done
+runtime='Program Files/WindowsApps/Microsoft.WindowsAppRuntime.1.5_fixture'
+mkdir -p "$tmp/source/$runtime"
+printf 'runtime fixture\n' >"$tmp/source/$runtime/AppxManifest.xml"
 printf 'manifest fixture\n' >"$src/WindowsShell.Manifest"
 mkdir -p "$src/Branding/shellbrd"
 printf 'branding fixture\n' >"$src/Branding/shellbrd/shellbrd.dll"
@@ -42,6 +49,10 @@ extract lower 0
 cmp "$src/WindowsShell.Manifest" "$tmp/lower.out/Windows/WindowsShell.Manifest"
 cmp "$src/Branding/shellbrd/shellbrd.dll" "$tmp/lower.out/Windows/Branding/shellbrd/shellbrd.dll"
 [[ ! -e "$tmp/lower.out/Windows/Branding/ShellBrd" ]]
+for file in "${files[@]}"; do
+  cmp "$src/$file" "$tmp/lower.out/Windows/$file"
+done
+cmp "$tmp/source/$runtime/AppxManifest.xml" "$tmp/lower.out/$runtime/AppxManifest.xml"
 extract lower 1
 grep -Fqx 'Choose a new or empty desktop root to avoid mixing Windows builds.' "$tmp/lower.log"
 cmp "$src/WindowsShell.Manifest" "$tmp/lower.out/Windows/WindowsShell.Manifest"
@@ -68,4 +79,9 @@ capture absent
 extract absent 0
 [[ ! -e "$tmp/absent.out/Windows/WindowsShell.Manifest" ]]
 [[ ! -e "$tmp/absent.out/Windows/Branding/ShellBrd" ]]
-echo '[PASS] Optional shell assets preserve source casing and reject case collisions'
+rm -r -- "$src/SystemApps/Microsoft.WindowsAppRuntime.CBS_fixture"
+capture missing-runtime
+extract missing-runtime 1
+grep -Fq 'Missing desktop component:' "$tmp/missing-runtime.log"
+grep -Fq 'Microsoft.WindowsAppRuntime.CBS_' "$tmp/missing-runtime.log"
+echo 'Shell package and optional asset extraction passed'
