@@ -138,9 +138,11 @@ NTSTATUS sys_NtGdiCreateSolidBrush(TrapFrame& tf) {
 
 NTSTATUS sys_NtGdiCreatePen(TrapFrame& tf) {
     int32_t style = static_cast<int32_t>(arg_at(tf, 0));
+    int32_t width = static_cast<int32_t>(arg_at(tf, 1));
     uint32_t cr = static_cast<uint32_t>(arg_at(tf, 2));
     GdiObject pen{};
     pen.type = 0x30;
+    pen.width = (width > 0) ? width : 0;
     pen.color = (style == 5) ? 0x00000000u : colorref_to_argb(cr); // PS_NULL
     tf.x[0] = Win32kState::instance().create_gdi_object(pen);
     tf.preserve_x0 = true;
@@ -1321,7 +1323,9 @@ bool clip_line_to_rect(int64_t& x0, int64_t& y0, int64_t& x1, int64_t& y1, int w
 }
 
 void draw_line_clipped(const SurfaceTarget& dst, int64_t x0, int64_t y0, int64_t x1, int64_t y1,
-    uint32_t col) {
+    uint32_t col, bool skip_last = false) {
+    const int64_t end_x = x1;
+    const int64_t end_y = y1;
     if (!clip_line_to_rect(x0, y0, x1, y1, dst.width, dst.height)) return;
     int64_t dx = x1 >= x0 ? (x1 - x0) : (x0 - x1);
     int64_t dy = y1 >= y0 ? (y1 - y0) : (y0 - y1);
@@ -1329,6 +1333,7 @@ void draw_line_clipped(const SurfaceTarget& dst, int64_t x0, int64_t y0, int64_t
     int64_t sy = (y0 < y1) ? 1 : -1;
     int64_t err = dx - dy;
     for (;;) {
+        if (skip_last && x0 == end_x && y0 == end_y) break;
         int px = static_cast<int>(x0);
         int py = static_cast<int>(y0);
         if (px >= 0 && px < dst.width && py >= 0 && py < dst.height && dst.visible(px, py)) {
@@ -1432,7 +1437,8 @@ NTSTATUS sys_NtGdiPolyPolyDraw(TrapFrame& tf) {
                     static_cast<int64_t>(pts[a * 2]) + ox,
                     static_cast<int64_t>(pts[a * 2 + 1]) + oy,
                     static_cast<int64_t>(pts[b * 2]) + ox,
-                    static_cast<int64_t>(pts[b * 2 + 1]) + oy, pen_col);
+                    static_cast<int64_t>(pts[b * 2 + 1]) + oy,
+                    pen_col, func == 2 && j + 2 == c);
             }
             if (func == 1 && c >= 2) {
                 size_t a = base + c - 1;
@@ -1562,7 +1568,7 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
         if (cb < 16 || !writable_user_buffer(pv, 16)) return 0;
         std::memset(pv, 0, cb);
         uint32_t style = (obj && (obj->color >> 24) == 0) ? 5u : 0u;
-        uint32_t width = 1u;
+        uint32_t width = (obj && obj->width > 0) ? static_cast<uint32_t>(obj->width) : 1u;
         uint32_t cr = obj ? (((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu)) : 0u;
         std::memcpy(pv + 0, &style, 4);
         std::memcpy(pv + 4, &width, 4);
@@ -1860,7 +1866,75 @@ NTSTATUS sys_NtGdiOpenDCW(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtGdiCombineRgn(TrapFrame& /*tf*/) { return 2; }
+bool combine_clips(const GdiClip& a, const GdiClip& b, uint32_t mode, GdiClip& out) {
+    out.parts.clear();
+    if (mode == 5) {
+        out = b;
+        return region_bands(out);
+    }
+    auto diff = [](const GdiClip& base, const GdiClip& cut, GdiClip& dst) {
+        dst = base;
+        for (auto cr : cut.parts) {
+            GdiClip next;
+            for (auto pr : dst.parts) next.append_difference(pr, cr);
+            dst = std::move(next);
+            if (dst.parts.size() > max_region_rects) return false;
+        }
+        return true;
+    };
+    if (mode == 1) {
+        for (auto ar : a.parts) {
+            for (auto br : b.parts) {
+                out.add(ar.intersect(br));
+                if (out.parts.size() > max_region_rects) return false;
+            }
+        }
+        return region_bands(out);
+    }
+    if (mode == 2) {
+        GdiClip extra;
+        if (!diff(b, a, extra)) return false;
+        out = a;
+        out.parts.insert(out.parts.end(), extra.parts.begin(), extra.parts.end());
+        return region_bands(out);
+    }
+    if (mode == 3) {
+        GdiClip ab, ba;
+        if (!diff(a, b, ab) || !diff(b, a, ba)) return false;
+        out = std::move(ab);
+        out.parts.insert(out.parts.end(), ba.parts.begin(), ba.parts.end());
+        return region_bands(out);
+    }
+    if (mode == 4) {
+        if (!diff(a, b, out)) return false;
+        return region_bands(out);
+    }
+    return false;
+}
+
+NTSTATUS sys_NtGdiCombineRgn(TrapFrame& tf) {
+    auto& state = Win32kState::instance();
+    auto* dst = state.get_gdi_object(arg_at(tf, 0));
+    auto* src1 = state.get_gdi_object(arg_at(tf, 1));
+    uint32_t mode = static_cast<uint32_t>(arg_at(tf, 3));
+    if (!dst || dst->type != 4 || !src1 || src1->type != 4) return 0;
+    auto c1 = src1->region();
+    if (!c1) return 0;
+    GdiClip out;
+    if (mode == 5) {
+        if (!combine_clips(*c1, *c1, 5, out)) return 0;
+    } else {
+        auto* src2 = state.get_gdi_object(arg_at(tf, 2));
+        if (!src2 || src2->type != 4) return 0;
+        auto c2 = src2->region();
+        if (!c2 || !combine_clips(*c1, *c2, mode, out)) return 0;
+    }
+    GdiRect box{};
+    int kind = out.complexity(box);
+    dst->set_region(std::make_shared<GdiClip>(std::move(out)));
+    return kind;
+}
+
 GdiClip dc_clip(GdiObject* dc) {
     GdiClip visible;
     auto bounds = dc->surface_bounds();
@@ -1917,19 +1991,28 @@ NTSTATUS sys_NtGdiExtSelectClipRgn(TrapFrame& tf) {
     flush_batch(tf, arg_at(tf, 0));
     auto& state = Win32kState::instance();
     auto* dc = state.get_gdi_object(arg_at(tf, 0));
-    if (!dc || dc->type != 1 || uint32_t(arg_at(tf, 2)) != 5) return 0;
+    uint32_t mode = static_cast<uint32_t>(arg_at(tf, 2));
+    if (!dc || dc->type != 1 || mode < 1 || mode > 5) return 0;
     auto handle = arg_at(tf, 1);
     if (!handle) {
+        if (mode != 5) return 0;
         dc->set_clip(nullptr);
         return dc->surface_bounds().empty() ? 1 : 2;
     }
     auto* rgn = state.get_gdi_object(handle);
     if (!rgn || rgn->type != 4) return 0;
     auto bounds = dc->surface_bounds();
-    GdiClip next;
     auto clip = rgn->region();
     if (!clip) return 0;
-    for (auto part : clip->parts) next.add(part.intersect(bounds));
+    GdiClip src;
+    for (auto part : clip->parts) src.add(part.intersect(bounds));
+    GdiClip next;
+    if (mode == 5) {
+        next = std::move(src);
+    } else {
+        auto cur = dc_clip(dc);
+        if (!combine_clips(cur, src, mode, next)) return 0;
+    }
     return set_dc_clip(dc, std::move(next));
 }
 
