@@ -226,7 +226,7 @@ void Entry(void) {
     exercise();
     size = 2;
     CHECK(NtQueryWnfStateData(&writable, 0, 0, &stamp, &value, &size) == 0xc0000023);
-    CHECK(size == 4 && !stamp && value == 1);
+    CHECK(size == 4 && stamp && value == 1);
     CHECK(!NtQueryWnfStateData(&writable, 0, 0, &stamp, &value, &size));
     CHECK(size == 4 && stamp && value == payload);
     H dyn = 0;

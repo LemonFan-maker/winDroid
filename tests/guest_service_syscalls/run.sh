@@ -56,9 +56,12 @@ run_guest() {
 }
 
 for guest in files queries wnf; do
-    build_guest "$guest"
-    run_guest "$guest" raw
+  build_guest "$guest"
+  run_guest "$guest" raw
 done
+
+build_dynamic_guest wnf 'NtWriteFile NtClose NtTerminateProcess NtCreateWnfStateName NtDeleteWnfStateName NtDeleteWnfStateData NtQueryWnfStateData NtUpdateWnfStateData NtCreateEvent NtSetWnfProcessNotificationEvent NtSubscribeWnfStateChange NtUnsubscribeWnfStateChange NtGetCompleteWnfStateSubscription NtWaitForSingleObject NtAllocateVirtualMemory NtProtectVirtualMemory NtFreeVirtualMemory'
+run_guest wnf dynamic
 
 build_guest pkg
 mkdir -p "$tmp/pkgapp"

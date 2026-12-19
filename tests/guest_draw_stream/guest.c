@@ -313,8 +313,11 @@ void Entry(void) {
     int line_pts[4] = {0, 1, 4, 1};
     U line_cnt = 2;
     H pen = CreatePen(0, 1, 0x00332211u);
+    U lp[4] = {0};
+    if (!pen || GetObjectW(pen, sizeof(lp), lp) != sizeof(lp)
+        || lp[0] != 0 || lp[1] != 1 || lp[3] != 0x00332211u) ExitProcess(50);
     H old_pen = NtGdiSelectPen(dc, pen);
-    if (!pen || !old_pen) ExitProcess(50);
+    if (!old_pen) ExitProcess(50);
     if (!NtGdiPolyPolyDraw(dc, line_pts, &line_cnt, 1, 2) || !GdiFlush()) ExitProcess(51);
     if (out[6] != 0x00112233u || out[8] != 0x00112233u || out[10] != 0x00112233u) ExitProcess(52);
     if (out[11] != 0x00ffffffu) ExitProcess(53);
@@ -323,7 +326,8 @@ void Entry(void) {
     U poly_cnt = 4;
     H null_pen = CreatePen(5, 1, 0x000000ffu);
     H old_br = SelectObject(dc, GetStockObject(4));
-    if (!null_pen) ExitProcess(54);
+    if (!null_pen || GetObjectW(null_pen, sizeof(lp), lp) != sizeof(lp) || lp[0] != 5)
+        ExitProcess(54);
     NtGdiSelectPen(dc, null_pen);
     reset(0x00ffffffu);
     if (!NtGdiPolyPolyDraw(dc, poly_pts, &poly_cnt, 1, 1) || !GdiFlush()) ExitProcess(55);
