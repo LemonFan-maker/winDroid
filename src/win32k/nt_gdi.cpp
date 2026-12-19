@@ -314,8 +314,13 @@ NTSTATUS create_dib_section(TrapFrame& tf, bool session) {
     bmp.dib_top_down = top_down;
     bmp.session_dib = session;
     bmp.rgb_dib = !section && full && valid && !arg_at(tf, 4) && info.size == 40
-        && !info.compression
-        && !info.x_ppm && !info.y_ppm && !info.colors && !info.important;
+        && !info.compression;
+    if (bmp.rgb_dib) {
+        bmp.dib_x_ppm = info.x_ppm;
+        bmp.dib_y_ppm = info.y_ppm;
+        bmp.dib_colors = info.colors;
+        bmp.dib_important = info.important;
+    }
     if (!session) bmp.pixels.assign(static_cast<size_t>(abs_w) * abs_h, 0x00000000u);
 
     uint64_t out_h = Win32kState::instance().create_gdi_object(bmp);
@@ -1548,7 +1553,8 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
         std::memcpy(pv + 24, &bmp->dib_bits_va, 8);
         if (size == 104) {
             const DibHeader info{40, bw, bmp->dib_top_down ? -bh : bh, planes, bpp,
-                0, static_cast<uint32_t>(wb * bh), 0, 0, 0, 0};
+                0, static_cast<uint32_t>(wb * bh), bmp->dib_x_ppm, bmp->dib_y_ppm,
+                bmp->dib_colors, bmp->dib_important};
             std::memcpy(pv + 32, &info, sizeof(info));
         }
         return size;
@@ -2138,6 +2144,7 @@ bool execute_batch_record(GdiObject* dc, uint16_t type, uint16_t size, const uin
         auto h = batch_field<uint64_t>(record, 8);
         auto* font = state.get_gdi_object(h);
         if (!font || font->type != 0x0a) return false;
+        dc->sync_from_dc_attr();
         dc->sel_font = h;
         dc->sync_to_dc_attr();
         return true;
@@ -2854,6 +2861,7 @@ NTSTATUS sys_NtGdiSetBitmapBits(TrapFrame& tf) {
     uint32_t count = static_cast<uint32_t>(arg_at(tf, 1));
     const auto* src = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
     if (!bmp || bmp->type != 5 || !src || count == 0 || bmp->width <= 0 || bmp->height <= 0) return 0;
+    bmp->sync_from_dib(true);
     const size_t n_px = static_cast<size_t>(bmp->width) * static_cast<size_t>(bmp->height);
     if (bmp->pixels.size() != n_px) bmp->pixels.assign(n_px, 0xFF000000u);
     if (bmp->dib_bpp == 1) {
@@ -2889,6 +2897,7 @@ NTSTATUS sys_NtGdiGetAndSetDCDword(TrapFrame& tf) {
     if (!dc || dc->type != 1 || !out) return 0;
     uint32_t prev = 0;
     if (idx == 4) { // GASDDW_BKMODE
+        dc->sync_from_dc_attr();
         prev = static_cast<uint32_t>(dc->bk_mode);
         dc->bk_mode = static_cast<int32_t>(val);
         dc->sync_to_dc_attr();

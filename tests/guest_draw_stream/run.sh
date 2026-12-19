@@ -28,7 +28,9 @@ lib user32 CopyImage
 lib gdi32 CreateCompatibleBitmap GetObjectW GdiAlphaBlend \
     CreateDIBSection CreateCompatibleDC SelectObject GetCurrentObject SelectClipRgn \
     CreateRectRgn GdiFlush DeleteObject DeleteDC CreateSessionMappedDIBSection \
-    GetObjectType SetViewportOrgEx GetStockObject CreatePen
+    GetObjectType SetViewportOrgEx GetStockObject CreatePen \
+    SetBkMode GetBkMode SetTextColor GetTextColor SetWindowOrgEx GetWindowOrgEx \
+    SetBitmapBits CreateFontIndirectW IntersectClipRect
 lib win32u NtGdiDrawStream NtGdiCreateDIBSection NtGdiTransformPoints NtGdiPolyPatBlt \
     NtGdiPolyPolyDraw
 clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \

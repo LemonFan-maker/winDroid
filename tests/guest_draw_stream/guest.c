@@ -33,6 +33,15 @@ IMPORT H GetCurrentObject(H, U);
 IMPORT H CreateRectRgn(int, int, int, int);
 IMPORT int SelectClipRgn(H, H);
 IMPORT int SetViewportOrgEx(H, int, int, void*);
+IMPORT int SetBkMode(H, int);
+IMPORT int GetBkMode(H);
+IMPORT U SetTextColor(H, U);
+IMPORT U GetTextColor(H);
+IMPORT int SetWindowOrgEx(H, int, int, void*);
+IMPORT int GetWindowOrgEx(H, int*);
+IMPORT U SetBitmapBits(H, U, const void*);
+IMPORT H CreateFontIndirectW(const void*);
+IMPORT int IntersectClipRect(H, int, int, int, int);
 IMPORT int GdiFlush(void);
 IMPORT int DeleteObject(H);
 IMPORT int DeleteDC(H);
@@ -99,8 +108,8 @@ static void test_dib_sizes(H dc, H target) {
         rgb[field] = 1;
         bmp = NtGdiCreateDIBSection(dc, 0, 0, rgb, 0, sizeof(rgb), 0, 0, &bits);
         buffer.d.header[0] = 0x12345678;
-        if (!bmp || GetObjectW(bmp, sizeof(Dib), &buffer) != 32
-            || buffer.d.header[0] != 0x12345678 || !DeleteObject(bmp)) ExitProcess(76);
+        if (!bmp || GetObjectW(bmp, sizeof(Dib), &buffer) != 104
+            || buffer.d.header[field] != 1 || !DeleteObject(bmp)) ExitProcess(76);
         rgb[field] = 0;
     }
     U masked[] = {40, 3, 2, 0x200001, 3, 0, 0, 0, 0, 0, 0xff0000, 0xff00, 0xff};
@@ -108,6 +117,32 @@ static void test_dib_sizes(H dc, H target) {
     buffer.d.header[0] = 0x12345678;
     if (!bmp || GetObjectW(bmp, sizeof(Dib), &buffer) != 32
         || buffer.d.header[0] != 0x12345678 || !DeleteObject(bmp)) ExitProcess(75);
+    U dib32[10] = {40, 4, (U)-2, 0x200001};
+    volatile U* dbits = 0;
+    H d32 = CreateDIBSection(dc, dib32, 0, &dbits, 0, 0);
+    if (!d32 || !dbits) ExitProcess(77);
+    for (U i = 0; i < 8; ++i) dbits[i] = 0x80112233u + i;
+    U patch = 0x000000ffu;
+    if (SetBitmapBits(d32, 4, &patch) != 4 || dbits[0] != 0x000000ffu
+        || dbits[1] != 0x80112234u || dbits[7] != 0x8011223au
+        || !DeleteObject(d32)) ExitProcess(78);
+    U lf[23] = {0};
+    lf[0] = (U)-12;
+    H font = CreateFontIndirectW(lf);
+    if (!font) ExitProcess(79);
+    int prev_mode = SetBkMode(dc, 1);
+    U prev_fg = SetTextColor(dc, 0x00313131u);
+    if (!SetWindowOrgEx(dc, -109, -31, 0)) ExitProcess(80);
+    H old_font = SelectObject(dc, font);
+    IntersectClipRect(dc, 0, 0, 200, 200);
+    int wo[2] = {0, 0};
+    if (GetBkMode(dc) != 1 || GetTextColor(dc) != 0x00313131u
+        || !GetWindowOrgEx(dc, wo) || wo[0] != -109 || wo[1] != -31) ExitProcess(81);
+    SelectObject(dc, old_font);
+    SetWindowOrgEx(dc, 0, 0, 0);
+    SetTextColor(dc, prev_fg);
+    SetBkMode(dc, prev_mode);
+    DeleteObject(font);
 }
 
 static void test_compatible(H dc, H target, Draw draw) {

@@ -221,6 +221,10 @@ struct GdiObject {
     bool dib_top_down = false;
     bool session_dib = false;
     bool rgb_dib = false;
+    int32_t dib_x_ppm = 0;
+    int32_t dib_y_ppm = 0;
+    uint32_t dib_colors = 0;
+    uint32_t dib_important = 0;
 
     void sync_from_dib(bool preserve_alpha = false);
     void sync_to_dib() const;
