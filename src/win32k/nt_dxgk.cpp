@@ -51,6 +51,12 @@ struct D3dkmtAdapterType {
     uint32_t value;
 };
 
+struct D3dkmtSegmentSizeInfo {
+    uint64_t dedicated_video_memory_size;
+    uint64_t dedicated_system_memory_size;
+    uint64_t shared_system_memory_size;
+};
+
 struct D3dkmtPhysicalAdapterCount {
     uint32_t count;
 };
@@ -93,6 +99,11 @@ static_assert(sizeof(D3dkmtQueryAdapterInfo) == 24);
 static_assert(offsetof(D3dkmtQueryAdapterInfo, data) == 8);
 static_assert(offsetof(D3dkmtQueryAdapterInfo, data_size) == 16);
 static_assert(sizeof(D3dkmtAdapterType) == 4);
+static_assert(sizeof(D3dkmtSegmentSizeInfo) == 24);
+static_assert(alignof(D3dkmtSegmentSizeInfo) == 8);
+static_assert(offsetof(D3dkmtSegmentSizeInfo, dedicated_video_memory_size) == 0);
+static_assert(offsetof(D3dkmtSegmentSizeInfo, dedicated_system_memory_size) == 8);
+static_assert(offsetof(D3dkmtSegmentSizeInfo, shared_system_memory_size) == 16);
 static_assert(sizeof(D3dkmtPhysicalAdapterCount) == 4);
 static_assert(alignof(D3dkmtPhysicalAdapterCount) == 4);
 static_assert(sizeof(D3dkmtDeviceIds) == 24);
@@ -115,10 +126,19 @@ constexpr uint32_t kWarpAdapter = 0x1001u;
 constexpr D3dkmtLuid kWarpLuid{0x57415250u, 1};
 constexpr uint64_t kEnumAdapterFilters = 0xf;
 constexpr uint32_t kQueryUmdDriverName = 1;
+constexpr uint32_t kQuerySegmentSize = 3;
 constexpr uint32_t kQueryAdapterType = 15;
+constexpr uint32_t kQueryWddm12Caps = 17;
+constexpr uint32_t kQueryUmdDriverVersion = 18;
 constexpr uint32_t kQueryPhysicalAdapterCount = 30;
 constexpr uint32_t kQueryPhysicalAdapterDeviceIds = 31;
+constexpr uint32_t kQueryRegistry = 48;
+constexpr uint32_t kQueryDriverVersionRender = 56;
+constexpr uint32_t kQueryAdapterUniqueGuid = 60;
+constexpr uint32_t kQueryNodePerfData = 61;
+constexpr uint32_t kQueryAdapterPerfData = 62;
 constexpr uint32_t kQueryDriverDescription = 65;
+constexpr uint32_t kQueryDriverDescriptionRender = 66;
 constexpr uint32_t kUmdDx10 = 1;
 constexpr uint32_t kUmdDx12 = 3;
 constexpr uint32_t kUmdVersionCount = 6;
@@ -177,9 +197,13 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         return STATUS_INVALID_PARAMETER;
 
     size_t required = 0;
+    const char *unsupported = nullptr;
     switch (request.type) {
     case kQueryUmdDriverName:
         required = sizeof(D3dkmtUmdFilenameInfo);
+        break;
+    case kQuerySegmentSize:
+        required = sizeof(D3dkmtSegmentSizeInfo);
         break;
     case kQueryAdapterType:
         required = sizeof(D3dkmtAdapterType);
@@ -191,11 +215,37 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         required = sizeof(D3dkmtQueryDeviceIds);
         break;
     case kQueryDriverDescription:
+    case kQueryDriverDescriptionRender:
         required = sizeof(D3dkmtDriverDescription);
         break;
+    case kQueryWddm12Caps:
+        unsupported = "WDDM 1.2 system capabilities require KMD initialization";
+        break;
+    case kQueryUmdDriverVersion:
+        unsupported = "UMD driver version unavailable";
+        break;
+    case kQueryRegistry:
+        unsupported = "driver installation registry and paths unavailable";
+        break;
+    case kQueryDriverVersionRender:
+        unsupported = "render KMD WDDM version unavailable";
+        break;
+    case kQueryAdapterUniqueGuid:
+        unsupported = "persistent adapter GUID identity unavailable";
+        break;
+    case kQueryNodePerfData:
+        unsupported = "GPU engine performance telemetry unavailable";
+        break;
+    case kQueryAdapterPerfData:
+        unsupported = "GPU adapter performance telemetry unavailable";
+        break;
     default:
-        std::fprintf(stderr, "[DXGK] unsupported adapter query type=%u\n",
-            request.type);
+        unsupported = "query class unavailable";
+        break;
+    }
+    if (unsupported) {
+        std::fprintf(stderr, "[DXGK] unsupported adapter query type=%u: %s\n",
+            request.type, unsupported);
         return STATUS_INVALID_INFO_CLASS;
     }
     if (request.data_size < required)
@@ -213,6 +263,10 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
             return STATUS_NOT_SUPPORTED;
         write_utf16(info.filename, 260, "C:\\Windows\\System32\\d3d10warp.dll");
         std::memcpy(request.data, &info, sizeof(info));
+    } else if (request.type == kQuerySegmentSize) {
+        // This adapter exposes no VidMm memory or aperture segments.
+        const D3dkmtSegmentSizeInfo sizes{};
+        std::memcpy(request.data, &sizes, sizeof(sizes));
     } else if (request.type == kQueryAdapterType) {
         const D3dkmtAdapterType type{0x5};
         std::memcpy(request.data, &type, sizeof(type));
