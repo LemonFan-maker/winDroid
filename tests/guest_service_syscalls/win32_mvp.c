@@ -51,6 +51,7 @@ __declspec(dllimport) U ShowWindow(H, int32_t);
 __declspec(dllimport) U SetWindowPos(H, H, int32_t, int32_t, int32_t, int32_t, U);
 __declspec(dllimport) U GetClientRect(H, int32_t *);
 __declspec(dllimport) H GetParent(H);
+__declspec(dllimport) H GetWindow(H, U);
 __declspec(dllimport) U IsChild(H, H);
 __declspec(dllimport) H SetParent(H, H);
 __declspec(dllimport) U RegisterClassExW(const void *);
@@ -358,13 +359,23 @@ static void check_win32_handles_and_context(void) {
     H cother = CreateWindowExW(0, L"Static", L"co", 0x00c00000u, 30, 30, 100, 80, 0, 0, 0, 0);
     CHECK(ctop && ch1 && ch2 && ch3 && cother);
     CHECK(GetParent(ch1) == ctop && IsChild(ctop, ch1) == 1);
+    CHECK(GetWindow(ctop, 5) == ch1);
+    CHECK(GetWindow(ch1, 2) == ch2 && GetWindow(ch2, 2) == ch3 && GetWindow(ch3, 2) == 0);
+    CHECK(GetWindow(ch3, 3) == ch2 && GetWindow(ch2, 3) == ch1 && GetWindow(ch1, 3) == 0);
+    CHECK(GetWindow(ch2, 0) == ch1 && GetWindow(ch2, 1) == ch3);
     CHECK(SetParent(ch2, cother) == ctop);
     CHECK(GetParent(ch2) == cother && IsChild(cother, ch2) == 1 && IsChild(ctop, ch2) == 0);
+    CHECK(GetWindow(ch1, 2) == ch3 && GetWindow(ch3, 3) == ch1);
+    CHECK(GetWindow(cother, 5) == ch2);
     CHECK(SetWindowPos(ch1, 0, 0, 0, 10, -16, 0x0016u) == 1);
     int32_t clrc[4] = {0};
     CHECK(GetClientRect(ch1, clrc) == 1 && clrc[2] == 10 && clrc[3] == 0);
-    CHECK(DestroyWindow(ch2) && DestroyWindow(cother));
-    CHECK(DestroyWindow(ch1) && DestroyWindow(ch3) && DestroyWindow(ctop));
+    CHECK(DestroyWindow(ch1) && GetWindow(ctop, 5) == ch3 && GetWindow(ch3, 3) == 0);
+    CHECK(DestroyWindow(ch2) && GetWindow(cother, 5) == 0);
+    CHECK(DestroyWindow(cother) && DestroyWindow(ch3));
+    H pop = CreateWindowExW(0, L"Static", L"pop", 0x90000000u, 0, 0, 20, 20, ctop, 0, 0, 0);
+    CHECK(pop && GetParent(pop) == ctop && GetWindow(pop, 4) == ctop);
+    CHECK(DestroyWindow(pop) && DestroyWindow(ctop));
 
     struct {
         U cbSize;

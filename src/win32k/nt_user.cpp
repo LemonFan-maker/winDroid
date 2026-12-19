@@ -93,6 +93,10 @@ uint64_t ensure_gui_thread(TrapFrame& tf) {
     auto* teb = reinterpret_cast<uint8_t*>(tf.x[18]);
     if (teb) {
         std::memcpy(teb + 0x78, &pti, 8);
+        uint32_t ci_flags = 0;
+        std::memcpy(&ci_flags, teb + 0x81c, 4);
+        ci_flags |= 0x08u; // user32 GetWindow gates tree walk on this bit
+        std::memcpy(teb + 0x81c, &ci_flags, 4);
         std::memcpy(teb + 0x820, &pdi, 8);
         std::memcpy(teb + 0x828, &zero, 8);
     }

@@ -1597,6 +1597,9 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
             if (pit != windows_.end() && pit->second.wnd_struct != 0) {
                 uint64_t parent_wnd = pit->second.wnd_struct;
                 std::memcpy(ws + 0x30, &parent_wnd, 8);
+                if ((w.style & 0x40000000u) == 0) {
+                    std::memcpy(ws + 0x40, &parent_wnd, 8); // spwndOwner for non-child owned window
+                }
                 auto* pws = reinterpret_cast<uint8_t*>(parent_wnd);
                 uint64_t first_child = 0;
                 std::memcpy(&first_child, pws + 0x38, 8);
@@ -1609,6 +1612,7 @@ uint64_t Win32kState::create_window(const Win32Window& spec, uint64_t pti) {
                         std::memcpy(&nxt, reinterpret_cast<uint8_t*>(cur) + 0x48, 8);
                         if (nxt == 0) {
                             std::memcpy(reinterpret_cast<uint8_t*>(cur) + 0x48, &w.wnd_struct, 8);
+                            std::memcpy(ws + 0x50, &cur, 8); // spwndPrev
                             break;
                         }
                         cur = nxt;
@@ -1664,6 +1668,35 @@ bool Win32kState::destroy_window(uint64_t hwnd) {
     if (was_top && SessionClient::instance().is_connected()) {
         SessionClient::instance().destroy_surface(hwnd);
     }
+    if (it->second.wnd_struct != 0 && it->second.parent != 0) {
+        auto pit = windows_.find(it->second.parent);
+        if (pit != windows_.end() && pit->second.wnd_struct != 0) {
+            auto* pws = reinterpret_cast<uint8_t*>(pit->second.wnd_struct);
+            uint64_t cur = 0;
+            std::memcpy(&cur, pws + 0x38, 8);
+            uint64_t prev = 0;
+            for (int g = 0; g < 256 && cur != 0; ++g) {
+                uint64_t nxt = 0;
+                std::memcpy(&nxt, reinterpret_cast<uint8_t*>(cur) + 0x48, 8);
+                if (cur == it->second.wnd_struct) {
+                    if (prev == 0) {
+                        std::memcpy(pws + 0x38, &nxt, 8);
+                    } else {
+                        std::memcpy(reinterpret_cast<uint8_t*>(prev) + 0x48, &nxt, 8);
+                    }
+                    if (nxt != 0) {
+                        std::memcpy(reinterpret_cast<uint8_t*>(nxt) + 0x50, &prev, 8);
+                    }
+                    uint64_t zero = 0;
+                    std::memcpy(reinterpret_cast<uint8_t*>(cur) + 0x48, &zero, 8);
+                    std::memcpy(reinterpret_cast<uint8_t*>(cur) + 0x50, &zero, 8);
+                    break;
+                }
+                prev = cur;
+                cur = nxt;
+            }
+        }
+    }
     if (caret_.hwnd == hwnd) {
         caret_.visible = false;
         caret_.created = false;
@@ -1697,6 +1730,9 @@ uint64_t Win32kState::reparent_window(uint64_t hwnd, uint64_t new_parent) {
                         } else {
                             std::memcpy(reinterpret_cast<uint8_t*>(prev) + 0x48, &nxt, 8);
                         }
+                        if (nxt != 0) {
+                            std::memcpy(reinterpret_cast<uint8_t*>(nxt) + 0x50, &prev, 8);
+                        }
                         break;
                     }
                     prev = cur;
@@ -1706,6 +1742,7 @@ uint64_t Win32kState::reparent_window(uint64_t hwnd, uint64_t new_parent) {
         }
         uint64_t zero = 0;
         std::memcpy(ws + 0x48, &zero, 8);
+        std::memcpy(ws + 0x50, &zero, 8);
         if (new_parent == 0 || new_parent == 0xFFFFFFFFFFFFFFFDULL) {
             std::memcpy(ws + 0x30, &desktop_heap_addr_, 8);
         } else {
@@ -1725,6 +1762,7 @@ uint64_t Win32kState::reparent_window(uint64_t hwnd, uint64_t new_parent) {
                         std::memcpy(&nxt, reinterpret_cast<uint8_t*>(cur) + 0x48, 8);
                         if (nxt == 0) {
                             std::memcpy(reinterpret_cast<uint8_t*>(cur) + 0x48, &w.wnd_struct, 8);
+                            std::memcpy(ws + 0x50, &cur, 8);
                             break;
                         }
                         cur = nxt;
