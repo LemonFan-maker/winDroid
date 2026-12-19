@@ -52,7 +52,12 @@ template<class T> T read(const void* p) {
     return value;
 }
 
-NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum, bool* created = nullptr) {
+NTSTATUS public_access(const char* operation, uint64_t name, ULONG desired, ULONG& maximum, bool* created = nullptr) {
+    const auto unsupported = [&](const char* reason) {
+        std::fprintf(stderr, "[WNF] %s unsupported state=0x%llx access=0x%x reason=%s\n",
+            operation, static_cast<unsigned long long>(name), desired, reason);
+        return STATUS_NOT_SUPPORTED;
+    };
     {
         std::lock_guard lock(wnf_mutex);
         auto it = created_names.find(name);
@@ -66,20 +71,20 @@ NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum, bool* creat
     constexpr uint64_t key = 0x41C64E6DA3BC0074ULL;
     const auto decoded = name ^ key;
     if ((decoded & 0x43F) != 1 || ((decoded >> 6) & 15) > 1)
-        return STATUS_NOT_SUPPORTED;
+        return unsupported("name lifetime, scope or persistence");
 
     auto& reg = RegistryManager::instance();
     uint32_t hive = 0, cell = 0;
     RegistryValue value;
     if (!reg.open_key(0, 0, R"(\Registry\Machine\System\Select)", hive, cell) ||
         !reg.query_value(hive, cell, "Current", value) ||
-        value.type != 4 || value.data.size() != sizeof(ULONG)) return STATUS_NOT_SUPPORTED;
+        value.type != 4 || value.data.size() != sizeof(ULONG)) return unsupported("Select Current metadata");
     const auto current = read<ULONG>(value.data.data());
-    if (!current || current > 999) return STATUS_NOT_SUPPORTED;
+    if (!current || current > 999) return unsupported("Select Current value");
     char path[80], field[17];
     std::snprintf(path, sizeof(path), R"(\Registry\Machine\System\ControlSet%03u\Control\Notifications)", current);
     std::snprintf(field, sizeof(field), "%016llX", static_cast<unsigned long long>(name));
-    if (!reg.open_key(0, 0, path, hive, cell)) return STATUS_NOT_SUPPORTED;
+    if (!reg.open_key(0, 0, path, hive, cell)) return unsupported("Notifications key");
     if (!reg.query_value(hive, cell, field, value)) return STATUS_OBJECT_NAME_NOT_FOUND;
 
     const auto* sd = value.data.data();
@@ -87,45 +92,45 @@ NTSTATUS public_access(uint64_t name, ULONG desired, ULONG& maximum, bool* creat
     if (value.type != 3 || size < 32 || read<ULONG>(sd) != 0x80040001 ||
         read<uint64_t>(sd + 4) || read<ULONG>(sd + 12) || read<ULONG>(sd + 16) != 20 ||
         read<USHORT>(sd + 20) != 2 || read<USHORT>(sd + 22) != size - 24)
-        return STATUS_NOT_SUPPORTED;
+        return unsupported("notification security descriptor layout");
     const auto count = read<USHORT>(sd + 24);
     const auto end = size - 4;
     size_t pos = 28;
     ULONG granted = 0;
     for (unsigned i = 0; i < count; ++i) {
-        if (end - pos < 16) return STATUS_NOT_SUPPORTED;
+        if (end - pos < 16) return unsupported("notification ACE bounds");
         const auto* ace = sd + pos;
         const auto length = read<USHORT>(ace + 2);
         if (read<USHORT>(ace) || ace[8] != 1 || ace[9] > 15 ||
             length != 16 + 4 * ace[9] || length > end - pos)
-            return STATUS_NOT_SUPPORTED;
+            return unsupported("notification ACE layout");
         if (caller_has_sid(ace + 8))
             granted |= read<ULONG>(ace + 4);
         pos += length;
     }
-    if (pos != end) return STATUS_NOT_SUPPORTED;
+    if (pos != end) return unsupported("notification ACL length");
     maximum = read<ULONG>(sd + end);
     return (granted & desired) == desired ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
 // Called with wnf_mutex held, before touching state or query outputs.
-NTSTATUS data_contract(uint64_t name, bool created, const uint8_t* type, uint64_t scope) {
+NTSTATUS data_contract(const char* operation, uint64_t name, bool created, const uint8_t* type, uint64_t scope) {
     auto it = created_names.find(name);
     if (created && it == created_names.end()) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (scope && (scope != NT_CURRENT_PROCESS || it == created_names.end() || it->second.scope != 3)) {
-        std::fprintf(stderr, "[WNF] unsupported ExplicitScope=0x%llx for state 0x%llx\n",
-            static_cast<unsigned long long>(scope), static_cast<unsigned long long>(name));
+        std::fprintf(stderr, "[WNF] %s unsupported ExplicitScope=0x%llx for state 0x%llx\n",
+            operation, static_cast<unsigned long long>(scope), static_cast<unsigned long long>(name));
         return STATUS_NOT_SUPPORTED;
     }
     if (!type) return STATUS_SUCCESS;
     if (it == created_names.end() || !it->second.has_type) {
-        std::fprintf(stderr, "[WNF] unsupported TypeId without local type metadata for state 0x%llx\n",
-            static_cast<unsigned long long>(name));
+        std::fprintf(stderr, "[WNF] %s unsupported TypeId without local type metadata for state 0x%llx\n",
+            operation, static_cast<unsigned long long>(name));
         return STATUS_NOT_SUPPORTED;
     }
     if (std::memcmp(type, it->second.type, sizeof(it->second.type))) {
-        std::fprintf(stderr, "[WNF] unsupported TypeId mismatch for state 0x%llx\n",
-            static_cast<unsigned long long>(name));
+        std::fprintf(stderr, "[WNF] %s unsupported TypeId mismatch for state 0x%llx\n",
+            operation, static_cast<unsigned long long>(name));
         return STATUS_NOT_SUPPORTED;
     }
     return STATUS_SUCCESS;
@@ -162,9 +167,13 @@ NTSTATUS sys_NtSubscribeWnfStateChange(TrapFrame& tf) {
     if (auto error = input_name(tf, name)) return error;
     const auto stamp = static_cast<ULONG>(arg_at(tf, 1));
     const auto mask = static_cast<ULONG>(arg_at(tf, 2));
-    if (mask != 0 && mask != 1 && mask != 0x11) return STATUS_NOT_SUPPORTED;
+    if (mask != 0 && mask != 1 && mask != 0x11) {
+        std::fprintf(stderr, "[WNF] NtSubscribeWnfStateChange unsupported mask=0x%x state=0x%llx\n",
+            mask, static_cast<unsigned long long>(name));
+        return STATUS_NOT_SUPPORTED;
+    }
     ULONG maximum;
-    if (auto error = public_access(name, 1, maximum)) return error;
+    if (auto error = public_access(__func__, name, 1, maximum)) return error;
     auto* output = reinterpret_cast<void*>(arg_at(tf, 3));
     if (!writable_user_buffer(output, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
     if (arg_at(tf, 0) + 8 > arg_at(tf, 3) && arg_at(tf, 3) + 8 > arg_at(tf, 0))
@@ -172,7 +181,11 @@ NTSTATUS sys_NtSubscribeWnfStateChange(TrapFrame& tf) {
     std::shared_ptr<NtObject> event;
     {
         std::lock_guard lock(wnf_mutex);
-        if (!wnf_event) return STATUS_NOT_SUPPORTED;
+        if (!wnf_event) {
+            std::fprintf(stderr, "[WNF] NtSubscribeWnfStateChange missing process event state=0x%llx mask=0x%x\n",
+                static_cast<unsigned long long>(name), mask);
+            return STATUS_NOT_SUPPORTED;
+        }
         if (!mask) {
             auto it = states.find(name);
             if (it == states.end() || !it->second.id) return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -211,15 +224,22 @@ NTSTATUS sys_NtQueryWnfStateNameInformation(TrapFrame& tf) {
     uint64_t name;
     if (auto error = input_name(tf, name)) return error;
     const auto cls = static_cast<ULONG>(arg_at(tf, 1));
-    if (cls > 2 || arg_at(tf, 2)) return STATUS_NOT_SUPPORTED;
+    const auto scope = arg_at(tf, 2);
+    if (cls > 2 || (cls == 0 && scope)) {
+        std::fprintf(stderr, "[WNF] NtQueryWnfStateNameInformation unsupported class=%u state=0x%llx scope=0x%llx\n",
+            cls, static_cast<unsigned long long>(name), static_cast<unsigned long long>(scope));
+        return STATUS_NOT_SUPPORTED;
+    }
     ULONG maximum;
-    if (auto error = public_access(name, 1, maximum)) return error;
+    bool created;
+    if (auto error = public_access(__func__, name, 1, maximum, &created)) return error;
     if (static_cast<ULONG>(arg_at(tf, 4)) != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
     auto* output = reinterpret_cast<void*>(arg_at(tf, 3));
     if (!writable_user_buffer(output, sizeof(ULONG))) return STATUS_ACCESS_VIOLATION;
     if (arg_at(tf, 0) + 8 > arg_at(tf, 3) && arg_at(tf, 3) + 4 > arg_at(tf, 0))
         return STATUS_INVALID_PARAMETER;
     std::lock_guard lock(wnf_mutex);
+    if (auto error = data_contract(__func__, name, created, nullptr, scope)) return error;
     auto it = states.find(name);
     ULONG value = 1;
     if (cls == 1) value = it != states.end() && it->second.active;
@@ -239,7 +259,7 @@ NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
     }
     ULONG maximum;
     bool created;
-    if (auto error = public_access(name, 1, maximum, &created)) return error;
+    if (auto error = public_access(__func__, name, 1, maximum, &created)) return error;
     auto* stamp = reinterpret_cast<void*>(arg_at(tf, 3));
     auto* buffer = reinterpret_cast<void*>(arg_at(tf, 4));
     auto* count = reinterpret_cast<void*>(arg_at(tf, 5));
@@ -247,7 +267,7 @@ NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
         !writable_user_buffer(count, 4)) return STATUS_ACCESS_VIOLATION;
     // A readable well-known name exists before its first publication.
     std::lock_guard lock(wnf_mutex);
-    if (auto error = data_contract(name, created, type_id ? type : nullptr, arg_at(tf, 2)))
+    if (auto error = data_contract(__func__, name, created, type_id ? type : nullptr, arg_at(tf, 2)))
         return error;
     auto it = states.find(name);
     const State* state = it == states.end() ? nullptr : &it->second;
@@ -276,7 +296,7 @@ NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
     }
     ULONG maximum;
     bool created;
-    if (auto error = public_access(name, 3, maximum, &created)) return error;
+    if (auto error = public_access(__func__, name, 3, maximum, &created)) return error;
     const auto size = static_cast<ULONG>(arg_at(tf, 2));
     if (size > maximum || size > 4096) return STATUS_INVALID_PARAMETER;
     const auto* buffer = reinterpret_cast<const void*>(arg_at(tf, 1));
@@ -286,7 +306,7 @@ NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
     std::shared_ptr<NtObject> event;
     {
         std::lock_guard lock(wnf_mutex);
-        if (auto error = data_contract(name, created, type_id ? type : nullptr, arg_at(tf, 4)))
+        if (auto error = data_contract(__func__, name, created, type_id ? type : nullptr, arg_at(tf, 4)))
             return error;
         auto it = states.find(name);
         const auto current_stamp = it == states.end() ? 0 : it->second.stamp;
@@ -307,10 +327,16 @@ NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
 NTSTATUS sys_NtDeleteWnfStateData(TrapFrame& tf) {
     uint64_t name;
     if (auto error = input_name(tf, name)) return error;
-    if (arg_at(tf, 1)) return STATUS_NOT_SUPPORTED;
+    const auto scope = arg_at(tf, 1);
+    if (scope) {
+        std::lock_guard lock(wnf_mutex);
+        if (auto error = data_contract(__func__, name, false, nullptr, scope)) return error;
+    }
     ULONG maximum;
-    if (auto error = public_access(name, 2, maximum)) return error;
+    bool created;
+    if (auto error = public_access(__func__, name, 2, maximum, &created)) return error;
     std::lock_guard lock(wnf_mutex);
+    if (auto error = data_contract(__func__, name, created, nullptr, scope)) return error;
     auto it = states.find(name);
     if (it != states.end()) {
         it->second.data.clear();

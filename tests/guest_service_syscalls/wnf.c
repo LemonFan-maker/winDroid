@@ -25,6 +25,7 @@ NT(NtCreateWnfStateName, 0x00d4, H *, U, U, unsigned char, const WnfTypeId *, U,
 NT(NtDeleteWnfStateName, 0x00e1, const H *)
 NT(NtDeleteWnfStateData, 0x00e0, const H *, const void *)
 NT(NtQueryWnfStateData, 0x0170, const H *, const WnfTypeId *, const void *, U *, void *, U *)
+NT(NtQueryWnfStateNameInformation, 0x0171, const H *, U, const void *, void *, U)
 NT(NtUpdateWnfStateData, 0x01e1, const H *, const void *, U, const WnfTypeId *, const void *, U, U)
 NT(NtCreateEvent, 0x0048, H *, U, const void *, U, unsigned char)
 NT(NtSetWnfProcessNotificationEvent, 0x01c5, H)
@@ -154,6 +155,38 @@ static void notifications(const H *name) {
     CHECK(NtGetCompleteWnfStateSubscription(0, 0, 0, 0, &delivery, sizeof(delivery)) == 0x8000001au);
     check_value(name, &type, 2, replacement);
     CHECK(!NtUnsubscribeWnfStateChange(name));
+    H process = 0;
+    U sd[5] = {0x80040001u, 0, 0, 0, 0};
+    const void *self = (const void *)(H)-1;
+    CHECK(!NtCreateWnfStateName(&process, 3, 3, 0, &type, 4, sd));
+    CHECK(!NtSubscribeWnfStateChange(&process, 0, 1, &id) && id);
+    const H process_id = id;
+    U info = 99;
+    CHECK(!NtQueryWnfStateNameInformation(&process, 1, self, &info, 4) && info == 1);
+    CHECK(!NtQueryWnfStateNameInformation(&process, 2, self, &info, 4) && info == 1);
+    CHECK(!NtUpdateWnfStateData(&process, &payload, 4, &type, self, 0, 1));
+    CHECK(!NtWaitForSingleObject(event, 0, &now));
+    CHECK(!NtQueryWnfStateNameInformation(&process, 2, self, &info, 4) && !info);
+    CHECK(NtDeleteWnfStateData(&process, (const void *)(H)-2) == 0xc00000bbu);
+    CHECK(NtUpdateWnfStateData(&process, &replacement, 4, &other_type, self, 1, 1) == 0xc00000bbu);
+    CHECK(NtWaitForSingleObject(event, 0, &now) == 0x102);
+    CHECK(!NtGetCompleteWnfStateSubscription(0, 0, 0, 0, &delivery, sizeof(delivery)));
+    CHECK(delivery.id == process_id && delivery.name == process && delivery.stamp == 1 && delivery.data == payload);
+    CHECK(!NtDeleteWnfStateData(&process, self));
+    CHECK(!NtQueryWnfStateNameInformation(&process, 1, self, &info, 4) && info == 1);
+    CHECK(!NtQueryWnfStateNameInformation(&process, 2, self, &info, 4) && info == 1);
+    CHECK(NtWaitForSingleObject(event, 0, &now) == 0x102);
+    CHECK(NtGetCompleteWnfStateSubscription(0, 0, 0, 0, &delivery, sizeof(delivery)) == 0x8000001au);
+    CHECK(NtGetCompleteWnfStateSubscription(&process, &process_id, 1, 0, 0, 0) == 0xc000000du);
+    CHECK(NtUpdateWnfStateData(&process, &replacement, 4, &type, self, 1, 1) == 0xc0000001u);
+    CHECK(NtWaitForSingleObject(event, 0, &now) == 0x102);
+    CHECK(!NtUpdateWnfStateData(&process, &replacement, 4, &type, self, 0, 1));
+    CHECK(!NtWaitForSingleObject(event, 0, &now));
+    CHECK(!NtGetCompleteWnfStateSubscription(0, 0, 0, 0, &delivery, sizeof(delivery)));
+    CHECK(delivery.id == process_id && delivery.name == process && delivery.stamp == 1 && delivery.data == replacement);
+    CHECK(!NtGetCompleteWnfStateSubscription(&process, &process_id, 1, 0, 0, 0));
+    CHECK(!NtUnsubscribeWnfStateChange(&process));
+    CHECK(!NtDeleteWnfStateName(&process));
     CHECK(!NtClose(event));
 }
 #endif
@@ -162,12 +195,21 @@ static void explicit_scopes(const void *sd) {
     const void *self = (const void *)(H)-1;
     U session = 0;
     const U sid[3] = {0x101, 0x01000000, 0};
+    H stale = 0;
+    CHECK(!NtCreateEvent(&stale, 0x1f0003, 0, 1, 0));
+    CHECK(!NtClose(stale));
+    const void *unsupported_scopes[] = {&session, sid, (const void *)1, (const void *)(H)-2, (const void *)stale};
     for (U scope = 0; scope < 5; ++scope) {
         H name = 0;
         CHECK(!NtCreateWnfStateName(&name, scope == 3 ? 2 : 3, scope, 0, &type, 4, sd));
         CHECK(!NtUpdateWnfStateData(&name, &payload, 4, &type, 0, 0, 1));
         U stamp = 99, size = 4, output = 0xdeadbeef;
         U change = 1;
+        U info = 99;
+        CHECK(!NtQueryWnfStateNameInformation(&name, 0, 0, &info, 4) && info == 1);
+        info = 99;
+        CHECK(NtQueryWnfStateNameInformation(&name, 0, self, &info, 4) == 0xc00000bbu && info == 99);
+        CHECK(NtQueryWnfStateNameInformation(&name, 3, 0, &info, 4) == 0xc00000bbu && info == 99);
         if (scope == 3) {
             CHECK(!NtQueryWnfStateData(&name, &type, self, &stamp, &output, &size));
             CHECK(stamp == 1 && size == 4 && output == payload);
@@ -180,24 +222,40 @@ static void explicit_scopes(const void *sd) {
             CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, self, 2, 1) == 0xc0000001u);
             CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &other_type, self, 3, 1) == 0xc00000bbu);
             change = 3;
+            CHECK(!NtQueryWnfStateNameInformation(&name, 1, self, &info, 4) && !info);
+            CHECK(!NtQueryWnfStateNameInformation(&name, 2, self, &info, 4) && info == 1);
+            CHECK(NtQueryWnfStateNameInformation(&name, 1, self, (void *)&readonly_count, 4) == 0xc0000005u);
+            CHECK(NtQueryWnfStateNameInformation(&name, 2, self, (void *)1, 4) == 0xc0000005u);
         } else {
             CHECK(NtQueryWnfStateData(&name, &type, self, &stamp, &output, &size) == 0xc00000bbu);
             CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, self, 1, 1) == 0xc00000bbu);
             CHECK(stamp == 99 && size == 4 && output == 0xdeadbeef);
+            CHECK(NtQueryWnfStateNameInformation(&name, 1, self, &info, 4) == 0xc00000bbu && info == 99);
+            CHECK(NtQueryWnfStateNameInformation(&name, 2, self, &info, 4) == 0xc00000bbu && info == 99);
+            CHECK(NtDeleteWnfStateData(&name, self) == 0xc00000bbu);
         }
         stamp = 99;
         size = 4;
         output = 0xdeadbeef;
-        CHECK(NtQueryWnfStateData(&name, &type, &session, &stamp, &output, &size) == 0xc00000bbu);
-        CHECK(NtQueryWnfStateData(&name, &type, sid, &stamp, &output, &size) == 0xc00000bbu);
-        CHECK(NtQueryWnfStateData(&name, &type, (const void *)1, &stamp, &output, &size) == 0xc00000bbu);
-        CHECK(NtQueryWnfStateData(&name, &type, (const void *)(H)-2, &stamp, &output, &size) == 0xc00000bbu);
-        CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, &session, change, 1) == 0xc00000bbu);
-        CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, sid, change, 1) == 0xc00000bbu);
-        CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, (const void *)1, change, 1) == 0xc00000bbu);
-        CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, (const void *)(H)-2, change, 1) == 0xc00000bbu);
+        for (U i = 0; i < sizeof(unsupported_scopes) / sizeof(unsupported_scopes[0]); ++i) {
+            const void *invalid_scope = unsupported_scopes[i];
+            CHECK(NtQueryWnfStateData(&name, &type, invalid_scope, &stamp, &output, &size) == 0xc00000bbu);
+            CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, invalid_scope, change, 1) == 0xc00000bbu);
+            info = 99;
+            CHECK(NtQueryWnfStateNameInformation(&name, 1, invalid_scope, &info, 4) == 0xc00000bbu && info == 99);
+            CHECK(NtQueryWnfStateNameInformation(&name, 2, invalid_scope, &info, 4) == 0xc00000bbu && info == 99);
+            CHECK(NtDeleteWnfStateData(&name, invalid_scope) == 0xc00000bbu);
+        }
         CHECK(stamp == 99 && size == 4 && output == 0xdeadbeef);
         check_value(&name, &type, change, payload);
+        if (scope == 3) {
+            CHECK(!NtDeleteWnfStateData(&name, self));
+            CHECK(!NtQueryWnfStateData(&name, &type, self, &stamp, &output, &size));
+            CHECK(!stamp && !size && output == 0xdeadbeef);
+            CHECK(NtUpdateWnfStateData(&name, &replacement, 4, &type, self, change, 1) == 0xc0000001u);
+            CHECK(!NtUpdateWnfStateData(&name, &payload, 4, &type, self, 0, 1));
+            check_value(&name, &type, 1, payload);
+        }
         CHECK(!NtDeleteWnfStateName(&name));
     }
 }

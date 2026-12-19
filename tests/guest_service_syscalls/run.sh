@@ -60,7 +60,7 @@ for guest in files queries wnf; do
   run_guest "$guest" raw
 done
 
-build_dynamic_guest wnf 'NtWriteFile NtClose NtTerminateProcess NtCreateWnfStateName NtDeleteWnfStateName NtDeleteWnfStateData NtQueryWnfStateData NtUpdateWnfStateData NtCreateEvent NtSetWnfProcessNotificationEvent NtSubscribeWnfStateChange NtUnsubscribeWnfStateChange NtGetCompleteWnfStateSubscription NtWaitForSingleObject NtAllocateVirtualMemory NtProtectVirtualMemory NtFreeVirtualMemory'
+build_dynamic_guest wnf 'NtWriteFile NtClose NtTerminateProcess NtCreateWnfStateName NtDeleteWnfStateName NtDeleteWnfStateData NtQueryWnfStateData NtQueryWnfStateNameInformation NtUpdateWnfStateData NtCreateEvent NtSetWnfProcessNotificationEvent NtSubscribeWnfStateChange NtUnsubscribeWnfStateChange NtGetCompleteWnfStateSubscription NtWaitForSingleObject NtAllocateVirtualMemory NtProtectVirtualMemory NtFreeVirtualMemory'
 run_guest wnf dynamic
 
 build_guest pkg
@@ -104,7 +104,7 @@ if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.
         NtUserGetClipboardSequenceNumber NtUserGetClipboardOwner \
         NtUserOpenClipboard NtUserCloseClipboard NtUserEmptyClipboard \
         NtGdiCreateRectRgn NtGdiDeleteObjectApp >"$tmp/w32_u.def"
-    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu CreateWindowExW DestroyWindow GetWindowRect ShowWindow SetWindowPos GetClientRect GetParent IsChild SetParent RegisterClassExW DefWindowProcW >"$tmp/w32_usr.def"
+    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu CreateWindowExW DestroyWindow GetWindowRect ShowWindow SetWindowPos GetClientRect GetParent GetWindow IsChild SetParent RegisterClassExW DefWindowProcW >"$tmp/w32_usr.def"
     printf '%s\n' 'LIBRARY kernel32.dll' EXPORTS GetLastError >"$tmp/w32_k32.def"
     llvm-dlltool -m arm64 -d "$tmp/w32_nt.def" -l "$tmp/w32_nt.lib"
     llvm-dlltool -m arm64 -d "$tmp/w32_u.def" -l "$tmp/w32_u.lib"

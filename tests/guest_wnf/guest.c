@@ -200,6 +200,42 @@ static void exercise(void) {
 }
 #endif
 
+static void process_scope(void) {
+    const void *self = (const void *)~(H)0;
+    const void *thread = (const void *)(H)-2;
+    const U type[4] = {0x12345678, 0x9abcdef0, 0x10203040, 0x50607080};
+    const U wrong_type[4] = {0x12345678, 0x9abcdef0, 0x10203040, 0x50607081};
+    U sd[5] = {0x80040001u, 0, 0, 0, 0};
+    H name = 0;
+    U info = 99, size = 4, stamp = 99, output = 0xdeadbeef;
+    CHECK(!NtCreateWnfStateName(&name, 3, 3, 0, type, 4, sd) && name);
+    CHECK(!NtUpdateWnfStateData(&name, &payload, 4, type, self, 0, 1));
+    CHECK(NtQueryWnfStateNameInformation(&name, 0, self, &info, 4) == 0xc00000bb && info == 99);
+    CHECK(!NtQueryWnfStateNameInformation(&name, 1, self, &info, 4) && !info);
+    CHECK(!NtQueryWnfStateNameInformation(&name, 2, self, &info, 4) && info == 1);
+    CHECK(NtQueryWnfStateNameInformation(&name, 1, self, (void *)&payload, 4) == 0xc0000005);
+    CHECK(NtDeleteWnfStateData(&name, thread) == 0xc00000bb);
+    info = 99;
+    CHECK(NtQueryWnfStateNameInformation(&name, 1, thread, &info, 4) == 0xc00000bb && info == 99);
+    CHECK(NtQueryWnfStateNameInformation(&name, 2, thread, &info, 4) == 0xc00000bb && info == 99);
+    CHECK(NtQueryWnfStateData(&name, wrong_type, self, &stamp, &output, &size) == 0xc00000bb);
+    CHECK(stamp == 99 && size == 4 && output == 0xdeadbeef);
+    CHECK(NtUpdateWnfStateData(&name, &info, 4, wrong_type, self, 1, 1) == 0xc00000bb);
+    CHECK(!NtQueryWnfStateData(&name, type, self, &stamp, &output, &size));
+    CHECK(stamp == 1 && size == 4 && output == payload);
+    CHECK(!NtDeleteWnfStateData(&name, self));
+    CHECK(!NtQueryWnfStateNameInformation(&name, 0, 0, &info, 4) && info == 1);
+    CHECK(!NtQueryWnfStateData(&name, type, self, &stamp, &output, &size));
+    CHECK(!stamp && !size && output == payload);
+    CHECK(NtUpdateWnfStateData(&name, &info, 4, type, self, 1, 1) == 0xc0000001);
+    CHECK(!NtUpdateWnfStateData(&name, &payload, 4, type, self, 0, 1));
+    size = 4;
+    CHECK(!NtQueryWnfStateData(&name, type, 0, &stamp, &output, &size));
+    CHECK(stamp == 1 && size == 4 && output == payload);
+    CHECK(!NtDeleteWnfStateName(&name));
+    SAY("[PASS] WNF owned process scope, typed errors and delete reuse");
+}
+
 void Entry(void) {
     const H canary = 0x1234567887654321ULL;
     H name = rpc, id = canary;
@@ -224,6 +260,7 @@ void Entry(void) {
     CHECK(!stamp && value == 1 && !size);
     CHECK(NtUpdateWnfStateData(&writable, &name, 8, 0, 0, 0, 0) == 0xc000000d);
     exercise();
+    process_scope();
     size = 2;
     CHECK(NtQueryWnfStateData(&writable, 0, 0, &stamp, &value, &size) == 0xc0000023);
     CHECK(size == 4 && stamp && value == 1);
