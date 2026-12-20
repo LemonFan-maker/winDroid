@@ -54,7 +54,8 @@ void refresh_kuser_shared_data_time(KUSER_SHARED_DATA* data) {
     auto mono_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(now_mono).count());
     write_ksystem_time(data->InterruptTime, mono_ns / 100ULL);
-    write_ksystem_time(data->TickCount, mono_ns / 1000000ULL);
+    // 15.625ms ticks matching 0x0FA00000 multiplier
+    write_ksystem_time(data->TickCount, mono_ns / 15625000ULL);
     data->TickCountLowDeprecated = data->TickCount.LowPart;
 }
 

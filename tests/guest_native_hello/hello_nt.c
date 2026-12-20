@@ -757,6 +757,15 @@ void NtProcessStartup(void* peb_arg) {
     if (cpy == 0 || kusd_qpf != 10000000ULL) {
         fail_and_exit(h_out, "KUSER_SHARED_DATA CyclesPerYield/QpcFrequency mismatch!", 67);
     }
+    uint32_t tc_mult = *(const volatile uint32_t*)(kusd + 0x004);
+    uint64_t intr_ms = (((uint64_t)*(const volatile uint32_t*)(kusd + 0x00C) << 32) |
+        *(const volatile uint32_t*)(kusd + 0x008)) / 10000ULL;
+    uint64_t tc_raw = ((uint64_t)*(const volatile uint32_t*)(kusd + 0x324) << 32) |
+        *(const volatile uint32_t*)(kusd + 0x320);
+    uint64_t tc_ms = (tc_raw * (uint64_t)tc_mult) >> 24;
+    if (tc_mult != 0x0FA00000u || tc_ms > intr_ms || intr_ms - tc_ms > 20ULL) {
+        fail_and_exit(h_out, "KUSER_SHARED_DATA TickCount scale mismatch!", 69);
+    }
     if (NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0) {
         fail_and_exit(h_out, "NtSetInformationVirtualMemory failed!", 68);
     }
