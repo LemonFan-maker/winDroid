@@ -7,6 +7,7 @@
 #include "ntkernel/win32k.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -3109,7 +3110,42 @@ NTSTATUS sys_NtDCompositionWaitForChannel(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiDdDDISetProcessDeviceRemovalSupport(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
-NTSTATUS sys_NtDxgkIsFeatureEnabled(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
+
+struct D3dkmtIsFeatureEnabled {
+    uint32_t adapter;
+    uint32_t feature_id;
+    uint16_t version;
+    uint16_t result_value;
+};
+static_assert(sizeof(D3dkmtIsFeatureEnabled) == 12);
+static_assert(alignof(D3dkmtIsFeatureEnabled) == 4);
+static_assert(offsetof(D3dkmtIsFeatureEnabled, adapter) == 0);
+static_assert(offsetof(D3dkmtIsFeatureEnabled, feature_id) == 4);
+static_assert(offsetof(D3dkmtIsFeatureEnabled, version) == 8);
+static_assert(offsetof(D3dkmtIsFeatureEnabled, result_value) == 10);
+
+NTSTATUS sys_NtDxgkIsFeatureEnabled(TrapFrame& tf) {
+    auto* request =
+        reinterpret_cast<D3dkmtIsFeatureEnabled*>(arg_at(tf, 0));
+    if (!request ||
+        !readable_user_buffer(request, sizeof(*request)) ||
+        !writable_user_buffer(request, sizeof(*request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtIsFeatureEnabled parameters{};
+    std::memcpy(&parameters, request, sizeof(parameters));
+    if (parameters.adapter != 0 && parameters.adapter != 0x1001u) {
+        std::fprintf(stderr,
+            "[DXGK] IsFeatureEnabled adapter=0x%x invalid\n",
+            parameters.adapter);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const uint16_t zero = 0;
+    std::memcpy(reinterpret_cast<uint8_t*>(request) +
+        offsetof(D3dkmtIsFeatureEnabled, version), &zero, sizeof(zero));
+    std::memcpy(reinterpret_cast<uint8_t*>(request) +
+        offsetof(D3dkmtIsFeatureEnabled, result_value), &zero, sizeof(zero));
+    return STATUS_SUCCESS;
+}
 NTSTATUS sys_NtDCompositionGetFrameStatistics(TrapFrame& tf) {
     auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 0));
     if (out) std::memset(out, 0, 32);

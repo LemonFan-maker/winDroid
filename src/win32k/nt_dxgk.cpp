@@ -102,6 +102,17 @@ struct D3dkmtAdapterUniqueGuid {
     uint16_t text[40];
 };
 
+struct D3dddiQueryRegistryInfo {
+    uint32_t query_type;
+    uint32_t query_flags;
+    uint16_t value_name[260];
+    uint32_t value_type;
+    uint32_t physical_adapter_index;
+    uint32_t output_value_size;
+    uint32_t status;
+    uint64_t output;
+};
+
 static_assert(sizeof(D3dkmtLuid) == 8);
 static_assert(sizeof(D3dkmtAdapterInfo) == 20);
 static_assert(sizeof(D3dkmtEnumAdapters2) == 16);
@@ -153,6 +164,16 @@ static_assert(offsetof(D3dkmtDriverVersionRender, version) == 0);
 static_assert(sizeof(D3dkmtAdapterUniqueGuid) == 80);
 static_assert(alignof(D3dkmtAdapterUniqueGuid) == 2);
 static_assert(offsetof(D3dkmtAdapterUniqueGuid, text) == 0);
+static_assert(sizeof(D3dddiQueryRegistryInfo) == 552);
+static_assert(alignof(D3dddiQueryRegistryInfo) == 8);
+static_assert(offsetof(D3dddiQueryRegistryInfo, query_type) == 0);
+static_assert(offsetof(D3dddiQueryRegistryInfo, query_flags) == 4);
+static_assert(offsetof(D3dddiQueryRegistryInfo, value_name) == 8);
+static_assert(offsetof(D3dddiQueryRegistryInfo, value_type) == 528);
+static_assert(offsetof(D3dddiQueryRegistryInfo, physical_adapter_index) == 532);
+static_assert(offsetof(D3dddiQueryRegistryInfo, output_value_size) == 536);
+static_assert(offsetof(D3dddiQueryRegistryInfo, status) == 540);
+static_assert(offsetof(D3dddiQueryRegistryInfo, output) == 544);
 
 constexpr uint32_t kWarpAdapter = 0x1001u;
 constexpr D3dkmtLuid kWarpLuid{0x57415250u, 1};
@@ -221,6 +242,30 @@ void write_utf16(uint16_t *output, size_t capacity, const char *text) {
     output[i] = 0;
 }
 
+void log_query_registry(const D3dkmtQueryAdapterInfo &request) {
+    if (request.data_size < sizeof(D3dddiQueryRegistryInfo) ||
+        !readable_user_buffer(request.data, sizeof(D3dddiQueryRegistryInfo))) {
+        std::fprintf(stderr,
+            "[DXGK] unsupported adapter query type=%u: driver installation/registry unavailable; size=%u unreadable or truncated\n",
+            request.type, request.data_size);
+        return;
+    }
+    D3dddiQueryRegistryInfo info{};
+    std::memcpy(&info, request.data, sizeof(info));
+    char name[64];
+    size_t i = 0;
+    for (; i + 1 < sizeof(name) && i < 260 && info.value_name[i]; ++i) {
+        const uint16_t ch = info.value_name[i];
+        name[i] = ch >= 0x20 && ch <= 0x7e ? static_cast<char>(ch) : '?';
+    }
+    name[i] = 0;
+    std::fprintf(stderr,
+        "[DXGK] unsupported adapter query type=%u: driver installation/registry unavailable; query_type=%u flags=0x%x value_type=%u physical_adapter_index=%u output_value_size=%u status=0x%08x name=\"%s\"\n",
+        request.type, info.query_type, info.query_flags, info.value_type,
+        info.physical_adapter_index, info.output_value_size, info.status,
+        name);
+}
+
 NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     if (request.adapter != kWarpAdapter)
         return STATUS_INVALID_HANDLE;
@@ -278,8 +323,12 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         break;
     }
     if (unsupported) {
-        std::fprintf(stderr, "[DXGK] unsupported adapter query type=%u: %s\n",
-            request.type, unsupported);
+        if (request.type == kQueryRegistry) {
+            log_query_registry(request);
+        } else {
+            std::fprintf(stderr, "[DXGK] unsupported adapter query type=%u: %s\n",
+                request.type, unsupported);
+        }
         return STATUS_INVALID_INFO_CLASS;
     }
     if (request.data_size < required)
