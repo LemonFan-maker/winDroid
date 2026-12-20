@@ -59,6 +59,17 @@ struct CloseAdapter {
     U adapter;
 };
 
+struct IsFeatureEnabledResult {
+    uint16_t version;
+    uint16_t value;
+};
+
+struct IsFeatureEnabled {
+    U adapter;
+    U feature_id;
+    struct IsFeatureEnabledResult result;
+};
+
 struct AdapterType {
     U value;
 };
@@ -176,6 +187,7 @@ NT(NtGdiDdDDIOpenAdapterFromLuid, 0xffff, struct OpenAdapterFromLuid *)
 NT(NtGdiDdDDIQueryAdapterInfo, 0xffff, struct QueryAdapterInfo *)
 NT(NtGdiDdDDICloseAdapter, 0xffff, struct CloseAdapter *)
 NT(NtDxgkGetProperties, 0xffff, void *)
+NT(NtDxgkIsFeatureEnabled, 0xffff, struct IsFeatureEnabled *)
 NT(NtAllocateVirtualMemory, 0x18, H, void **, H, H *, U, U)
 NT(NtFreeVirtualMemory, 0x1e, H, void **, H *, U)
 
@@ -207,6 +219,22 @@ _Static_assert(offsetof(struct QueryDeviceIds, device_ids) == 4,
 _Static_assert(sizeof(struct PhysicalAdapterCount) == 4,
     "physical adapter count layout");
 _Static_assert(sizeof(struct CloseAdapter) == 4, "close adapter layout");
+_Static_assert(sizeof(struct IsFeatureEnabledResult) == 4,
+    "feature enabled result layout");
+_Static_assert(offsetof(struct IsFeatureEnabledResult, version) == 0,
+    "feature enabled version offset");
+_Static_assert(offsetof(struct IsFeatureEnabledResult, value) == 2,
+    "feature enabled value offset");
+_Static_assert(sizeof(struct IsFeatureEnabled) == 12,
+    "feature enabled request layout");
+_Static_assert(_Alignof(struct IsFeatureEnabled) == 4,
+    "feature enabled request alignment");
+_Static_assert(offsetof(struct IsFeatureEnabled, adapter) == 0,
+    "feature enabled adapter offset");
+_Static_assert(offsetof(struct IsFeatureEnabled, feature_id) == 4,
+    "feature enabled id offset");
+_Static_assert(offsetof(struct IsFeatureEnabled, result) == 8,
+    "feature enabled result offset");
 _Static_assert(sizeof(struct UmdFilenameInfo) == 524, "UMD filename layout");
 _Static_assert(offsetof(struct UmdFilenameInfo, filename) == 4,
     "UMD filename offset");
@@ -313,6 +341,60 @@ static void check_rejected_query(struct QueryAdapterInfo *query, U status,
     const uint8_t *expected_bytes = expected;
     for (U i = 0; i < size; ++i)
         CHECK(actual_bytes[i] == expected_bytes[i]);
+}
+
+static void set_wide_ascii(uint16_t *wide, U capacity, const char *ascii) {
+    U i = 0;
+    for (; i + 1 < capacity && ascii[i]; ++i)
+        wide[i] = (uint8_t)ascii[i];
+    wide[i] = 0;
+}
+
+static void check_registry_layout(U adapter, U query_type, U value_type,
+    const char *name, int sentinel) {
+    struct {
+        struct QueryRegistryInfo info;
+        uint8_t tail[16];
+    } buffer;
+    for (U i = 0; i < sizeof(buffer); ++i)
+        ((uint8_t *)&buffer)[i] = sentinel ? (uint8_t)(i * 7 + 0x31) : 0;
+    buffer.info.query_type = query_type;
+    buffer.info.query_flags = 0;
+    set_wide_ascii(buffer.info.value_name, 260, name);
+    buffer.info.value_type = value_type;
+    buffer.info.physical_adapter_index = 0;
+    buffer.info.output_value_size = 0;
+    buffer.info.status = 0;
+    CHECK(wide_eq_ascii(buffer.info.value_name, name));
+    uint8_t before[sizeof(buffer)];
+    for (U i = 0; i < sizeof(buffer); ++i)
+        before[i] = ((const uint8_t *)&buffer)[i];
+    struct QueryAdapterInfo query = {adapter, KMTQAITYPE_QUERYREGISTRY,
+        &buffer.info, sizeof(buffer.info)};
+    check_rejected_query(&query, 0xc0000003u, &buffer, before, sizeof(buffer));
+}
+
+static void check_is_feature_enabled(U adapter, U feature_id, U expected_status,
+    int clear_result) {
+    struct {
+        struct IsFeatureEnabled request;
+        uint8_t tail[16];
+    } buffer;
+    uint8_t before[sizeof(buffer)];
+    for (U i = 0; i < sizeof(buffer); ++i)
+        ((uint8_t *)&buffer)[i] = (uint8_t)(i * 7 + 0x31);
+    buffer.request.adapter = adapter;
+    buffer.request.feature_id = feature_id;
+    for (U i = 0; i < sizeof(buffer); ++i)
+        before[i] = ((const uint8_t *)&buffer)[i];
+    CHECK(NtDxgkIsFeatureEnabled(&buffer.request) == expected_status);
+    for (U i = 0; i < sizeof(buffer); ++i) {
+        const U value = ((const uint8_t *)&buffer)[i];
+        if (clear_result && i >= 8 && i < 12)
+            CHECK(value == 0);
+        else
+            CHECK(value == before[i]);
+    }
 }
 
 void Entry(void) {
@@ -894,6 +976,18 @@ void Entry(void) {
                 sizeof(registry));
         }
     }
+    const char *registry_observed_names[] = {"DXCoreAttributes", "DXAttributes"};
+    for (U i = 0; i < sizeof(registry_observed_names) /
+        sizeof(registry_observed_names[0]); ++i) {
+        for (U sentinel = 0; sentinel < 2; ++sentinel) {
+            check_registry_layout(open.adapter, D3DDDI_QUERYREGISTRY_ADAPTERKEY,
+                7, registry_observed_names[i], sentinel);
+        }
+    }
+    for (U sentinel = 0; sentinel < 2; ++sentinel) {
+        check_registry_layout(open.adapter, D3DDDI_QUERYREGISTRY_SERVICEKEY, 1,
+            "DXCoreAttributes", sentinel);
+    }
 
     struct NodePerfData node_perf;
     struct AdapterPerfData adapter_perf;
@@ -947,6 +1041,26 @@ void Entry(void) {
         0xc0000005u);
     CHECK(NtGdiDdDDIQueryAdapterInfo(0) == 0xc0000005u);
     CHECK(NtDxgkGetProperties(0) == 0xc0000002u);
+
+    const U feature_adapters[] = {0, 0x1001u};
+    const U feature_ids[] = {0, 1, 0x0fffffffu, 0x10000000u, 0x10000001u,
+        0x20000005u, 0x30000007u, 0x40000000u, 0xffffffffu};
+    for (U i = 0; i < sizeof(feature_adapters) / sizeof(U); ++i) {
+        for (U j = 0; j < sizeof(feature_ids) / sizeof(U); ++j)
+            check_is_feature_enabled(feature_adapters[i], feature_ids[j], 0, 1);
+    }
+    check_is_feature_enabled(0xdeadbeefu, 1, 0xc000000du, 0);
+    CHECK(NtDxgkIsFeatureEnabled(0) == 0xc0000005u);
+    CHECK(NtDxgkIsFeatureEnabled((struct IsFeatureEnabled *)(uintptr_t)1) ==
+        0xc0000005u);
+    const uint8_t *readonly_bytes = readonly_page;
+    for (U i = 0; i < 12; ++i)
+        CHECK(readonly_bytes[i] == 0);
+    CHECK(NtDxgkIsFeatureEnabled((struct IsFeatureEnabled *)readonly_page) ==
+        0xc0000005u);
+    for (U i = 0; i < 12; ++i)
+        CHECK(readonly_bytes[i] == 0);
+
     readonly_size = 0;
     CHECK(NtFreeVirtualMemory((H)-1, &readonly_page, &readonly_size, 0x8000) == 0);
     PASS("DXGK software adapter enumeration, query and close");
