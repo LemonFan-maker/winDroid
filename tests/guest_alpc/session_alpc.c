@@ -240,6 +240,14 @@ void Entry(void) {
     CHECK(!unused && size == 44 && early.guard == 0xabcdef01, 45);
     CHECK(exchange(listener, 0, 0, 0, &early, &size, 0, &short_wait) == 0x102u, 46);
     CHECK(size == 44 && early.value == 0xcafecafe, 47);
+    Msg self_post = {.length = 4, .total = 44, .value = 0x20202020, .guard = 0xabcdef01};
+    CHECK(!exchange(listener, 0x10000, &self_post, 0, 0, 0, 0, 0) && self_post.id, 136);
+    Msg self_got = {.guard = 0xabcdef01};
+    H self_size = 44;
+    CHECK(!exchange(listener, 0, 0, 0, &self_got, &self_size, 0, &short_wait), 137);
+    CHECK(self_got.guard == 0xabcdef01 && self_got.id == self_post.id, 138);
+    check_msg(&self_got, self_size, 1, 0x20202020);
+    CHECK(exchange(listener, 0, 0, 0, &early, &size, 0, &short_wait) == 0x102u, 139);
     SAY("READY");
     Msg m = {.guard = 0xabcdef01};
     H len = 40;

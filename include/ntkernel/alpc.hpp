@@ -152,6 +152,7 @@ class Broker {
         bool async_connect = false;
         Endpoint async_client = 0;
         std::optional<Bytes> view{};
+        bool self_post = false;
     };
     struct ClientReply {
         Endpoint client_port;
@@ -206,11 +207,13 @@ class Broker {
                 done_.push_back({r->call, Code::too_small, Event::receive, listener, 0, 0, required, {}});
             } else {
                 const auto target = p->client_port ? ports_.at(p->client_port).peer : listener;
-                const auto kind = p->client_port ? Event::request : Event::connection;
+                const auto kind = p->self_post ? Event::request :
+                    (p->client_port ? Event::request : Event::connection);
                 done_.push_back({r->call, Code::ok, kind, target, p->id, p->wait.call.client,
                     required, std::move(p->body), p->wait.call.tid, ports_.at(target).context,
                     p->work_ticket, std::move(p->handle), std::move(p->view)});
-                p->delivered = true;
+                if (p->self_post) pending_.erase(p);
+                else p->delivered = true;
             }
             r = receivers_.erase(r);
         }
@@ -459,18 +462,23 @@ public:
     Code request_async(Client owner, Endpoint port, uint32_t tid, Bytes body,
         std::optional<uint64_t> ticket, uint64_t message_context, Endpoint& out_id,
         std::optional<HandleTransfer> handle = {}, std::optional<Bytes> view = {}) {
-        auto code = check(owner, port, Role::client);
-        if (code != Code::ok) return code;
-        const auto& client = ports_.at(port);
-        if (!client.peer) return Code::closed;
-        if (client.limit < header_size || client.limit > max_total) return Code::invalid;
-        if (body.size() > client.limit - header_size) return Code::too_large;
+        auto it = ports_.find(port);
+        if (it == ports_.end()) return Code::missing;
+        if (it->second.owner != owner) return Code::denied;
+        const auto& info = it->second;
+        if (info.role != Role::client && info.role != Role::listener) return Code::invalid;
+        if (info.role == Role::client && !info.peer) return Code::closed;
+        if (info.limit < header_size || info.limit > max_total) return Code::invalid;
+        if (body.size() > info.limit - header_size) return Code::too_large;
         if (!next_message_ || pending_.size() >= max_entries) return Code::quota;
         const Message id = next_message_++;
-        pending_.push_back({{Call{owner, 0, tid}, client.listener, 0, UINT64_MAX},
-            port, id, false, std::move(body), client.limit, ticket, true, message_context,
-            std::move(handle), false, 0, std::move(view)});
-        match(client.listener);
+        const bool is_self = info.role == Role::listener;
+        const Endpoint listener = is_self ? port : info.listener;
+        const Endpoint client_port = is_self ? 0 : port;
+        pending_.push_back({{Call{owner, 0, tid}, listener, 0, UINT64_MAX},
+            client_port, id, false, std::move(body), info.limit, ticket, true, message_context,
+            std::move(handle), false, 0, std::move(view), is_self});
+        match(listener);
         out_id = id;
         return Code::ok;
     }
