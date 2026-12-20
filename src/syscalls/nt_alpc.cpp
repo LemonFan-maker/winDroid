@@ -42,6 +42,11 @@ bool is_theme_port(const std::string& name) {
     return name.size() == sizeof(port) - 1 && !strcasecmp(name.c_str(), port);
 }
 
+bool is_fontcache_port(const std::string& name) {
+    constexpr char port[] = "\\BaseNamedObjects\\FontCachePort";
+    return name.size() == sizeof(port) - 1 && !strcasecmp(name.c_str(), port);
+}
+
 bool is_se_lsa_port(const std::string& name) {
     constexpr char port[] = "\\SeLsaCommandPort";
     return name.size() == sizeof(port) - 1 && !strcasecmp(name.c_str(), port);
@@ -68,7 +73,8 @@ NTSTATUS connect_port_common(TrapFrame& tf, bool is_secure) {
             port_name.c_str(), conn_len ? *conn_len : 0u);
     }
 
-    if (is_rpc_port(port_name) || is_theme_port(port_name)) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (is_rpc_port(port_name) || is_theme_port(port_name) || is_fontcache_port(port_name))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
 
     if (client_view && client_view->SectionHandle != 0) {
         auto sec = ObjectManager::instance().get(client_view->SectionHandle);
@@ -1366,7 +1372,7 @@ NTSTATUS sys_NtAlpcConnectPort(TrapFrame& tf) {
         std::fprintf(stderr, "    [AlpcConnectPort] name='%s'\n", port_name.c_str());
     }
     NTSTATUS status = STATUS_SUCCESS;
-    if (is_rpc_port(port_name) || is_theme_port(port_name)) {
+    if (is_rpc_port(port_name) || is_theme_port(port_name) || is_fontcache_port(port_name)) {
         status = connect_alpc(tf, port_name, handle_out, false);
     } else if (is_se_rm_port(port_name)) {
         status = local_rm_connect(tf, port_name, handle_out);
@@ -1407,7 +1413,8 @@ NTSTATUS sys_NtAlpcConnectPortEx(TrapFrame& tf) {
         *handle_out = ObjectManager::instance().insert(std::move(obj));
         return report(STATUS_SUCCESS);
     }
-    if ((is_rpc_port(port_name) || is_theme_port(port_name)) && SessionClient::instance().is_connected()) {
+    if ((is_rpc_port(port_name) || is_theme_port(port_name) || is_fontcache_port(port_name)) &&
+        SessionClient::instance().is_connected()) {
         if (oa.Length != sizeof(oa) || oa.RootDirectory || oa.SecurityDescriptor ||
             oa.SecurityQualityOfService || (oa.Attributes & ~0x40u)) return report(STATUS_NOT_SUPPORTED);
         return report(connect_alpc(tf, port_name, handle_out, true));
@@ -1431,8 +1438,8 @@ NTSTATUS sys_NtAlpcCreatePort(TrapFrame& tf) {
     }
     if (is_se_lsa_port(port_name)) return local_lsa_create(tf, port_name, handle_out);
     auto& session = SessionClient::instance();
-    if ((is_rpc_port(port_name) || is_umdf_port(port_name) || is_theme_port(port_name)) &&
-        session.is_connected()) {
+    if ((is_rpc_port(port_name) || is_umdf_port(port_name) || is_theme_port(port_name) ||
+        is_fontcache_port(port_name)) && session.is_connected()) {
         if (oa.Length != sizeof(oa) || oa.RootDirectory || oa.SecurityQualityOfService ||
             (oa.Attributes & ~0x40u)) return unsupported_alpc("listener attributes", oa.Attributes);
         alpc::Request req{};
@@ -1449,7 +1456,7 @@ NTSTATUS sys_NtAlpcCreatePort(TrapFrame& tf) {
         if (status != STATUS_SUCCESS) return status;
         return install_port(handle_out, port_name, endpoint, generation, port_flags);
     }
-    if (is_theme_port(port_name)) return STATUS_NOT_SUPPORTED;
+    if (is_theme_port(port_name) || is_fontcache_port(port_name)) return STATUS_NOT_SUPPORTED;
     auto obj = std::make_shared<NtObject>();
     obj->type = NtObjectType::Directory;
     obj->name = port_name;

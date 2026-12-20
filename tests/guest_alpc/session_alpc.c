@@ -354,6 +354,18 @@ static H worker(H argument) {
     CHECK(!create(&theme_port, &theme_attr, 0) && theme_port && !close1(theme_port), 65);
     CHECK(connect1(&unused, &theme, 0, 0, 0x20000, 0, &m, &len, 0, 0, &timeout)
         == 0xc0000034u, 66);
+    static const Name fontcache = NAME(L"\\BaseNamedObjects\\FontCachePort");
+    Attr fontcache_attr = {sizeof(Attr), 0, &fontcache, 0x40, 0, 0};
+    H fontcache_port = 0;
+    CHECK(!create(&fontcache_port, &fontcache_attr, 0) && fontcache_port, 121);
+    Msg fc_msg = {.length = 4, .total = 44};
+    H fc_len = sizeof(fc_msg);
+    int64_t short_timeout = -500000;
+    CHECK(exchange(fontcache_port, 0, 0, 0, &fc_msg, &fc_len, 0, &short_timeout)
+        == 0x102u, 122);
+    CHECK(!close1(fontcache_port), 123);
+    CHECK(connect1(&unused, &fontcache, 0, 0, 0x20000, 0, &m, &len, 0, 0, &timeout)
+        == 0xc0000034u, 124);
     CHECK(!unused && len == 44 && m.value == 0x11223344 && m.guard == 0xabcdef01, 67);
     CHECK(connect1(&unused, &port, 0, 0, 0, 1, &m, &len, 0, 0, &timeout) == 0xc0000005u, 61);
     CHECK(!unused && len == 44 && m.value == 0x11223344, 62);

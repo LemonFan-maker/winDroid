@@ -1981,7 +1981,7 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
     constexpr char umdf_prefix[] = "\\umdfcommunicationports\\";
     const bool valid_name = (name.starts_with(rpc_prefix) && name.size() >= sizeof(rpc_prefix)) ||
         (name.starts_with(umdf_prefix) && name.size() >= sizeof(umdf_prefix)) ||
-        name == "\\themeapiport";
+        name == "\\themeapiport" || name == "\\basenamedobjects\\fontcacheport";
     if (named && (!valid_name || name.find(char(0)) != std::string::npos))
         return finish(STATUS_INVALID_PARAMETER);
     const size_t view_off = payload.size() - req.view_size;
