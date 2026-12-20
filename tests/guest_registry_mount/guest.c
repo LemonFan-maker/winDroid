@@ -194,6 +194,16 @@ uint64_t ProbeEntry(void* peb_arg) {
     NtClose(relative);
     NtClose(mounted);
     NtClose(parent);
+    Handle sec_sam, sam_sam;
+    CHECK(create(&sam_sam, 0, L"\\Registry\\Machine\\SAM\\SAM\\AliasProbe", &disposition) == 0);
+    CHECK(set_dword(sam_sam, L"Marker", 0x5A) == 0);
+    CHECK(open(&sec_sam, 0, L"\\Registry\\Machine\\Security\\SAM\\AliasProbe") == 0);
+    CHECK(check_path(sec_sam, L"\\registry\\machine\\sam\\sam\\aliasprobe"));
+    CHECK(check_dword(sec_sam, L"Marker", 0x5A));
+    CHECK(NtDeleteKey(sec_sam) == 0);
+    CHECK(open(&opened, 0, L"\\Registry\\Machine\\SAM\\SAM\\AliasProbe") == not_found);
+    NtClose(sec_sam);
+    NtClose(sam_sam);
     print("[PASS] Nested hive resolution, normalized handles and registry overlay\n");
     return 0;
 }

@@ -363,6 +363,12 @@ std::string RegistryManager::normalize_reg_path(const std::string& parent_path,
         norm.push_back('\\');
         norm += lower_ascii(p);
     }
+    constexpr std::string_view kSecSam = "\\registry\\machine\\security\\sam";
+    if (norm == kSecSam ||
+        (norm.starts_with(kSecSam) && norm[kSecSam.size()] == '\\')) {
+        // NT links HKLM\SECURITY\SAM to HKLM\SAM\SAM
+        norm.replace(0, kSecSam.size(), "\\registry\\machine\\sam\\sam");
+    }
     return norm;
 }
 
