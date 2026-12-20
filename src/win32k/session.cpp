@@ -1958,7 +1958,7 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
     std::memcpy(&req, payload.data(), sizeof(req));
     if (!req.tid || req.name_size > 255 || req.capacity > alpc::max_total ||
         req.has_work_ticket > 1 || req.limit < alpc::header_size || req.limit > alpc::max_total ||
-        req.handle_blob_size > 4096 || req.view_size > alpc::max_view_bytes ||
+        req.handle_blob_size > 65536 || req.view_size > alpc::max_view_bytes ||
         sizeof(req) + req.name_size + req.handle_blob_size + req.view_size > payload.size() ||
         payload.size() - sizeof(req) - req.name_size - req.handle_blob_size - req.view_size > alpc::max_total - alpc::header_size)
         return finish(STATUS_INVALID_PARAMETER);

@@ -18,6 +18,8 @@ NTDLL_EXPORTS = [
     "NtWriteFile", "NtClose", "NtQueryInformationThread", "NtTerminateProcess",
     "NtAlpcCreatePort", "NtAlpcSendWaitReceivePort", "NtAlpcOpenSenderThread",
     "NtAlpcAcceptConnectPort", "NtAlpcConnectPort", "NtAlpcQueryInformation",
+    "NtAlpcQueryInformationMessage", "NtCreateKey", "NtQueryKey",
+    "NtQueryInformationProcess", "NtOpenProcess",
     "NtAlpcCreatePortSection", "NtAlpcDeletePortSection",
     "NtAlpcCreateSectionView", "NtAlpcDeleteSectionView",
 ]

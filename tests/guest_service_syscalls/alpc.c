@@ -27,6 +27,33 @@ typedef struct {
     H view_size;
 } ViewMsgAttr;
 
+typedef struct {
+    U flags;
+    U handle;
+    U object_type;
+    U access;
+} HandleAttr32;
+
+typedef struct {
+    U allocated;
+    U valid;
+    U flags;
+    U pad;
+    H handle_or_array;
+    U obj_type_or_count;
+    U access;
+} HandleMsgAttr;
+
+typedef struct {
+    U index;
+    U flags;
+    U handle;
+    U object_type;
+    U granted_access;
+} MsgHandleInfo;
+
+static const Name test_key_name = NAME(L"\\Registry\\Machine\\Software\\winDroidAlpcTest");
+
 #ifdef SERVER
 NT(NtAlpcCreatePort, 0x007d, H *, const Attr *, H)
 NT(NtAlpcSendWaitReceivePort, 0x008a, H, U, Msg *, H, Msg *, H *, H, const int64_t *)
@@ -34,6 +61,9 @@ NT(NtAlpcOpenSenderThread, 0x7002, H *, H, const Msg *, U, U, const Attr *)
 NT(NtAlpcAcceptConnectPort, 0x0079, H *, H, U, H, H, H, Msg *, H, U)
 NT(NtAlpcDeleteSectionView, 0x7007, H, U, H)
 NT(NtAlpcDeletePortSection, 0x7008, H, U, H)
+NT(NtAlpcQueryInformationMessage, 0x7009, H, const Msg *, U, void *, U, U *)
+NT(NtQueryKey, 0x700a, H, U, void *, U, U *)
+NT(NtQueryInformationProcess, 0x700b, H, U, void *, U, U *)
 
 void Entry(void) {
     Attr attr = {sizeof(attr), 0, &endpoint, 0x40, 0, 0};
@@ -75,8 +105,38 @@ void Entry(void) {
     CHECK(!NtAlpcDeletePortSection(listener, 0, recv_attr.section));
     CHECK(!NtAlpcSendWaitReceivePort(async_peer, 1, &msg, 0, 0, 0, 0, 0));
 
+    // receive indirect multi-handle (Key + Process)
+    HandleMsgAttr hrecv = {.allocated = 0x10000000u, .valid = 0};
+    size = sizeof(msg);
+    CHECK(!NtAlpcSendWaitReceivePort(listener, 0, 0, 0, &msg, &size, (H)&hrecv, &limit));
+    CHECK((msg.type & 255) == 1 && msg.id);
+    CHECK((hrecv.valid & 0x10000000u) && hrecv.flags == 0x40000u && hrecv.obj_type_or_count == 2);
+    MsgHandleInfo mh = {0};
+    U mh_len = 0;
+    CHECK(!NtAlpcQueryInformationMessage(listener, &msg, 3, &mh, sizeof(mh), &mh_len));
+    CHECK(mh_len == sizeof(mh) && mh.handle && mh.object_type == 0x100u);
+    uint8_t kbuf[256] = {0};
+    U klen = 0;
+    CHECK(!NtQueryKey((H)mh.handle, 3, kbuf, sizeof(kbuf), &klen));
+    U kn_bytes = *(U *)kbuf;
+    CHECK(kn_bytes == test_key_name.length);
+    CHECK(!NtClose((H)mh.handle));
+    mh.index = 1;
+    CHECK(!NtAlpcQueryInformationMessage(listener, &msg, 3, &mh, sizeof(mh), &mh_len));
+    CHECK(mh.handle && mh.object_type == 0x20u);
+    uint8_t pbuf[512] = {0};
+    U plen = 0;
+    CHECK(!NtQueryInformationProcess((H)mh.handle, 27, pbuf, sizeof(pbuf), &plen));
+    uint16_t pbytes = *(uint16_t *)pbuf;
+    const uint16_t *pstr = *(const uint16_t **)(pbuf + 8);
+    CHECK(pbytes >= 20 && pstr[pbytes / 2 - 1] == 'e' && pstr[pbytes / 2 - 10] == 'c');
+    CHECK(!NtClose((H)mh.handle));
+    mh.index = 2;
+    CHECK(NtAlpcQueryInformationMessage(listener, &msg, 3, &mh, sizeof(mh), &mh_len) == 0xc0000225u);
+    CHECK(!NtAlpcSendWaitReceivePort(async_peer, 1, &msg, 0, 0, 0, 0, 0));
+
     CHECK(!NtClose(async_peer) && !NtClose(peer) && !NtClose(listener));
-    PASS("NtAlpcOpenSenderThread PortSection View");
+    PASS("NtAlpcOpenSenderThread PortSection View IndirectKeyProcess");
 }
 #else
 NT(NtAlpcConnectPort, 0x007e, H *, const Name *, H, H, U, const uint8_t *, Msg *, H *, H, H, const int64_t *)
@@ -86,6 +146,8 @@ NT(NtAlpcCreatePortSection, 0x7004, H, U, H, H, H *, H *)
 NT(NtAlpcCreateSectionView, 0x7005, H, U, void *)
 NT(NtAlpcDeleteSectionView, 0x7007, H, U, H)
 NT(NtAlpcDeletePortSection, 0x7008, H, U, H)
+NT(NtCreateKey, 0x700c, H *, U, const Attr *, U, H, U, U *)
+NT(NtOpenProcess, 0x700d, H *, U, const Attr *, const H *)
 
 void Entry(void) {
     static const uint8_t local_service[] = {1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0};
@@ -127,7 +189,29 @@ void Entry(void) {
     CHECK(!NtAlpcDeleteSectionView(async_port, 0, send_attr.view_base));
     CHECK(!NtAlpcDeletePortSection(async_port, 0, sec));
 
+    Attr key_oa = {sizeof(key_oa), 0, &test_key_name, 0x40, 0, 0};
+    H key_h = 0, proc_h = 0;
+    U disp = 0;
+    CHECK(!NtCreateKey(&key_h, 0x000f003fu, &key_oa, 0, 0, 0, &disp) && key_h);
+    Attr proc_oa = {sizeof(proc_oa), 0, 0, 0, 0, 0};
+    H cid[2] = {self.pid, 0};
+    CHECK(!NtOpenProcess(&proc_h, 0x400u, &proc_oa, cid) && proc_h);
+    HandleAttr32 list[2] = {
+        {0x10000u, (U)key_h, 0x100u, 0},
+        {0x10000u, (U)proc_h, 0x20u, 0},
+    };
+    HandleMsgAttr hsend = {
+        .allocated = 0x10000000u,
+        .valid = 0x10000000u,
+        .flags = 0x40000u,
+        .handle_or_array = (H)(uintptr_t)list,
+        .obj_type_or_count = 2,
+    };
+    reply_len = sizeof(ping);
+    CHECK(!NtAlpcSendWaitReceivePort(async_port, 0x20000, &ping, (H)&hsend, &ping, &reply_len, 0, &limit));
+    CHECK(!NtClose(proc_h) && !NtClose(key_h));
+
     CHECK(!NtClose(async_port) && !NtClose(port));
-    PASS("NtAlpcConnectPort RequiredServerSid async ServerSessionInfo PortSection");
+    PASS("NtAlpcConnectPort RequiredServerSid async ServerSessionInfo PortSection IndirectKeyProcess");
 }
 #endif

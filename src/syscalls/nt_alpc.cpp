@@ -307,6 +307,114 @@ NTSTATUS alpc_delete_view_internal(uint64_t base) {
 
 enum class AttrUse { receive, empty, request, reply, accept };
 
+struct DeliveredAlpcHandle {
+    uint64_t handle = 0;
+    ULONG object_type = 0;
+    ULONG access = 0;
+};
+
+constexpr uint32_t kAlpcMultiHandleMagic = 0x4D484C41u;
+constexpr uint32_t kAlpcKeyBlobMagic = 0x4B474552u;
+constexpr uint32_t kAlpcProcessBlobMagic = 0x434F5250u;
+
+NTSTATUS pack_alpc_handle(HANDLE hval, ULONG hflags, ULONG htype, ULONG haccess,
+    alpc::HandleTransfer& out) {
+    ULONG src_granted = 0;
+    auto obj = ObjectManager::instance().get(hval, &src_granted);
+    if (!obj) return STATUS_INVALID_HANDLE;
+    if (obj->type == NtObjectType::Token) {
+        auto tok = std::dynamic_pointer_cast<TokenObject>(obj);
+        if (!tok) return static_cast<NTSTATUS>(0xC0000024u);
+        ULONG dup_access = (hflags & 0x10000u) ? src_granted : haccess;
+        if (!dup_access || (dup_access & 0x02000000u)) dup_access = 0x000f01ffu;
+        if (htype && htype != 0x200u) return static_cast<NTSTATUS>(0xC0000024u);
+        out.object_type = 0x200u; // ALPC_PORFLG_OBJECT_TYPE_TOKEN
+        out.access = dup_access;
+        out.blob = serialize_token_blob(*tok, dup_access);
+        return STATUS_SUCCESS;
+    }
+    if (obj->type == NtObjectType::Key) {
+        if (htype && htype != 0x100u) return static_cast<NTSTATUS>(0xC0000024u);
+        if (obj->key_path.size() > 4096) return static_cast<NTSTATUS>(0xC0000106u);
+        ULONG dup_access = (hflags & 0x10000u) ? src_granted : haccess;
+        if (!dup_access || (dup_access & 0x02000000u)) dup_access = 0x000f003fu;
+        const uint32_t path_len = static_cast<uint32_t>(obj->key_path.size());
+        out.blob.resize(16 + path_len);
+        std::memcpy(out.blob.data() + 0, &kAlpcKeyBlobMagic, 4);
+        std::memcpy(out.blob.data() + 4, &obj->key_hive_id, 4);
+        std::memcpy(out.blob.data() + 8, &obj->key_cell_offset, 4);
+        std::memcpy(out.blob.data() + 12, &path_len, 4);
+        if (path_len) std::memcpy(out.blob.data() + 16, obj->key_path.data(), path_len);
+        out.object_type = 0x100u; // ALPC_PORFLG_OBJECT_TYPE_REGKEY
+        out.access = dup_access;
+        return STATUS_SUCCESS;
+    }
+    if (obj->type == NtObjectType::Process) {
+        if (htype && htype != 0x20u) return static_cast<NTSTATUS>(0xC0000024u);
+        ULONG dup_access = (hflags & 0x10000u) ? src_granted : haccess;
+        if (!dup_access || (dup_access & 0x02000000u)) dup_access = 0x001fffffu;
+        const uint64_t pid = obj->sender_pid ? obj->sender_pid :
+            (obj->child_pid > 0 ? static_cast<uint64_t>(obj->child_pid) : static_cast<uint64_t>(getpid()));
+        std::string pname = obj->name;
+        if (pname.empty() || pname == "\\Process\\Self") pname = "\\Process\\" + std::to_string(pid);
+        if (pname.size() > 1024) return static_cast<NTSTATUS>(0xC0000106u);
+        const uint32_t has_sess = obj->has_process_session_id ? 1u : 0u;
+        const uint32_t sess_id = obj->process_session_id;
+        const uint32_t name_len = static_cast<uint32_t>(pname.size());
+        out.blob.resize(24 + name_len);
+        std::memcpy(out.blob.data() + 0, &kAlpcProcessBlobMagic, 4);
+        std::memcpy(out.blob.data() + 4, &has_sess, 4);
+        std::memcpy(out.blob.data() + 8, &pid, 8);
+        std::memcpy(out.blob.data() + 16, &sess_id, 4);
+        std::memcpy(out.blob.data() + 20, &name_len, 4);
+        std::memcpy(out.blob.data() + 24, pname.data(), name_len);
+        out.object_type = 0x20u; // ALPC_PORFLG_OBJECT_TYPE_PROCESS
+        out.access = dup_access;
+        return STATUS_SUCCESS;
+    }
+    return unsupported_alpc("handle object type", static_cast<ULONG>(obj->type));
+}
+
+std::shared_ptr<NtObject> unpack_alpc_handle(uint32_t obj_type, const uint8_t* data,
+    size_t size, ULONG& granted) {
+    if (obj_type == 0x200u) return deserialize_token_blob(data, size, &granted);
+    if (obj_type == 0x100u && size >= 16) {
+        uint32_t magic = 0, hive_id = 0, cell_off = 0, path_len = 0;
+        std::memcpy(&magic, data + 0, 4);
+        std::memcpy(&hive_id, data + 4, 4);
+        std::memcpy(&cell_off, data + 8, 4);
+        std::memcpy(&path_len, data + 12, 4);
+        if (magic == kAlpcKeyBlobMagic && path_len == size - 16) {
+            auto key = std::make_shared<NtObject>();
+            key->type = NtObjectType::Key;
+            key->key_hive_id = hive_id;
+            key->key_cell_offset = cell_off;
+            key->key_path.assign(reinterpret_cast<const char*>(data + 16), path_len);
+            key->name = key->key_path;
+            return key;
+        }
+    }
+    if (obj_type == 0x20u && size >= 24) {
+        uint32_t magic = 0, has_sess = 0, sess_id = 0, name_len = 0;
+        uint64_t pid = 0;
+        std::memcpy(&magic, data + 0, 4);
+        std::memcpy(&has_sess, data + 4, 4);
+        std::memcpy(&pid, data + 8, 8);
+        std::memcpy(&sess_id, data + 16, 4);
+        std::memcpy(&name_len, data + 20, 4);
+        if (magic == kAlpcProcessBlobMagic && pid && name_len == size - 24) {
+            auto proc = std::make_shared<NtObject>();
+            proc->type = NtObjectType::Process;
+            proc->sender_pid = pid;
+            proc->has_process_session_id = has_sess != 0;
+            proc->process_session_id = sess_id;
+            proc->name.assign(reinterpret_cast<const char*>(data + 24), name_len);
+            return proc;
+        }
+    }
+    return nullptr;
+}
+
 struct MessageAttributes {
     static constexpr ULONG security = 0x80000000;
     static constexpr ULONG view = 0x40000000;
@@ -412,22 +520,53 @@ struct MessageAttributes {
         }
         if (mask & work_on_behalf) std::memcpy(&work_ticket, buffer + ticket_offset, sizeof(work_ticket));
         if (mask & handle) {
+            struct HandleAttr32 { ULONG flags, handle, object_type, access; };
+            static_assert(sizeof(HandleAttr32) == 16);
             HandleAttr ha{};
             std::memcpy(&ha, buffer + handle_offset, sizeof(ha));
-            if (ha.flags & 0x40000u) return unsupported_alpc("indirect handle attribute", ha.flags);
-            ULONG src_granted = 0;
-            auto obj = ObjectManager::instance().get(ha.handle, &src_granted);
-            if (!obj) return STATUS_INVALID_HANDLE;
-            if (obj->type != NtObjectType::Token) return unsupported_alpc("handle object type", static_cast<ULONG>(obj->type));
-            auto tok = std::dynamic_pointer_cast<TokenObject>(obj);
-            if (!tok) return static_cast<NTSTATUS>(0xC0000024u);
-            ULONG dup_access = (ha.flags & 0x10000u) ? src_granted : ha.access;
-            if (!dup_access || (dup_access & 0x02000000u)) dup_access = 0x000f01ffu;
-            if (ha.object_type && ha.object_type != 0x200u) return static_cast<NTSTATUS>(0xC0000024u);
-            send_handle.object_type = 0x200u; // ALPC_TOKEN_OBJECT_TYPE
-            send_handle.access = dup_access;
-            send_handle.blob = serialize_token_blob(*tok, dup_access);
-            has_send_handle = true;
+            if (ha.flags & 0x40000u) {
+                const ULONG count = ha.object_type;
+                if (!count || count > 512) return STATUS_INVALID_PARAMETER;
+                const auto* arr = reinterpret_cast<const HandleAttr32*>(ha.handle);
+                if (!arr || !alpc_buffer(arr, static_cast<size_t>(count) * sizeof(HandleAttr32)))
+                    return STATUS_ACCESS_VIOLATION;
+                if (count == 1) {
+                    HandleAttr32 h0{};
+                    std::memcpy(&h0, arr, sizeof(h0));
+                    if (h0.flags & 0x40000u) return STATUS_INVALID_PARAMETER;
+                    if (auto st = pack_alpc_handle(static_cast<HANDLE>(h0.handle), h0.flags,
+                        h0.object_type, h0.access, send_handle); st != STATUS_SUCCESS) return st;
+                } else {
+                    alpc::Bytes packed(8);
+                    std::memcpy(packed.data() + 0, &kAlpcMultiHandleMagic, 4);
+                    std::memcpy(packed.data() + 4, &count, 4);
+                    for (ULONG i = 0; i < count; ++i) {
+                        HandleAttr32 hi{};
+                        std::memcpy(&hi, arr + i, sizeof(hi));
+                        if (hi.flags & 0x40000u) return STATUS_INVALID_PARAMETER;
+                        alpc::HandleTransfer one{};
+                        if (auto st = pack_alpc_handle(static_cast<HANDLE>(hi.handle), hi.flags,
+                            hi.object_type, hi.access, one); st != STATUS_SUCCESS) return st;
+                        if (packed.size() + 12 + one.blob.size() > 65536)
+                            return STATUS_PORT_MESSAGE_TOO_LONG;
+                        const uint32_t entry_len = static_cast<uint32_t>(one.blob.size());
+                        const size_t pos = packed.size();
+                        packed.resize(pos + 12 + entry_len);
+                        std::memcpy(packed.data() + pos + 0, &one.object_type, 4);
+                        std::memcpy(packed.data() + pos + 4, &one.access, 4);
+                        std::memcpy(packed.data() + pos + 8, &entry_len, 4);
+                        if (entry_len) std::memcpy(packed.data() + pos + 12, one.blob.data(), entry_len);
+                    }
+                    send_handle.object_type = kAlpcMultiHandleMagic;
+                    send_handle.access = 0;
+                    send_handle.blob = std::move(packed);
+                }
+                has_send_handle = true;
+            } else {
+                if (auto st = pack_alpc_handle(ha.handle, ha.flags, ha.object_type,
+                    ha.access, send_handle); st != STATUS_SUCCESS) return st;
+                has_send_handle = true;
+            }
         }
         if (mask & context) {
             Context value;
@@ -443,8 +582,8 @@ struct MessageAttributes {
     }
 
     NTSTATUS deliver(uint64_t port, ULONG id, const uint8_t* ticket, uint64_t msg_ctx_override = 0,
-        const alpc::HandleTransfer* hxfer = nullptr, uint64_t* out_handle = nullptr,
-        ULONG* out_obj_type = nullptr, ULONG* out_access = nullptr,
+        const alpc::HandleTransfer* hxfer = nullptr,
+        std::vector<DeliveredAlpcHandle>* out_handles = nullptr,
         const alpc::Bytes* vxfer = nullptr) const {
         if (!buffer) return STATUS_SUCCESS;
         const ULONG valid = header.allocated & (context |
@@ -467,16 +606,51 @@ struct MessageAttributes {
             std::memcpy(buffer + view_offset, &va, sizeof(va));
         }
         if (valid & handle) {
-            ULONG granted = hxfer->access;
-            auto tok = deserialize_token_blob(hxfer->blob.data(), hxfer->blob.size(), &granted);
-            if (!tok) return STATUS_INVALID_PARAMETER;
-            HANDLE new_h = ObjectManager::instance().insert(std::move(tok), granted);
+            struct StagedHandle {
+                std::shared_ptr<NtObject> obj;
+                ULONG obj_type;
+                ULONG access;
+            };
+            std::vector<StagedHandle> staged;
+            if (hxfer->object_type == kAlpcMultiHandleMagic) {
+                if (hxfer->blob.size() < 8) return STATUS_INVALID_PARAMETER;
+                uint32_t magic = 0, count = 0;
+                std::memcpy(&magic, hxfer->blob.data() + 0, 4);
+                std::memcpy(&count, hxfer->blob.data() + 4, 4);
+                if (magic != kAlpcMultiHandleMagic || !count || count > 512)
+                    return STATUS_INVALID_PARAMETER;
+                size_t pos = 8;
+                staged.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (hxfer->blob.size() - pos < 12) return STATUS_INVALID_PARAMETER;
+                    uint32_t otype = 0, oacc = 0, elen = 0;
+                    std::memcpy(&otype, hxfer->blob.data() + pos + 0, 4);
+                    std::memcpy(&oacc, hxfer->blob.data() + pos + 4, 4);
+                    std::memcpy(&elen, hxfer->blob.data() + pos + 8, 4);
+                    pos += 12;
+                    if (hxfer->blob.size() - pos < elen) return STATUS_INVALID_PARAMETER;
+                    ULONG granted = oacc;
+                    auto obj = unpack_alpc_handle(otype, hxfer->blob.data() + pos, elen, granted);
+                    if (!obj) return STATUS_INVALID_PARAMETER;
+                    staged.push_back({std::move(obj), otype, granted});
+                    pos += elen;
+                }
+                if (pos != hxfer->blob.size()) return STATUS_INVALID_PARAMETER;
+            } else {
+                ULONG granted = hxfer->access;
+                auto obj = unpack_alpc_handle(hxfer->object_type, hxfer->blob.data(),
+                    hxfer->blob.size(), granted);
+                if (!obj) return STATUS_INVALID_PARAMETER;
+                staged.push_back({std::move(obj), hxfer->object_type, granted});
+            }
+            if (out_handles) out_handles->clear();
+            for (auto& s : staged) {
+                HANDLE new_h = ObjectManager::instance().insert(std::move(s.obj), s.access);
+                if (out_handles) out_handles->push_back({new_h, s.obj_type, s.access});
+            }
             // Receive handle attribute reports handle count at +0x10 for AlpcMessageHandleInformation.
-            const HandleAttr ha{0x40000u, 0, 0, 1u, 0};
+            const HandleAttr ha{0x40000u, 0, 0, static_cast<ULONG>(staged.size()), 0};
             std::memcpy(buffer + handle_offset, &ha, sizeof(ha));
-            if (out_handle) *out_handle = new_h;
-            if (out_obj_type) *out_obj_type = hxfer->object_type;
-            if (out_access) *out_access = granted;
         }
         if (valid & context) {
             const uint64_t msg_ctx = message_context ? message_context : msg_ctx_override;
@@ -490,11 +664,6 @@ struct MessageAttributes {
 
 struct AlpcPort final : NtObject {
     enum class LocalKind { none, lsa_listener, rm_client, accepted };
-    struct DeliveredHandle {
-        uint64_t handle = 0;
-        ULONG object_type = 0;
-        ULONG access = 0;
-    };
     std::atomic<uint64_t> endpoint{0};
     std::atomic<uint32_t> server_pid{0};
     uint64_t generation = 0;
@@ -508,7 +677,7 @@ struct AlpcPort final : NtObject {
     uint64_t next_sec_ctx = 1;
     std::unordered_set<uint64_t> sec_contexts;
     std::mutex delivered_handles_mu;
-    std::unordered_map<uint32_t, DeliveredHandle> delivered_handles;
+    std::unordered_map<uint32_t, std::vector<DeliveredAlpcHandle>> delivered_handles;
 
     void push_local(alpc::Bytes message) {
         {
@@ -708,14 +877,13 @@ NTSTATUS put_alpc(NTSTATUS status, const alpc::Bytes& bytes, uint64_t info, uint
     } else if (msg.total != alpc::header_size) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    uint64_t deliv_h = 0;
-    ULONG deliv_type = 0, deliv_acc = 0;
+    std::vector<DeliveredAlpcHandle> deliv_handles;
     NTSTATUS dst = attrs.deliver(msg.type == 1 ? info : 0, msg.id, ticket, msg.type == 2 ? info : 0,
-        has_hxfer ? &hxfer : nullptr, &deliv_h, &deliv_type, &deliv_acc,
+        has_hxfer ? &hxfer : nullptr, &deliv_handles,
         has_vxfer ? &vxfer : nullptr);
-    if (dst == STATUS_SUCCESS && deliv_h && target_port) {
+    if (dst == STATUS_SUCCESS && !deliv_handles.empty() && target_port) {
         std::lock_guard lk(target_port->delivered_handles_mu);
-        target_port->delivered_handles[msg.id] = {deliv_h, deliv_type, deliv_acc};
+        target_port->delivered_handles[msg.id] = std::move(deliv_handles);
     }
     return dst;
 }
@@ -1423,13 +1591,13 @@ NTSTATUS sys_NtAlpcQueryInformationMessage(TrapFrame& tf) {
         MsgHandleInfo info{};
         std::memcpy(&info, buffer, sizeof(info));
         auto& port = static_cast<AlpcPort&>(*obj);
-        AlpcPort::DeliveredHandle dh{};
+        DeliveredAlpcHandle dh{};
         bool found = false;
         {
             std::lock_guard lk(port.delivered_handles_mu);
             auto it = port.delivered_handles.find(msg.id);
-            if (it != port.delivered_handles.end() && info.index == 0) {
-                dh = it->second;
+            if (it != port.delivered_handles.end() && info.index < it->second.size()) {
+                dh = it->second[info.index];
                 found = true;
             }
         }
