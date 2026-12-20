@@ -4896,6 +4896,9 @@ NTSTATUS sys_NtUserDisplayConfigGetDeviceInfo(TrapFrame& tf) {
         std::memset(pkt + 20, 0, 12);
         return STATUS_SUCCESS;
     }
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [DisplayConfig] unsupported type=%d size=%u\n", type, size);
+    }
     return STATUS_NOT_SUPPORTED;
 }
 

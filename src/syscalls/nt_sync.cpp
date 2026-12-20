@@ -44,6 +44,7 @@ struct WaitPacket final : NtObject {
     bool closed = false;
     uint64_t token = 0;
     uint64_t generation = 0;
+    uint64_t alpc_endpoint = 0;
     std::shared_ptr<NtObject> event;
     std::weak_ptr<NtObject> queue;
     IoCompletionPacket values;
@@ -1652,7 +1653,9 @@ NTSTATUS sys_NtAssociateWaitCompletionPacket(TrapFrame& tf) {
     const bool thread_target = event->type == NtObjectType::Thread && event->thread_is_local;
     const bool timer_target = event->type == NtObjectType::Timer;
     const bool process_target = event->type == NtObjectType::Process;
-    if (!event_target && !thread_target && !timer_target && !process_target) return STATUS_NOT_SUPPORTED;
+    const bool alpc_target = event->type == NtObjectType::AlpcPort;
+    if (!event_target && !thread_target && !timer_target && !process_target && !alpc_target)
+        return STATUS_NOT_SUPPORTED;
     if (already && !writable_user_buffer(already, sizeof(*already))) return STATUS_ACCESS_VIOLATION;
 
     auto wait = std::static_pointer_cast<WaitPacket>(packet);
@@ -1691,6 +1694,20 @@ NTSTATUS sys_NtAssociateWaitCompletionPacket(TrapFrame& tf) {
             }
             lock.lock();
         }
+        uint64_t alpc_ep = 0, alpc_gen = 0;
+        const bool remote_alpc = alpc_target && alpc_port_endpoint(*event, alpc_ep, alpc_gen);
+        if (remote_alpc) {
+            const auto key = arg_at(tf, 3);
+            const auto apc = arg_at(tf, 4);
+            const auto st = static_cast<NTSTATUS>(arg_at(tf, 5));
+            const auto info = arg_at(tf, 6);
+            lock.unlock();
+            auto result = SessionClient::instance().alpc_associate_wait(
+                alpc_ep, alpc_gen, queue, key, apc, st, info);
+            if (result != STATUS_SUCCESS) return result;
+            lock.lock();
+            wait->alpc_endpoint = alpc_ep;
+        }
         wait->state = WaitPacketState::Armed;
         wait->queue = queue;
         wait->event = event;
@@ -1699,9 +1716,9 @@ NTSTATUS sys_NtAssociateWaitCompletionPacket(TrapFrame& tf) {
         if (already) *already = ready ? 1 : 0;
         if (ready) {
             enqueue_wait_packet(wait, *queue);
-            if (!remote && !thread_target && !event->manual_reset) event->signaled = false;
+            if (!remote && !thread_target && !alpc_target && !event->manual_reset) event->signaled = false;
             wf = queue->iocp_worker_factory.lock();
-        } else if (!remote) {
+        } else if (!remote && !remote_alpc) {
             event->event_wait_packets.push_back(wait);
         }
     }
@@ -1725,12 +1742,18 @@ NTSTATUS sys_NtCancelWaitCompletionPacket(TrapFrame& tf) {
         dispatch_session_waits();
         return STATUS_PENDING;
     }
-    std::lock_guard lock(g_sync_mu);
-    if (wait.closed) return STATUS_INVALID_HANDLE;
-    if (wait.state != WaitPacketState::Idle && wait.queue.expired()) unlink_wait_packet(wait);
-    if (wait.state == WaitPacketState::Idle) return kStatusCancelled;
-    if (wait.state == WaitPacketState::Queued && !remove) return STATUS_PENDING;
-    unlink_wait_packet(wait);
+    uint64_t alpc_ep = 0;
+    {
+        std::lock_guard lock(g_sync_mu);
+        if (wait.closed) return STATUS_INVALID_HANDLE;
+        if (wait.state != WaitPacketState::Idle && wait.queue.expired()) unlink_wait_packet(wait);
+        if (wait.state == WaitPacketState::Idle) return kStatusCancelled;
+        if (wait.state == WaitPacketState::Queued && !remove) return STATUS_PENDING;
+        alpc_ep = wait.alpc_endpoint;
+        wait.alpc_endpoint = 0;
+        unlink_wait_packet(wait);
+    }
+    if (alpc_ep) SessionClient::instance().alpc_cancel_wait(alpc_ep);
     return STATUS_SUCCESS;
 }
 

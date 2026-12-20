@@ -267,6 +267,8 @@ void SessionClient::disconnect() {
     wait_tokens_.clear();
     for (auto& [id, binding] : alpc_bindings_) --binding.queue->iocp_alpc_sources;
     alpc_bindings_.clear();
+    alpc_server_associated_.clear();
+    alpc_last_.clear();
     wake_alpc_io();
     alpc_cv_.notify_all();
     ++generation_;
@@ -389,6 +391,7 @@ void SessionClient::enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t>
         if (!bytes.empty() || hdr.seq || it == alpc_bindings_.end() ||
             hdr.p1 <= it->second.last || hdr.p1 > UINT32_MAX) return;
         it->second.last = static_cast<uint32_t>(hdr.p1);
+        alpc_last_[hdr.p0] = it->second.last;
         alpc_ready_.push_back(hdr.p0);
         wake_alpc_io();
         return;
@@ -674,9 +677,14 @@ void SessionClient::run_alpc_io(std::stop_token stop) {
         auto it = alpc_bindings_.find(id);
         if (it == alpc_bindings_.end()) continue;
         const auto binding = it->second;
+        if (binding.one_shot) {
+            --it->second.queue->iocp_alpc_sources;
+            alpc_bindings_.erase(it);
+        }
         alpc_dispatching_ = id;
         lock.unlock();
-        post_io_completion(binding.queue, {binding.key, 0, STATUS_SUCCESS, 0},
+        post_io_completion(binding.queue,
+            {binding.key, binding.apc, binding.status, binding.info},
             kernel_launch_config().main_teb_addr);
         lock.lock();
         alpc_dispatching_ = 0;
@@ -710,10 +718,55 @@ NTSTATUS SessionClient::alpc_associate(uint64_t endpoint, uint64_t generation,
     auto status = alpc_request(SessionOp::AlpcAssociate, endpoint, 0, {}, {}, {},
         ignored, reply, generation);
     if (status != STATUS_SUCCESS) return status;
-    alpc_bindings_.emplace(endpoint, AlpcBinding{queue, key});
+    alpc_server_associated_.insert(endpoint);
+    alpc_bindings_.emplace(endpoint, AlpcBinding{queue, key, alpc_last_[endpoint]});
     ++queue->iocp_alpc_sources;
     alpc_cv_.notify_all();
     return STATUS_SUCCESS;
+}
+
+NTSTATUS SessionClient::alpc_associate_wait(uint64_t endpoint, uint64_t generation,
+    std::shared_ptr<NtObject> queue, uint64_t key, uint64_t apc,
+    NTSTATUS status, uint64_t info) {
+    std::lock_guard lock(io_mutex_);
+    if (!endpoint || generation != generation_ || fd_ < 0) return STATUS_PORT_DISCONNECTED;
+    if (auto err = ensure_io_thread()) return err;
+    uint32_t last = alpc_last_[endpoint];
+    if (auto it = alpc_bindings_.find(endpoint); it != alpc_bindings_.end()) {
+        last = std::max(last, it->second.last);
+        --it->second.queue->iocp_alpc_sources;
+        alpc_bindings_.erase(it);
+    }
+    alpc_bindings_.emplace(endpoint, AlpcBinding{queue, key, last, apc, status, info, true});
+    ++queue->iocp_alpc_sources;
+    if (!alpc_server_associated_.contains(endpoint)) {
+        uint64_t ignored = 0;
+        alpc::Bytes reply;
+        auto st = alpc_request(SessionOp::AlpcAssociate, endpoint, 0, {}, {}, {},
+            ignored, reply, generation);
+        if (st != STATUS_SUCCESS) {
+            if (auto it = alpc_bindings_.find(endpoint); it != alpc_bindings_.end()) {
+                --it->second.queue->iocp_alpc_sources;
+                alpc_bindings_.erase(it);
+            }
+            return st;
+        }
+        alpc_server_associated_.insert(endpoint);
+    }
+    alpc_cv_.notify_all();
+    wake_alpc_io();
+    return STATUS_SUCCESS;
+}
+
+void SessionClient::alpc_cancel_wait(uint64_t endpoint) {
+    if (!endpoint) return;
+    std::lock_guard lock(io_mutex_);
+    auto it = alpc_bindings_.find(endpoint);
+    if (it == alpc_bindings_.end() || !it->second.one_shot) return;
+    --it->second.queue->iocp_alpc_sources;
+    alpc_bindings_.erase(it);
+    std::erase(alpc_ready_, endpoint);
+    if (alpc_bindings_.empty()) wake_alpc_io();
 }
 
 NTSTATUS SessionClient::alpc_request(SessionOp op, uint64_t endpoint, uint32_t flags,
@@ -731,6 +784,8 @@ NTSTATUS SessionClient::alpc_request(SessionOp op, uint64_t endpoint, uint32_t f
             std::erase(alpc_ready_, endpoint);
             alpc_cv_.wait(lock, [&] { return alpc_dispatching_ != endpoint; });
         }
+        alpc_server_associated_.erase(endpoint);
+        alpc_last_.erase(endpoint);
     }
     if (name.size() > 255 || req.handle_blob_size > 4096 || req.view_size > alpc::max_view_bytes ||
         body.size() > (alpc::max_total - alpc::header_size) + req.handle_blob_size + req.view_size)
@@ -1979,8 +2034,10 @@ void SessionServer::handle_alpc(ClientConn& cli, const SessionMsgHdr& hdr,
     name = lower_ascii(name);
     constexpr char rpc_prefix[] = "\\rpc control\\";
     constexpr char umdf_prefix[] = "\\umdfcommunicationports\\";
+    constexpr char coremsg_prefix[] = "\\basenamedobjects\\coremessagingregistrar-";
     const bool valid_name = (name.starts_with(rpc_prefix) && name.size() >= sizeof(rpc_prefix)) ||
         (name.starts_with(umdf_prefix) && name.size() >= sizeof(umdf_prefix)) ||
+        (name.starts_with(coremsg_prefix) && name.size() >= sizeof(coremsg_prefix)) ||
         name == "\\themeapiport" || name == "\\basenamedobjects\\fontcacheport";
     if (named && (!valid_name || name.find(char(0)) != std::string::npos))
         return finish(STATUS_INVALID_PARAMETER);

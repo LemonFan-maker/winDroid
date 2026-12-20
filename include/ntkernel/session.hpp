@@ -216,6 +216,10 @@ public:
         uint64_t& info, alpc::Bytes& output, uint64_t generation);
     NTSTATUS alpc_associate(uint64_t endpoint, uint64_t generation,
         std::shared_ptr<NtObject> queue, uint64_t key);
+    NTSTATUS alpc_associate_wait(uint64_t endpoint, uint64_t generation,
+        std::shared_ptr<NtObject> queue, uint64_t key, uint64_t apc,
+        NTSTATUS status, uint64_t info);
+    void alpc_cancel_wait(uint64_t endpoint);
     NTSTATUS remote_vm_alloc(uint32_t target_pid, uint64_t& base, size_t& size,
         ULONG alloc_type, ULONG protect);
     NTSTATUS remote_vm_free(uint32_t target_pid, uint64_t& base, size_t& size, ULONG free_type);
@@ -288,8 +292,14 @@ private:
         std::shared_ptr<NtObject> queue;
         uint64_t key;
         uint32_t last = 0;
+        uint64_t apc = 0;
+        NTSTATUS status = 0;
+        uint64_t info = 0;
+        bool one_shot = false;
     };
     std::unordered_map<uint64_t, AlpcBinding> alpc_bindings_;
+    std::unordered_set<uint64_t> alpc_server_associated_;
+    std::unordered_map<uint64_t, uint32_t> alpc_last_;
     std::deque<uint64_t> alpc_ready_;
     std::unordered_set<uint64_t> wait_tokens_;
     std::vector<std::pair<uint64_t, bool>> wait_ready_;
@@ -308,6 +318,8 @@ private:
     std::unordered_map<uint64_t, LocalSurface> surfaces_;
     std::deque<AsyncPacket> async_q_;
 };
+
+bool alpc_port_endpoint(const NtObject& obj, uint64_t& endpoint, uint64_t& generation);
 
 class SessionServer {
 public:

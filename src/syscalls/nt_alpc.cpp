@@ -47,6 +47,11 @@ bool is_fontcache_port(const std::string& name) {
     return name.size() == sizeof(port) - 1 && !strcasecmp(name.c_str(), port);
 }
 
+bool is_coremsg_port(const std::string& name) {
+    constexpr char prefix[] = "\\BaseNamedObjects\\CoreMessagingRegistrar-";
+    return strncasecmp(name.c_str(), prefix, sizeof(prefix) - 1) == 0;
+}
+
 bool is_se_lsa_port(const std::string& name) {
     constexpr char port[] = "\\SeLsaCommandPort";
     return name.size() == sizeof(port) - 1 && !strcasecmp(name.c_str(), port);
@@ -311,7 +316,7 @@ NTSTATUS alpc_delete_view_internal(uint64_t base) {
     return STATUS_SUCCESS;
 }
 
-enum class AttrUse { receive, empty, request, reply, accept };
+enum class AttrUse { receive, empty, connect, request, reply, accept };
 
 struct DeliveredAlpcHandle {
     uint64_t handle = 0;
@@ -484,6 +489,7 @@ struct MessageAttributes {
             if (header.valid & ~header.allocated) return STATUS_INVALID_PARAMETER;
             if (!header.valid) return STATUS_SUCCESS;
             const ULONG allowed = use == AttrUse::accept ? context :
+                use == AttrUse::connect ? security :
                 use == AttrUse::request ? (security | view | context | handle | work_on_behalf) :
                 (view | context | handle | work_on_behalf);
             if ((header.valid & ~allowed) || use == AttrUse::empty)
@@ -914,7 +920,7 @@ NTSTATUS connect_alpc(TrapFrame& tf, const std::string& name, HANDLE* out, bool 
         return status;
     }
     MessageAttributes send_attrs, receive_attrs;
-    if (auto status = send_attrs.capture(arg_at(tf, 8), AttrUse::empty)) return status;
+    if (auto status = send_attrs.capture(arg_at(tf, 8), AttrUse::connect)) return status;
     if (auto status = receive_attrs.capture(arg_at(tf, 9), AttrUse::receive)) return status;
     auto* message = reinterpret_cast<uint8_t*>(arg_at(tf, 6));
     auto* len = reinterpret_cast<SIZE_T*>(arg_at(tf, 7));
@@ -1320,7 +1326,7 @@ NTSTATUS local_rm_connect(TrapFrame& tf, const std::string& name, HANDLE* out) {
     if (auto status = check_required_server_sid(arg_at(tf, 5)); status != STATUS_SUCCESS) return status;
     if (arg_at(tf, 6) || arg_at(tf, 7)) return unsupported_alpc("connection message", 1);
     MessageAttributes send_attrs, receive_attrs;
-    if (auto status = send_attrs.capture(arg_at(tf, 8), AttrUse::empty)) return status;
+    if (auto status = send_attrs.capture(arg_at(tf, 8), AttrUse::connect)) return status;
     if (auto status = receive_attrs.capture(arg_at(tf, 9), AttrUse::receive)) return status;
     auto* timeout = reinterpret_cast<const int64_t*>(arg_at(tf, 10));
     if (timeout && !alpc_buffer(timeout, sizeof(*timeout))) return STATUS_ACCESS_VIOLATION;
@@ -1372,7 +1378,8 @@ NTSTATUS sys_NtAlpcConnectPort(TrapFrame& tf) {
         std::fprintf(stderr, "    [AlpcConnectPort] name='%s'\n", port_name.c_str());
     }
     NTSTATUS status = STATUS_SUCCESS;
-    if (is_rpc_port(port_name) || is_theme_port(port_name) || is_fontcache_port(port_name)) {
+    if (is_rpc_port(port_name) || is_theme_port(port_name) || is_fontcache_port(port_name) ||
+        is_coremsg_port(port_name)) {
         status = connect_alpc(tf, port_name, handle_out, false);
     } else if (is_se_rm_port(port_name)) {
         status = local_rm_connect(tf, port_name, handle_out);
@@ -1439,7 +1446,7 @@ NTSTATUS sys_NtAlpcCreatePort(TrapFrame& tf) {
     if (is_se_lsa_port(port_name)) return local_lsa_create(tf, port_name, handle_out);
     auto& session = SessionClient::instance();
     if ((is_rpc_port(port_name) || is_umdf_port(port_name) || is_theme_port(port_name) ||
-        is_fontcache_port(port_name)) && session.is_connected()) {
+        is_fontcache_port(port_name) || is_coremsg_port(port_name)) && session.is_connected()) {
         if (oa.Length != sizeof(oa) || oa.RootDirectory || oa.SecurityQualityOfService ||
             (oa.Attributes & ~0x40u)) return unsupported_alpc("listener attributes", oa.Attributes);
         alpc::Request req{};
@@ -2092,4 +2099,12 @@ NTSTATUS alpc_deferred_send(HANDLE port_handle, ULONG flags, const void* message
 }
 
 void link_syscalls_alpc() {}
+
+bool alpc_port_endpoint(const NtObject& obj, uint64_t& endpoint, uint64_t& generation) {
+    if (obj.type != NtObjectType::AlpcPort) return false;
+    const auto& port = static_cast<const AlpcPort&>(obj);
+    endpoint = port.endpoint.load();
+    generation = port.generation;
+    return endpoint != 0;
+}
 }

@@ -20,7 +20,7 @@ using Deadline = uint64_t;
 using Bytes = std::vector<uint8_t>;
 
 constexpr size_t header_size = 40;
-constexpr size_t max_total = 4096;
+constexpr size_t max_total = 65535;
 constexpr size_t max_entries = 4096;
 constexpr size_t max_view_bytes = 4 * 1024 * 1024;
 
