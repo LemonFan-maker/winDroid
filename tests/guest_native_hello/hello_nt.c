@@ -983,13 +983,68 @@ void NtProcessStartup(void* peb_arg) {
     ULONG fc_ret = 0;
     if (NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, sizeof(fc_in),
         (uint64_t)fc_out, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0 ||
-        fc_out[2] != 42537950u || ((fc_out[3] >> 4) & 3u) != 1u) {
+        fc_ret != 24 || fc_out[0] != 1u || fc_out[1] != 0 ||
+        fc_out[2] != 42537950u || fc_out[3] != 0x18u ||
+        fc_out[4] != 0 || fc_out[5] != 0) {
         fail_and_exit(h_out, "SystemFeatureConfigurationInformation(42537950) failed!", 61);
     }
     fc_in[1] = 0x12345678u;
+    for (int i = 0; i < 6; ++i) fc_out[i] = 0xA5A5A5A5u;
     if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, sizeof(fc_in),
         (uint64_t)fc_out, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000225u) {
         fail_and_exit(h_out, "SystemFeatureConfigurationInformation(unknown) mismatch!", 62);
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (fc_out[i] != 0xA5A5A5A5u) {
+            fail_and_exit(h_out, "SystemFeatureConfigurationInformation(unknown) changed output", 121);
+        }
+    }
+    fc_in[0] = 2u;
+    fc_in[1] = 42537950u;
+    if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, sizeof(fc_in),
+        (uint64_t)fc_out, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC000000Du) {
+        fail_and_exit(h_out, "SystemFeatureConfigurationInformation(bad type) mismatch", 122);
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (fc_out[i] != 0xA5A5A5A5u) {
+            fail_and_exit(h_out, "SystemFeatureConfigurationInformation(bad type) changed output", 123);
+        }
+    }
+    fc_in[0] = 0u;
+    fc_in[1] = 42537950u;
+    fc_ret = 0;
+    if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, sizeof(fc_in),
+        0, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000004u || fc_ret != 24) {
+        fail_and_exit(h_out, "SystemFeatureConfigurationInformation(null out) mismatch", 124);
+    }
+    fc_ret = 0;
+    if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, sizeof(fc_in),
+        (uint64_t)fc_out, 23, (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000004u || fc_ret != 24) {
+        fail_and_exit(h_out, "SystemFeatureConfigurationInformation(short out) mismatch", 125);
+    }
+    fc_ret = 0;
+    if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, 7,
+        (uint64_t)fc_out, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000004u || fc_ret != 24) {
+        fail_and_exit(h_out, "SystemFeatureConfigurationInformation(short in) mismatch", 126);
+    }
+    for (int i = 0; i < 6; ++i) fc_out[i] = 0xA5A5A5A5u;
+    if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, 1, 8,
+        (uint64_t)fc_out, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000005u) {
+        fail_and_exit(h_out, "SystemFeatureConfigurationInformation(bad in ptr) mismatch", 127);
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (fc_out[i] != 0xA5A5A5A5u) {
+            fail_and_exit(h_out, "SystemFeatureConfigurationInformation(bad in ptr) changed output", 128);
+        }
+    }
+    if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, (uint64_t)fc_in, sizeof(fc_in),
+        1, 24, (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000005u) {
+        fail_and_exit(h_out, "SystemFeatureConfigurationInformation(bad out ptr) mismatch", 129);
+    }
+    fc_ret = 0;
+    if ((uint32_t)NtQuerySystemInformationEx_raw(0xD2, 0, 8,
+        (uint64_t)fc_out, sizeof(fc_out), (uint64_t)&fc_ret, 0, 0, 0, 0, 0) != 0xC0000004u || fc_ret != 24) {
+        fail_and_exit(h_out, "SystemFeatureConfigurationInformation(null in) mismatch", 130);
     }
 
     static uint16_t rpc_path[] = u"\\RPC Control\\epmapper";
