@@ -79,6 +79,10 @@ struct UmdDriverVersion {
     int64_t driver_version;
 };
 
+struct DriverVersion {
+    U version;
+};
+
 struct QueryRegistryInfo {
     U query_type;
     U query_flags;
@@ -136,6 +140,7 @@ struct DriverDescription {
 enum {
     KMTQAITYPE_UMDRIVERNAME = 1,
     KMTQAITYPE_GETSEGMENTSIZE = 3,
+    KMTQAITYPE_DRIVERVERSION = 13,
     KMTQAITYPE_ADAPTERTYPE = 15,
     KMTQAITYPE_WDDM_1_2_CAPS = 17,
     KMTQAITYPE_UMD_DRIVER_VERSION = 18,
@@ -217,6 +222,9 @@ _Static_assert(sizeof(struct Wddm12Caps) == 12, "WDDM 1.2 caps layout");
 _Static_assert(offsetof(struct Wddm12Caps, value) == 8, "WDDM 1.2 caps bits offset");
 _Static_assert(sizeof(struct UmdDriverVersion) == 8, "UMD version layout");
 _Static_assert(_Alignof(struct UmdDriverVersion) == 8, "UMD version alignment");
+_Static_assert(sizeof(struct DriverVersion) == 4, "driver version layout");
+_Static_assert(offsetof(struct DriverVersion, version) == 0,
+    "driver version offset");
 _Static_assert(sizeof(struct QueryRegistryInfo) == 552, "registry query layout");
 _Static_assert(_Alignof(struct QueryRegistryInfo) == 8, "registry query alignment");
 _Static_assert(offsetof(struct QueryRegistryInfo, query_type) == 0,
@@ -499,21 +507,87 @@ void Entry(void) {
     query.type = KMTQAITYPE_UMDRIVERNAME;
     query.data = &umd;
     query.data_size = sizeof(umd);
-    for (U version = KMTUMDVERSION_DX10; version <= KMTUMDVERSION_DX12;
+    for (U version = KMTUMDVERSION_DX9; version <= KMTUMDVERSION_DX12;
         ++version) {
         umd.version = version;
         CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
         CHECK(umd.version == version);
         CHECK(wide_eq_ascii(umd.filename, "C:\\Windows\\System32\\d3d10warp.dll"));
     }
-    const U unsupported_versions[] = {KMTUMDVERSION_DX9, KMTUMDVERSION_DX12_WSA32,
-        KMTUMDVERSION_DX12_WSA64};
-    for (U i = 0; i < sizeof(unsupported_versions) / sizeof(U); ++i) {
-        umd.version = unsupported_versions[i];
-        CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc00000bbu);
+    const U invalid_versions[] = {KMTUMDVERSION_DX12_WSA32,
+        KMTUMDVERSION_DX12_WSA64, NUM_KMTUMDVERSIONS,
+        NUM_KMTUMDVERSIONS + 1, UINT32_MAX};
+    for (U i = 0; i < sizeof(invalid_versions) / sizeof(U); ++i) {
+        struct {
+            struct UmdFilenameInfo info;
+            U tail;
+        } invalid;
+        invalid.info.version = invalid_versions[i];
+        for (U k = 0; k < 260; ++k)
+            invalid.info.filename[k] = 0xffff;
+        invalid.tail = 0xdeadbeefu;
+        uint8_t invalid_before[sizeof(invalid)];
+        for (U k = 0; k < sizeof(invalid); ++k)
+            invalid_before[k] = ((const uint8_t *)&invalid)[k];
+        struct QueryAdapterInfo rejected = {open.adapter,
+            KMTQAITYPE_UMDRIVERNAME, &invalid.info, sizeof(invalid.info)};
+        check_rejected_query(&rejected, 0xc000000du, &invalid, invalid_before,
+            sizeof(invalid));
     }
-    umd.version = NUM_KMTUMDVERSIONS;
-    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc000000du);
+    const U umd_rejected_versions[] = {KMTUMDVERSION_DX9,
+        KMTUMDVERSION_DX12_WSA32};
+    for (U i = 0; i < sizeof(umd_rejected_versions) / sizeof(U); ++i) {
+        struct {
+            struct UmdFilenameInfo info;
+            U tail;
+        } umd_rejected;
+        umd_rejected.info.version = umd_rejected_versions[i];
+        for (U k = 0; k < 260; ++k)
+            umd_rejected.info.filename[k] = 0xffff;
+        umd_rejected.tail = 0xdeadbeefu;
+        uint8_t umd_before[sizeof(umd_rejected)];
+        for (U k = 0; k < sizeof(umd_rejected); ++k)
+            umd_before[k] = ((const uint8_t *)&umd_rejected)[k];
+        const struct {
+            U adapter;
+            void *data;
+            U size;
+            U status;
+        } cases[] = {
+            {open.adapter, &umd_rejected.info, 0, 0xc0000023u},
+            {open.adapter, &umd_rejected.info,
+                sizeof(umd_rejected.info) - 1, 0xc0000023u},
+            {0, &umd_rejected.info, sizeof(umd_rejected.info), 0xc0000008u},
+            {0xdead, &umd_rejected.info, sizeof(umd_rejected.info),
+                0xc0000008u},
+            {open.adapter, 0, sizeof(umd_rejected.info), 0xc000000du},
+            {open.adapter, (void *)(uintptr_t)1, sizeof(umd_rejected.info),
+                0xc0000005u},
+            {open.adapter, readonly_page, 0, 0xc0000023u},
+            {open.adapter, readonly_page,
+                sizeof(umd_rejected.info) - 1, 0xc0000023u},
+            {open.adapter, readonly_page, sizeof(umd_rejected.info),
+                0xc0000005u},
+            {open.adapter, readonly_page, sizeof(umd_rejected.info) + 8,
+                0xc0000005u}
+        };
+        for (U j = 0; j < sizeof(cases) / sizeof(cases[0]); ++j) {
+            struct QueryAdapterInfo rejected = {cases[j].adapter,
+                KMTQAITYPE_UMDRIVERNAME, cases[j].data, cases[j].size};
+            check_rejected_query(&rejected, cases[j].status, &umd_rejected,
+                umd_before, sizeof(umd_rejected));
+            const uint8_t *readonly_bytes = readonly_page;
+            for (U k = 0; k < sizeof(umd_rejected); ++k)
+                CHECK(readonly_bytes[k] == 0);
+        }
+        if (umd_rejected_versions[i] == KMTUMDVERSION_DX12_WSA32) {
+            struct QueryAdapterInfo rejected = {open.adapter,
+                KMTQAITYPE_UMDRIVERNAME, &umd_rejected.info,
+                sizeof(umd_rejected.info)};
+            check_rejected_query(&rejected, 0xc000000du, &umd_rejected,
+                umd_before, sizeof(umd_rejected));
+        }
+    }
 
     static struct DriverDescription description;
     query.type = KMTQAITYPE_DRIVER_DESCRIPTION;
@@ -561,15 +635,191 @@ void Entry(void) {
     query.data = readonly_page;
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc0000005u);
 
+    struct Wddm12Caps wddm_caps = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    query.type = KMTQAITYPE_WDDM_1_2_CAPS;
+    query.data = &wddm_caps;
+    query.data_size = sizeof(wddm_caps);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(wddm_caps.graphics_preemption_granularity == 0);
+    CHECK(wddm_caps.compute_preemption_granularity == 0);
+    CHECK(wddm_caps.value == 0);
+    struct {
+        struct Wddm12Caps info;
+        U tail;
+    } wddm_caps_buffer = {{UINT32_MAX, UINT32_MAX, UINT32_MAX}, 0xdeadbeefu};
+    query.data = &wddm_caps_buffer;
+    query.data_size = sizeof(wddm_caps_buffer.info);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(wddm_caps_buffer.info.graphics_preemption_granularity == 0);
+    CHECK(wddm_caps_buffer.info.compute_preemption_granularity == 0);
+    CHECK(wddm_caps_buffer.info.value == 0);
+    CHECK(wddm_caps_buffer.tail == 0xdeadbeefu);
+    wddm_caps_buffer.info.graphics_preemption_granularity = UINT32_MAX;
+    wddm_caps_buffer.info.compute_preemption_granularity = UINT32_MAX;
+    wddm_caps_buffer.info.value = UINT32_MAX;
+    query.data_size = sizeof(wddm_caps_buffer);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(wddm_caps_buffer.info.graphics_preemption_granularity == 0);
+    CHECK(wddm_caps_buffer.info.compute_preemption_granularity == 0);
+    CHECK(wddm_caps_buffer.info.value == 0);
+    CHECK(wddm_caps_buffer.tail == 0xdeadbeefu);
+
+    struct UmdDriverVersion umd_version = {-1};
+    query.type = KMTQAITYPE_UMD_DRIVER_VERSION;
+    query.data = &umd_version;
+    query.data_size = sizeof(umd_version);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(umd_version.driver_version == (int64_t)(UINT64_C(10) << 48));
+    struct {
+        struct UmdDriverVersion info;
+        uint64_t tail;
+    } umd_version_buffer = {{-1}, UINT64_C(0xdeadbeefdeadbeef)};
+    query.data = &umd_version_buffer;
+    query.data_size = sizeof(umd_version_buffer.info);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(umd_version_buffer.info.driver_version ==
+        (int64_t)(UINT64_C(10) << 48));
+    CHECK(umd_version_buffer.tail == UINT64_C(0xdeadbeefdeadbeef));
+    umd_version_buffer.info.driver_version = -1;
+    query.data_size = sizeof(umd_version_buffer);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(umd_version_buffer.info.driver_version ==
+        (int64_t)(UINT64_C(10) << 48));
+    CHECK(umd_version_buffer.tail == UINT64_C(0xdeadbeefdeadbeef));
+
+    U render_version = 0xdeadbeefu;
+    query.type = KMTQAITYPE_DRIVERVERSION_RENDER;
+    query.data = &render_version;
+    query.data_size = sizeof(render_version);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(render_version == 3100u);
+    struct {
+        U info;
+        U tail;
+    } render_version_buffer = {0xdeadbeefu, 0xdeadbeefu};
+    query.data = &render_version_buffer;
+    query.data_size = sizeof(render_version_buffer.info);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(render_version_buffer.info == 3100u);
+    CHECK(render_version_buffer.tail == 0xdeadbeefu);
+    render_version_buffer.info = 0xdeadbeefu;
+    query.data_size = sizeof(render_version_buffer);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(render_version_buffer.info == 3100u);
+    CHECK(render_version_buffer.tail == 0xdeadbeefu);
+
+    struct DriverVersion driver_version = {0xdeadbeefu};
+    query.type = KMTQAITYPE_DRIVERVERSION;
+    query.data = &driver_version;
+    query.data_size = sizeof(driver_version);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(driver_version.version == 3100u);
+    struct {
+        struct DriverVersion info;
+        U tail;
+    } driver_version_buffer = {{0xdeadbeefu}, 0xdeadbeefu};
+    query.data = &driver_version_buffer;
+    query.data_size = sizeof(driver_version_buffer.info);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(driver_version_buffer.info.version == 3100u);
+    CHECK(driver_version_buffer.tail == 0xdeadbeefu);
+    driver_version_buffer.info.version = 0xdeadbeefu;
+    query.data_size = sizeof(driver_version_buffer);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(driver_version_buffer.info.version == 3100u);
+    CHECK(driver_version_buffer.tail == 0xdeadbeefu);
+
+    struct AdapterUniqueGuid unique_guid;
+    for (U i = 0; i < 40; ++i)
+        unique_guid.text[i] = 0xffff;
+    query.type = KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID;
+    query.data = &unique_guid;
+    query.data_size = sizeof(unique_guid);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(wide_eq_ascii(unique_guid.text,
+        "{57415250-0001-0000-0000-000000000000}"));
+    CHECK(unique_guid.text[38] == 0);
+    CHECK(unique_guid.text[39] == 0);
+    struct {
+        struct AdapterUniqueGuid info;
+        uint16_t tail;
+    } unique_guid_buffer;
+    for (U i = 0; i < 40; ++i)
+        unique_guid_buffer.info.text[i] = 0xffff;
+    unique_guid_buffer.tail = 0xdead;
+    query.data = &unique_guid_buffer;
+    query.data_size = sizeof(unique_guid_buffer.info);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(wide_eq_ascii(unique_guid_buffer.info.text,
+        "{57415250-0001-0000-0000-000000000000}"));
+    CHECK(unique_guid_buffer.info.text[38] == 0);
+    CHECK(unique_guid_buffer.info.text[39] == 0);
+    CHECK(unique_guid_buffer.tail == 0xdead);
+    for (U i = 0; i < 40; ++i)
+        unique_guid_buffer.info.text[i] = 0xffff;
+    query.data_size = sizeof(unique_guid_buffer);
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(wide_eq_ascii(unique_guid_buffer.info.text,
+        "{57415250-0001-0000-0000-000000000000}"));
+    CHECK(unique_guid_buffer.info.text[38] == 0);
+    CHECK(unique_guid_buffer.info.text[39] == 0);
+    CHECK(unique_guid_buffer.tail == 0xdead);
+
+    const struct {
+        U type;
+        U size;
+    } supported_queries[] = {
+        {KMTQAITYPE_DRIVERVERSION, sizeof(struct DriverVersion)},
+        {KMTQAITYPE_WDDM_1_2_CAPS, sizeof(struct Wddm12Caps)},
+        {KMTQAITYPE_UMD_DRIVER_VERSION, sizeof(struct UmdDriverVersion)},
+        {KMTQAITYPE_DRIVERVERSION_RENDER, sizeof(U)},
+        {KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID, sizeof(struct AdapterUniqueGuid)}
+    };
+    uint64_t supported_buffer[(sizeof(struct AdapterUniqueGuid) + 24) / 8];
+    uint64_t supported_before[sizeof(supported_buffer) / 8];
+    const U supported_buffer_size = sizeof(supported_buffer);
+    for (U i = 0; i < sizeof(supported_buffer) / 8; ++i) {
+        supported_buffer[i] = UINT64_C(0xdeadbeefdeadbeef);
+        supported_before[i] = supported_buffer[i];
+    }
+    for (U i = 0; i < sizeof(supported_queries) / sizeof(supported_queries[0]);
+        ++i) {
+        const U size = supported_queries[i].size;
+        void *data = supported_buffer + 1;
+        const struct {
+            U adapter;
+            void *data;
+            U size;
+            U status;
+        } rejected_cases[] = {
+            {open.adapter, data, 0, 0xc0000023u},
+            {open.adapter, data, size - 1, 0xc0000023u},
+            {0, data, size, 0xc0000008u},
+            {0xdead, data, size, 0xc0000008u},
+            {open.adapter, 0, size, 0xc000000du},
+            {open.adapter, (void *)(uintptr_t)1, size, 0xc0000005u},
+            {open.adapter, readonly_page, 0, 0xc0000023u},
+            {open.adapter, readonly_page, size - 1, 0xc0000023u},
+            {open.adapter, readonly_page, size, 0xc0000005u},
+            {open.adapter, readonly_page, size + 8, 0xc0000005u}
+        };
+        for (U j = 0; j < sizeof(rejected_cases) / sizeof(rejected_cases[0]); ++j) {
+            struct QueryAdapterInfo rejected = {rejected_cases[j].adapter,
+                supported_queries[i].type, rejected_cases[j].data,
+                rejected_cases[j].size};
+            check_rejected_query(&rejected, rejected_cases[j].status,
+                supported_buffer, supported_before, supported_buffer_size);
+            const uint8_t *readonly_bytes = readonly_page;
+            for (U k = 0; k < supported_buffer_size; ++k)
+                CHECK(readonly_bytes[k] == 0);
+        }
+    }
+
     const struct {
         U type;
         U size;
     } unsupported_queries[] = {
-        {KMTQAITYPE_WDDM_1_2_CAPS, sizeof(struct Wddm12Caps)},
-        {KMTQAITYPE_UMD_DRIVER_VERSION, sizeof(struct UmdDriverVersion)},
         {KMTQAITYPE_QUERYREGISTRY, sizeof(struct QueryRegistryInfo)},
-        {KMTQAITYPE_DRIVERVERSION_RENDER, sizeof(U)},
-        {KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID, sizeof(struct AdapterUniqueGuid)},
         {KMTQAITYPE_NODEPERFDATA, sizeof(struct NodePerfData)},
         {KMTQAITYPE_ADAPTERPERFDATA, sizeof(struct AdapterPerfData)}
     };

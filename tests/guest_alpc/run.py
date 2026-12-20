@@ -65,8 +65,9 @@ with tempfile.TemporaryDirectory(prefix="wd-alpc-") as tmp:
         import_library("ntdll", names)
     if rpc:
         source = source.with_name("rpc.c")
-        import_library("kernel32", ["GetStdHandle", "WriteFile", "ExitProcess"])
-        import_library("rpcrt4", re.findall(r"^IMPORT U (\w+)\(", source.read_text(), re.MULTILINE))
+        import_library("kernel32", ["GetStdHandle", "WriteFile", "ExitProcess",
+            "CreateFileW", "GetFileAttributesW", "Sleep", "CloseHandle"])
+        import_library("rpcrt4", re.findall(r"^IMPORT U ((?:I_)?Rpc\w+)\(", source.read_text(), re.MULTILINE))
     build("server", "-DSERVER")
     build("client")
     sock = Path("session.sock")

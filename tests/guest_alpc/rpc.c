@@ -39,6 +39,10 @@ _Static_assert(sizeof(Interface) == 96 && offsetof(Interface, dispatch) == 48, "
 IMPORT void *GetStdHandle(U);
 IMPORT int WriteFile(void *, const void *, U, U *, void *);
 IMPORT __declspec(noreturn) void ExitProcess(U);
+IMPORT void *CreateFileW(const uint16_t *, U, U, void *, U, U, void *);
+IMPORT U GetFileAttributesW(const uint16_t *);
+IMPORT void Sleep(U);
+IMPORT int CloseHandle(void *);
 IMPORT U I_RpcGetBuffer(Call *);
 IMPORT U I_RpcSendReceive(Call *);
 IMPORT U I_RpcFreeBuffer(Call *);
@@ -121,6 +125,14 @@ void Entry(void) {
     RPC(RpcServerListen(1, 1, 1), 13);
     SAY("READY");
     RPC(RpcMgmtWaitServerListen(), 14);
+    U polls = 2000;
+    while (GetFileAttributesW(L"C:\\windroid_rpc_stop.ack") == 0xffffffffu) {
+        if (!polls--) {
+            SAY("FAIL stop ack timeout");
+            ExitProcess(18);
+        }
+        Sleep(1);
+    }
     RPC(RpcServerUnregisterIf(&service, 0, 1), 15);
     CHECK(__atomic_load_n(&served, __ATOMIC_SEQ_CST) == 1, 16);
     SAY("PASS rpcrt4 server dispatched Increment(41)");
@@ -148,6 +160,15 @@ void Entry(void) {
         ExitProcess(27);
     }
     RPC(status, 28);
+    void *ack = CreateFileW(L"C:\\windroid_rpc_stop.ack", 0x40000000, 3, 0, 2, 0x80, 0);
+    if (!ack || ack == (void *)(uintptr_t)-1) {
+        SAY("FAIL CreateFileW stop ack");
+        ExitProcess(29);
+    }
+    if (!CloseHandle(ack)) {
+        SAY("FAIL CloseHandle stop ack");
+        ExitProcess(30);
+    }
     SAY("PASS rpcrt4 client received 42");
 #endif
     ExitProcess(0);

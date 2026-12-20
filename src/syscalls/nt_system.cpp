@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <string>
@@ -329,29 +330,54 @@ NTSTATUS sys_NtQuerySystemInformationEx(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
-    if (info_cls == 0xD2) {
+    if (info_cls == 0xD2) { // SystemFeatureConfigurationInformation
+        auto log_query = [&](uint32_t feature_id, bool have_feature_id, NTSTATUS status) {
+            if (have_feature_id) {
+                std::fprintf(stderr,
+                    "[SYSTEM] NtQuerySystemInformationEx(0xD2) feature_id=0x%08x in_len=%u out_len=%u status=0x%08x\n",
+                    feature_id, in_len, out_len, static_cast<uint32_t>(status));
+            } else {
+                std::fprintf(stderr,
+                    "[SYSTEM] NtQuerySystemInformationEx(0xD2) feature_id=unavailable in_len=%u out_len=%u status=0x%08x\n",
+                    in_len, out_len, static_cast<uint32_t>(status));
+            }
+        };
+        uint32_t feature_id = 0;
+        bool in_readable = in_b && in_len >= 8 && readable_user_buffer(in_b, 8);
+        if (in_readable) std::memcpy(&feature_id, in_b + 4, 4);
         if (!in_b || in_len < 8 || !out_b || out_len < 24) {
             if (ret_len && writable_user_buffer(ret_len, sizeof(*ret_len))) *ret_len = 24;
+            log_query(feature_id, in_readable, STATUS_INFO_LENGTH_MISMATCH);
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        if (!readable_user_buffer(in_b, 8) || !writable_user_buffer(out_b, 24) ||
-            (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len)))) {
+        if (!in_readable) {
+            log_query(0, false, STATUS_ACCESS_VIOLATION);
             return STATUS_ACCESS_VIOLATION;
         }
-        uint32_t feature_id = 0;
-        std::memcpy(&feature_id, in_b + 4, 4);
-        std::memset(out_b, 0, 24);
-        uint64_t stamp = 1;
-        std::memcpy(out_b, &stamp, 8);
+        uint32_t config_type = 0;
+        std::memcpy(&config_type, in_b, 4);
+        if (!writable_user_buffer(out_b, 24) ||
+            (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len)))) {
+            log_query(feature_id, true, STATUS_ACCESS_VIOLATION);
+            return STATUS_ACCESS_VIOLATION;
+        }
+        if (config_type >= 2) {
+            log_query(feature_id, true, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
         if (ret_len) *ret_len = 24;
 
         // Disable Win11 fail-fast on missing XAML taskbar extension so explorer uses in-proc tray.
         if (feature_id == 42537950u) {
+            std::memset(out_b, 0, 24);
+            uint64_t stamp = 1;
             uint32_t flags = 0x8u | (1u << 4); // Priority=8, EnabledState=Disabled
+            std::memcpy(out_b, &stamp, 8);
             std::memcpy(out_b + 8, &feature_id, 4);
             std::memcpy(out_b + 12, &flags, 4);
             return STATUS_SUCCESS;
         }
+        log_query(feature_id, true, static_cast<NTSTATUS>(0xC0000225u));
         return static_cast<NTSTATUS>(0xC0000225u); // STATUS_NOT_FOUND
     }
 
