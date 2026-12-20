@@ -1551,16 +1551,12 @@ void SessionClient::handle_async_event(TrapFrame& tf, const SessionMsgHdr& hdr, 
             w32.apply_window_action(tf, target_hwnd, static_cast<WindowAction>(vals[0]), vals[1], vals[2]);
         } else if (kind == SessionInputKind::Click || kind == SessionInputKind::DblClick) {
             if (auto* win = w32.get_window(target_hwnd)) {
-                int lx = vals[0];
-                int ly = vals[1];
-                bool has_caption = (win->style & 0x00C00000u) == 0x00C00000u;
-                int title_h = has_caption ? 34 : 0;
-                const auto* menu = (win->hmenu != 0) ? w32.get_menu(win->hmenu) : nullptr;
-                int menu_h = (menu && !menu->items.empty()) ? 28 : 0;
-                int cy = ly - title_h - menu_h;
-                if (cy >= 0) {
+                const auto insets = w32.window_insets(*win);
+                const int cx = vals[0] - insets.left;
+                const int cy = vals[1] - insets.top;
+                if (cx >= 0 && cy >= 0 && cx < win->w && cy < win->h) {
                     bool dbl = kind == SessionInputKind::DblClick;
-                    w32.post_click_to_window(target_hwnd, lx, cy, dbl, dbl && vals[2] != 0);
+                    w32.post_click_to_window(target_hwnd, cx, cy, dbl, dbl && vals[2] != 0);
                 }
             }
         } else if (kind == SessionInputKind::Key) {
@@ -1570,25 +1566,24 @@ void SessionClient::handle_async_event(TrapFrame& tf, const SessionMsgHdr& hdr, 
             uint64_t dst = w32.find_key_target(target_hwnd);
             if (dst == 0) return;
             if (ctrl && vk > 0) {
-                w32.post_message(dst, 0x0100u, 0x11, 1);
-                w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
-                w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
-                w32.post_message(dst, 0x0101u, 0x11, 0xC0000001ULL);
+                w32.post_input(dst, 0x0100u, 0x11, 1);
+                w32.post_input(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+                w32.post_input(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
+                w32.post_input(dst, 0x0101u, 0x11, 0xC0000001ULL);
             } else {
-                if (vk > 0) w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+                if (vk > 0) w32.post_input(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
                 if (ch >= 0x20u && ch <= 0xFFFFu) w32.post_message(dst, 0x0102u, ch, 1);
-                if (vk > 0) w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
+                if (vk > 0) w32.post_input(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
             }
         } else if (kind == SessionInputKind::Text) {
             uint64_t dst = w32.find_key_target(target_hwnd);
             w32.post_utf8_chars(dst, txt);
         } else if (kind == SessionInputKind::Wheel) {
             if (auto* win = w32.get_window(target_hwnd)) {
-                bool has_caption = (win->style & 0x00C00000u) == 0x00C00000u;
-                const auto* menu = (win->hmenu != 0) ? w32.get_menu(win->hmenu) : nullptr;
-                int off_y = (has_caption ? 34 : 0) + ((menu && !menu->items.empty()) ? 28 : 0);
-                int cy = std::max(0, vals[1] - off_y);
-                w32.post_wheel_to_window(target_hwnd, vals[0], cy, win->x + vals[0], win->y + vals[1], vals[2]);
+                const auto insets = w32.window_insets(*win);
+                const int cx = std::max(0, vals[0] - insets.left);
+                const int cy = std::max(0, vals[1] - insets.top);
+                w32.post_wheel_to_window(target_hwnd, cx, cy, win->x + vals[0], win->y + vals[1], vals[2]);
             }
         } else if (kind == SessionInputKind::Command) {
             if (vals[0] != 0) {

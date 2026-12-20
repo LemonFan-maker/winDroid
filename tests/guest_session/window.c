@@ -54,6 +54,13 @@ DEFINE_NT_SYSCALL(NtRaiseException_raw, 0x0174)
 DEFINE_NT_SYSCALL(NtUserProcessConnect_raw, 0x1100)
 DEFINE_NT_SYSCALL(NtUserRegisterClassExWOW_raw, 0x10A2)
 DEFINE_NT_SYSCALL(NtUserGetClientRect_raw, 0x111E)
+#ifdef CUSTOM_FRAME
+DEFINE_NT_SYSCALL(NtUserGetWindowRect_raw, 0x111F)
+DEFINE_NT_SYSCALL(NtUserWindowFromPoint_raw, 0x1607)
+DEFINE_NT_SYSCALL(NtUserGetMessagePos_raw, 0x144C)
+static unsigned nc_calcs;
+static int32_t creation_top;
+#endif
 DEFINE_NT_SYSCALL(NtUserCreateWindowEx_raw, 0x110A)
 DEFINE_NT_SYSCALL(NtUserShowWindow_raw, 0x110E)
 DEFINE_NT_SYSCALL(NtUserGetForegroundWindow_raw, 0x1108)
@@ -189,6 +196,23 @@ static void test_event(uint64_t peer) {
 
 static uint64_t window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
     if (msg == 0x0081) return 1; // WM_NCCREATE
+#ifdef CUSTOM_FRAME
+    if (msg == 0x0083) {
+        int32_t* rc = (int32_t*)lp;
+        if (!wp) {
+            const int32_t top = rc[1];
+            NtUserMessageCall_raw(hwnd, msg, wp, lp, 0, 0x029e, 0, 0, 0, 0, 0, 0);
+            creation_top = rc[1] - top;
+            return 0;
+        }
+        rc[0] += 5;
+        rc[1] += 3;
+        rc[2] -= 7;
+        rc[3] -= 11;
+        ++nc_calcs;
+        return 0;
+    }
+#endif
     if (msg == 0x8001) { // The sender is itself waiting inside SendMessage.
         return send_sync(wp, 0x8002, hwnd, lp) + 7;
     }
@@ -351,12 +375,46 @@ void GuiTestEntry(void* peb_arg) {
     if (size_param != (510 | (300 << 16))) fail_test(output, "MoveWindow", 16);
     NtUserDeferWindowPosAndBand_raw(1, hwnd, 0, 200, 120, 480, 280, 0, 0, 0, 0, 0);
     if (size_param != (480 | (280 << 16))) fail_test(output, "DeferWindowPos", 17);
+#ifdef CUSTOM_FRAME
+    if (creation_top != 34) fail_test(output, "Default WM_NCCALCSIZE on creation", 48);
+    nc_calcs = 0;
+    NtUserSetWindowPos_raw(hwnd, 0, 0, 0, 0, 0, 0x0037, 0, 0, 0, 0, 0);
+    if (nc_calcs != 1 || size_param != (468 | (300 << 16)))
+        fail_test(output, "WM_NCCALCSIZE on SWP_FRAMECHANGED", 45);
+    NtUserSetWindowPos_raw(hwnd, 0, 200, 120, 490, 320, 0, 0, 0, 0, 0, 0);
+    int32_t outer[4] = {0};
+    if (nc_calcs != 2 || size_param != (478 | (306 << 16))
+        || !NtUserGetWindowRect_raw(hwnd, (uint64_t)outer, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        || outer[0] != 200 || outer[1] != 120 || outer[2] != 690 || outer[3] != 440)
+        fail_test(output, "WM_NCCALCSIZE on resize", 46);
+    if (NtUserWindowFromPoint_raw((439ULL << 32) | 689, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != hwnd ||
+        NtUserWindowFromPoint_raw((440ULL << 32) | 690, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        fail_test(output, "Custom frame hit test bounds", 49);
+#endif
     uint64_t msg[16] = {0};
     if (!NtUserPeekMessage_raw((uint64_t)msg, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
         fail_test(output, "Missing queued paint", 18);
     NtUserWaitMessage_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     if (NtUserGetForegroundWindow_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != hwnd)
         fail_test(output, "New surface did not take focus", 19);
+#ifdef CUSTOM_FRAME
+    if (!NtUserGetMessage_raw((uint64_t)msg, 0, 0x0111, 0x0111, 0, 0, 0, 0, 0, 0, 0, 0) ||
+        msg[2] != 907) {
+        fail_test(output, "Queued input check missing", 111);
+    }
+    if (NtUserPeekMessage_raw((uint64_t)msg, hwnd, 0x0201, 0x0201, 0x00980000, 0, 0, 0, 0, 0, 0, 0) ||
+        !NtUserPeekMessage_raw((uint64_t)msg, hwnd, 0x0201, 0x0201, 0x1c070001, 0, 0, 0, 0, 0, 0, 0)) {
+        fail_test(output, "Viewer click counted as posted message", 114);
+    }
+    if (msg[3] != (25 | (25 << 16)) || msg[4] >> 32 != 230 || (uint32_t)msg[5] != 148) {
+        fail_test(output, "Queued frame click coordinates", 47);
+    }
+    if (NtUserGetMessagePos_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != (230 | (148 << 16))) {
+        fail_test(output, "GetMessagePos changed after the click was posted", 113);
+    }
+    NtTerminateProcess_raw((uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+#endif
 #ifdef HIDE_WINDOW
     if (!NtUserShowWindow_raw(hwnd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
         fail_test(h_out, "Window was not visible before hiding", 8);

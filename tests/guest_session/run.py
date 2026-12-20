@@ -230,6 +230,17 @@ def desktop_test():
         wait_status(lambda st: not st["windows"])
         print("[PASS] Receiver exit releases the blocked SendMessage caller")
 
+        build("custom_frame", "-DCUSTOM_FRAME")
+        clients.append(subprocess.Popen([*client, "custom_frame.exe"]))
+        wait_status(lambda st: any(w["w"] == 490 and w["h"] == 320 for w in st["windows"]))
+        assert pixel(request("/frame.bmp")[0], 230, 148) == "0078d4"
+        request("/input?op=click&x=230&y=148", "POST")
+        request("/input?op=click&x=275&y=190", "POST")
+        request("/input?op=cmd&id=907", "POST")
+        assert clients[-1].wait(timeout=5) == 0
+        wait_status(lambda st: not st["windows"])
+        print("[PASS] WM_NCCALCSIZE sets the client paint and input origins")
+
         if ROOT and (ROOT / "Windows/System32/notepad.exe").is_file():
             # Keep the test document in a private C: drive, even on live hosts.
             build("reader", "-DREAD_NOTEPAD")

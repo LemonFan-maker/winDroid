@@ -622,10 +622,11 @@ void RemoteDisplayServer::handle_click(int x, int y, bool force_dblclick) {
             return;
         }
 
-        int client_x = ox;
-        int client_y = oy + title_h + menu_h;
-        if (y >= client_y) {
-            w32.post_click_to_window(win->hwnd, x - client_x, y - client_y, is_dbl);
+        const auto insets = w32.window_insets(*win);
+        const int cx = x - ox - insets.left;
+        const int cy = y - oy - insets.top;
+        if (cx >= 0 && cy >= 0 && cx < win->w && cy < win->h) {
+            w32.post_click_to_window(win->hwnd, cx, cy, is_dbl);
             bump_revision();
         }
         return;
@@ -639,11 +640,13 @@ void RemoteDisplayServer::handle_wheel(int x, int y, int dy) {
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* win = w32.get_window(*it);
         if (!win) continue;
-        int ox = 0, oy = 0, ow = 0, oh = 0, title_h = 0, menu_h = 0;
-        w32.compute_top_window_rect(*win, ox, oy, ow, oh, &title_h, &menu_h);
+        int ox = 0, oy = 0, ow = 0, oh = 0;
+        w32.compute_top_window_rect(*win, ox, oy, ow, oh);
         if (x >= ox && x < ox + ow && y >= oy && y < oy + oh) {
-            int cy = std::max(0, y - (oy + title_h + menu_h));
-            w32.post_wheel_to_window(win->hwnd, x - ox, cy, x, y, dy);
+            const auto insets = w32.window_insets(*win);
+            const int cx = std::max(0, x - ox - insets.left);
+            const int cy = std::max(0, y - oy - insets.top);
+            w32.post_wheel_to_window(win->hwnd, cx, cy, x, y, dy);
             bump_revision();
             return;
         }
@@ -651,7 +654,7 @@ void RemoteDisplayServer::handle_wheel(int x, int y, int dy) {
     uint64_t dst = w32.find_key_target(0);
     if (dst != 0) {
         int16_t delta = (dy > 0) ? -120 : 120;
-        w32.post_message(dst, 0x020Au, static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16, 0);
+        w32.post_input(dst, 0x020Au, static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16, 0);
         bump_revision();
     }
 }
@@ -740,19 +743,19 @@ void RemoteDisplayServer::handle_key(int vk, uint32_t codepoint, const std::stri
     }
 
     if (ctrl && vk > 0) {
-        w32.post_message(dst, 0x0100u, 0x11, 1);
-        w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
-        w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
-        w32.post_message(dst, 0x0101u, 0x11, 0xC0000001ULL);
+        w32.post_input(dst, 0x0100u, 0x11, 1);
+        w32.post_input(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+        w32.post_input(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
+        w32.post_input(dst, 0x0101u, 0x11, 0xC0000001ULL);
         bump_revision();
         return;
     }
 
-    if (vk > 0) w32.post_message(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
+    if (vk > 0) w32.post_input(dst, 0x0100u, static_cast<uint64_t>(vk), 1);
     if (codepoint >= 0x20u && codepoint <= 0xFFFFu) {
         w32.post_message(dst, 0x0102u, codepoint, 1);
     }
-    if (vk > 0) w32.post_message(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
+    if (vk > 0) w32.post_input(dst, 0x0101u, static_cast<uint64_t>(vk), 0xC0000001ULL);
     bump_revision();
 }
 

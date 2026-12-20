@@ -4,12 +4,14 @@
 #include "ntkernel/png_loader.hpp"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -100,6 +102,13 @@ struct Win32ListViewColumn {
     int32_t width = 140;
 };
 
+struct Win32MessageData {
+    uint32_t time = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+};
+static_assert(sizeof(Win32MessageData) == 12);
+
 struct Win32Timer {
     uint64_t hwnd = 0;
     uint64_t id = 0;
@@ -108,6 +117,7 @@ struct Win32Timer {
     uint64_t next_fire_ms = 0;
     uint32_t owner_tid = 0;
     uint64_t sequence = 0;
+    Win32MessageData data{};
 };
 
 struct Win32Msg {
@@ -117,6 +127,8 @@ struct Win32Msg {
     uint64_t lparam = 0;
     uint32_t target_tid = 0;
     uint64_t sequence = 0;
+    Win32MessageData data{};
+    bool input = false;
 };
 
 struct Win32Callback {
@@ -127,6 +139,15 @@ struct Win32Callback {
     uint64_t data = 0;
     uint64_t result = 0;
     Phase phase = Phase::Pending;
+};
+
+struct WindowInsets {
+    int32_t left = 0;
+    int32_t top = 0;
+    int32_t right = 0;
+    int32_t bottom = 0;
+
+    bool operator==(const WindowInsets&) const = default;
 };
 
 struct Win32Window {
@@ -149,6 +170,7 @@ struct Win32Window {
     int32_t y = 0;
     int32_t w = 0;
     int32_t h = 0;
+    std::optional<WindowInsets> nonclient_insets;
     int32_t restore_x = 0;
     int32_t restore_y = 0;
     int32_t restore_w = 0;
@@ -280,6 +302,10 @@ public:
     DesktopFolderView desktop_folder_view(uint64_t hwnd, uint32_t tid) const;
     bool is_parentless_progman(uint64_t hwnd) const;
     bool is_core_messaging_window(uint64_t hwnd, uint32_t owner_tid) const;
+    WindowInsets default_window_insets(const Win32Window& win, int* caption = nullptr,
+        int* menu = nullptr) const;
+    WindowInsets window_insets(const Win32Window& win, int* caption = nullptr,
+        int* menu = nullptr) const;
     void sync_window_rects(uint64_t hwnd);
     int system_region(uint64_t hwnd, GdiRect& box) const;
     std::vector<uint64_t> window_order() const {
@@ -314,9 +340,12 @@ public:
     uint64_t capture_hwnd(uint32_t tid) const;
     uint64_t set_capture(uint64_t hwnd);
 
-    void set_cursor_pos(int32_t x, int32_t y) { cursor_x_ = x; cursor_y_ = y; }
-    int32_t cursor_x() const { return cursor_x_; }
-    int32_t cursor_y() const { return cursor_y_; }
+    void set_cursor_pos(int32_t x, int32_t y) {
+        cursor_.store((uint64_t(uint32_t(y)) << 32) | uint32_t(x), std::memory_order_relaxed);
+    }
+    int32_t cursor_x() const { return static_cast<int32_t>(cursor_.load(std::memory_order_relaxed)); }
+    int32_t cursor_y() const { return static_cast<int32_t>(cursor_.load(std::memory_order_relaxed) >> 32); }
+    Win32MessageData message_data() const;
 
     void set_key_down(int vk, bool down) {
         if (vk >= 0 && vk < 256) key_state_[vk] = down ? 0x80u : 0x00u;
@@ -359,7 +388,10 @@ public:
         uint32_t qs_mask = 0xFFFFu);
 
     void post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam,
-        uint32_t target_tid = 0);
+        uint32_t target_tid = 0, bool input = false);
+    void post_input(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam) {
+        post_message(hwnd, msg, wparam, lparam, 0, true);
+    }
     uint32_t queue_callback(Win32Callback call);
     void reply_callback(Win32Callback call);
     void discard_callbacks(uint32_t tid);
@@ -466,8 +498,7 @@ private:
     uint64_t capture_hwnd_ = 0;
     uint64_t progman_hwnd_ = 0;
     uint64_t shell_hwnd_ = 0;
-    int32_t cursor_x_ = 640;
-    int32_t cursor_y_ = 360;
+    std::atomic<uint64_t> cursor_{(360ULL << 32) | 640};
     uint8_t key_state_[256] = {0};
     Win32MenuPopupState menu_popup_{};
     Win32CaretState caret_{};

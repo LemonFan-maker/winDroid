@@ -594,6 +594,23 @@ static void check_queue(HANDLE h_out, HANDLE parent, HANDLE child) {
         queue_status(0x0108) || !peek(msg, 0, 0, 0, 0x00200001) || msg[1] != 0x000F) {
         fail_test(h_out, "Thread, child or paint removal failed", 58);
     }
+    if (!NtUserPostMessage_raw(child, 0x8005, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ||
+        !peek(msg, child, 0x8005, 0x8005, 0)) {
+        fail_test(h_out, "Could not peek at posted message", 109);
+    }
+    uint32_t message_time = (uint32_t)msg[4];
+    if (NtDelayExecution_raw(0, (uint64_t)&wait_for_timer, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ||
+        !peek(msg, child, 0x8005, 0x8005, 1) || (uint32_t)msg[4] != message_time) {
+        fail_test(h_out, "Peeking changed the queued message time", 110);
+    }
+    write_msg(h_out, "[PASS] Queued message time survives repeated retrieval\n");
+    if (!NtUserPostMessage_raw(child, 0x0202, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) ||
+        queue_status(0x010c) != 0x01080108 ||
+        peek(msg, child, 0x0202, 0x0202, 0x1c070001) ||
+        !peek(msg, child, 0x0202, 0x0202, 1)) {
+        fail_test(h_out, "Posted mouse message counted as input", 112);
+    }
+    write_msg(h_out, "[PASS] Posted mouse messages keep posted queue semantics\n");
     NtUserPostQuitMessage_raw(31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     if (!peek(msg, 0, 0x8001, 0x8001, 1) || msg[1] != 0x0012 || msg[2] != 31) {
         fail_test(h_out, "Message range hid WM_QUIT", 59);

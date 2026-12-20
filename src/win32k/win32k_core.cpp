@@ -954,13 +954,16 @@ const std::vector<uint8_t>* Win32kState::find_clipboard_mem(uint64_t handle) con
     return (it != clipboard_blobs_.end()) ? &it->second : nullptr;
 }
 
-static uint32_t msg_to_qs_bit(uint32_t msg) {
+static uint32_t msg_to_qs_bit(const Win32Msg& entry) {
+    const uint32_t msg = entry.message;
     if (msg == 0x000Fu) return 0x0020u; // QS_PAINT
     if (msg == 0x0113u) return 0x0010u; // QS_TIMER
-    if (msg >= 0x0100u && msg <= 0x0109u) return 0x0001u | 0x0008u | 0x0100u; // QS_KEY
-    if (msg == 0x0200u) return 0x0002u | 0x0008u | 0x0100u; // QS_MOUSEMOVE
-    if (msg >= 0x0201u && msg <= 0x020Eu) return 0x0004u | 0x0008u | 0x0100u; // QS_MOUSEBUTTON
     if (msg == 0x0312u) return 0x0080u; // QS_HOTKEY
+    if (entry.input) {
+        if (msg >= 0x0100u && msg <= 0x0109u) return 0x0001u;
+        if (msg == 0x0200u) return 0x0002u;
+        if (msg >= 0x0201u && msg <= 0x020Eu) return 0x0004u;
+    }
     return 0x0008u | 0x0100u; // QS_POSTMESSAGE | QS_ALLPOSTMESSAGE
 }
 
@@ -983,18 +986,31 @@ static void trace_queue_locked(const char* phase, const Win32Msg& m) {
         phase, static_cast<unsigned long long>(m.sequence), m.target_tid,
         static_cast<unsigned long long>(m.hwnd), m.message,
         static_cast<unsigned long long>(m.wparam), static_cast<unsigned long long>(m.lparam),
-        msg_to_qs_bit(m.message), static_cast<unsigned long long>(n), ::syscall(SYS_gettid));
+        msg_to_qs_bit(m), static_cast<unsigned long long>(n), ::syscall(SYS_gettid));
+}
+
+static uint64_t win32k_now_ms() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
+
+Win32MessageData Win32kState::message_data() const {
+    const uint64_t pos = cursor_.load(std::memory_order_relaxed);
+    return {static_cast<uint32_t>(win32k_now_ms()), static_cast<int32_t>(pos),
+        static_cast<int32_t>(pos >> 32)};
 }
 
 void Win32kState::enqueue_locked(Win32Msg msg) {
     msg.sequence = next_msg_sequence_++;
+    msg.data = message_data();
     msg_queue_.push_back(msg);
     trace_queue_locked("post", msg);
     msg_cv_.notify_all();
 }
 
 void Win32kState::post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam,
-    uint32_t target_tid) {
+    uint32_t target_tid, bool input) {
     if (target_tid == 0 && hwnd != 0) {
         if (auto* w = get_window(hwnd)) {
             target_tid = w->owner_tid;
@@ -1011,7 +1027,9 @@ void Win32kState::post_message(uint64_t hwnd, uint32_t msg, uint64_t wparam, uin
             quit_posted_ = true;
             quit_code_ = wparam;
         }
-        enqueue_locked({hwnd, msg, wparam, lparam, target_tid});
+        Win32Msg queued{hwnd, msg, wparam, lparam, target_tid};
+        queued.input = input;
+        enqueue_locked(queued);
     }
     notify_all_sync_waiters();
 }
@@ -1072,12 +1090,6 @@ void Win32kState::post_quit(uint64_t exit_code, uint32_t target_tid) {
         enqueue_locked({0, 0x0012u, exit_code, 0, target_tid});
     }
     notify_all_sync_waiters();
-}
-
-static uint64_t win32k_now_ms() {
-    timespec ts{};
-    ::clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
 }
 
 uint64_t Win32kState::set_timer(uint64_t hwnd, uint64_t id, uint32_t elapse_ms, uint64_t proc, uint32_t caller_tid) {
@@ -1144,10 +1156,12 @@ bool Win32kState::pop_due_timer(Win32Msg& out_msg, bool remove, uint32_t filter_
     for (auto& t : timers_) {
         if (filter_tid != 0 && t.owner_tid != 0 && t.owner_tid != filter_tid) continue;
         if (now < t.next_fire_ms || !matches_window_filter(t.hwnd, hwnd_filter)) continue;
-        out_msg = Win32Msg{t.hwnd, 0x0113u, t.id, t.proc, t.owner_tid};
-        bool first = !t.sequence;
-        if (first) t.sequence = next_msg_sequence_++;
-        out_msg.sequence = t.sequence;
+        const bool first = !t.sequence;
+        if (first) {
+            t.sequence = next_msg_sequence_++;
+            t.data = message_data();
+        }
+        out_msg = {t.hwnd, 0x0113u, t.id, t.proc, t.owner_tid, t.sequence, t.data};
         if (first) trace_queue_locked("timer", out_msg);
         trace_queue_locked(remove ? "remove" : "peek", out_msg);
         if (remove) {
@@ -1169,7 +1183,7 @@ bool Win32kState::pop_message(Win32Msg& out_msg, bool remove, uint32_t filter_ti
     auto selected = msg_queue_.end();
     for (auto it = msg_queue_.begin(); it != msg_queue_.end(); ++it) {
         if (filter_tid != 0 && it->target_tid != 0 && it->target_tid != filter_tid) continue;
-        if (!(msg_to_qs_bit(it->message) & qs_mask)) continue;
+        if (!(msg_to_qs_bit(*it) & qs_mask)) continue;
         if (it->message != 0x0012u && ranged &&
             (it->message < msg_min || (msg_max && it->message > msg_max))) continue;
         if (!matches_window_filter(it->hwnd, hwnd_filter)) continue;
@@ -1183,7 +1197,7 @@ bool Win32kState::pop_message(Win32Msg& out_msg, bool remove, uint32_t filter_ti
     // A range check ages QS_POSTMESSAGE but not QS_ALLPOSTMESSAGE.
     uint32_t checked = qs_mask & 0xFFFFu;
     if (ranged || hwnd_filter) {
-        uint32_t matched = selected == msg_queue_.end() ? 0 : msg_to_qs_bit(selected->message);
+        uint32_t matched = selected == msg_queue_.end() ? 0 : msg_to_qs_bit(*selected);
         checked &= matched | 0x0008u;
     }
     if (ranged) checked &= ~0x0100u;
@@ -1246,12 +1260,12 @@ uint64_t Win32kState::hit_test_child(uint64_t top_hwnd, int client_x, int client
 
 void Win32kState::post_click_to_window(uint64_t top_hwnd, int client_x, int client_y, bool dblclick,
     bool first_click_sent) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
     int rx = 0, ry = 0;
     uint64_t target = hit_test_child(top_hwnd, client_x, client_y, rx, ry);
     if (target == 0) return;
     static std::atomic_uint events{0};
     if (desktop_trace_enabled() && sample_desktop_trace(events)) {
-        std::lock_guard<std::recursive_mutex> lk(state_mu_);
         const auto top = windows_.find(top_hwnd);
         const auto leaf = windows_.find(target);
         std::fprintf(stderr,
@@ -1264,34 +1278,34 @@ void Win32kState::post_click_to_window(uint64_t top_hwnd, int client_x, int clie
             client_x, client_y, rx, ry, dblclick);
     }
     if (auto* w = get_window(top_hwnd)) {
-        bool has_cap = (w->style & 0x00C00000u) == 0x00C00000u;
-        const auto* m = (w->hmenu != 0) ? get_menu(w->hmenu) : nullptr;
-        int off_y = (has_cap ? 34 : 0) + ((m && !m->items.empty()) ? 28 : 0);
-        set_cursor_pos(w->x + client_x, w->y + off_y + client_y);
+        const auto insets = window_insets(*w);
+        set_cursor_pos(w->x + insets.left + client_x, w->y + insets.top + client_y);
     }
     uint64_t lp = (static_cast<uint64_t>(static_cast<uint16_t>(ry)) << 16) |
         static_cast<uint16_t>(rx);
     if (!first_click_sent) {
-        post_message(target, 0x0201u, 1, lp);
-        post_message(target, 0x0202u, 0, lp);
+        post_input(target, 0x0201u, 1, lp);
+        post_input(target, 0x0202u, 0, lp);
     }
     if (dblclick) {
-        post_message(target, 0x0203u, 1, lp);
-        post_message(target, 0x0202u, 0, lp);
+        post_input(target, 0x0203u, 1, lp);
+        post_input(target, 0x0202u, 0, lp);
     }
 }
 
 void Win32kState::post_wheel_to_window(uint64_t top_hwnd, int client_x, int client_y,
     int screen_x, int screen_y, int dy) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
     int rx = 0, ry = 0;
     uint64_t target = hit_test_child(top_hwnd, client_x, client_y, rx, ry);
     if (target == 0) target = focused_hwnd_ ? focused_hwnd_ : top_hwnd;
     if (target == 0) return;
+    set_cursor_pos(screen_x, screen_y);
     int16_t delta = (dy > 0) ? -120 : 120;
     uint64_t wp = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
     uint64_t lp = (static_cast<uint64_t>(static_cast<uint16_t>(screen_y)) << 16) |
         static_cast<uint16_t>(screen_x);
-    post_message(target, 0x020Au, wp, lp);
+    post_input(target, 0x020Au, wp, lp);
 }
 
 void Win32kState::post_utf8_chars(uint64_t target_hwnd, const std::string& utf8) {
@@ -1389,7 +1403,7 @@ uint32_t Win32kState::query_queue_status_locked(uint32_t filter_tid, uint32_t wa
     auto seen = queue_seen_.find(filter_tid);
     for (const auto& m : msg_queue_) {
         if (filter_tid != 0 && m.target_tid != 0 && m.target_tid != filter_tid) continue;
-        uint32_t mask = msg_to_qs_bit(m.message) & wake_mask;
+        uint32_t mask = msg_to_qs_bit(m) & wake_mask;
         bits |= mask;
         for (mask &= ~fresh; mask; mask &= mask - 1) {
             auto bit = std::countr_zero(mask);
@@ -1451,35 +1465,42 @@ void Win32kState::wait_for_new_message(uint32_t tid) {
     }
 }
 
+WindowInsets Win32kState::default_window_insets(const Win32Window& win, int* caption, int* menu) const {
+    const int caption_height = !win.parent && (win.style & 0x00c00000u) == 0x00c00000u ? 34 : 0;
+    const auto* bar = win.parent ? nullptr : get_menu(win.hmenu);
+    const int menu_height = bar && !bar->items.empty() ? 28 : 0;
+    if (caption) *caption = caption_height;
+    if (menu) *menu = menu_height;
+    return {0, caption_height + menu_height, 0, 0};
+}
+
+WindowInsets Win32kState::window_insets(const Win32Window& win, int* caption, int* menu) const {
+    if (!win.nonclient_insets) return default_window_insets(win, caption, menu);
+    if (caption) *caption = 0;
+    if (menu) *menu = 0;
+    return *win.nonclient_insets;
+}
+
 void Win32kState::sync_window_rects(uint64_t hwnd) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     auto* win = get_window(hwnd);
     if (!win || !win->wnd_struct) return;
     int sx = win->x;
     int sy = win->y;
-    int nc_top = 0;
-    if (win->parent == 0) {
-        bool has_cap = (win->style & 0x00C00000u) == 0x00C00000u;
-        const auto* m = (win->hmenu != 0) ? get_menu(win->hmenu) : nullptr;
-        nc_top = (has_cap ? 34 : 0) + ((m && !m->items.empty()) ? 28 : 0);
-    } else {
-        uint64_t p = win->parent;
-        for (int depth = 0; depth < 16 && p != 0; ++depth) {
-            auto* pw = get_window(p);
-            if (!pw) break;
-            sx += pw->x;
-            sy += pw->y;
-            if (pw->parent == 0) {
-                bool has_cap = (pw->style & 0x00C00000u) == 0x00C00000u;
-                const auto* m = (pw->hmenu != 0) ? get_menu(pw->hmenu) : nullptr;
-                sy += (has_cap ? 34 : 0) + ((m && !m->items.empty()) ? 28 : 0);
-                break;
-            }
-            p = pw->parent;
-        }
+    uint64_t parent = win->parent;
+    for (int depth = 0; depth < 16 && parent; ++depth) {
+        auto* pw = get_window(parent);
+        if (!pw) break;
+        const auto insets = window_insets(*pw);
+        sx += pw->x + insets.left;
+        sy += pw->y + insets.top;
+        parent = pw->parent;
     }
-    int32_t rc_win[4] = {sx, sy, sx + win->w, sy + nc_top + win->h};
-    int32_t rc_cli[4] = {sx, sy + nc_top, sx + win->w, sy + nc_top + win->h};
+    const auto insets = window_insets(*win);
+    const int cx = sx + insets.left;
+    const int cy = sy + insets.top;
+    int32_t rc_win[4] = {sx, sy, cx + win->w + insets.right, cy + win->h + insets.bottom};
+    int32_t rc_cli[4] = {cx, cy, cx + win->w, cy + win->h};
     auto* ws = reinterpret_cast<uint8_t*>(win->wnd_struct);
     std::memcpy(ws + 0x58, rc_win, 16);
     std::memcpy(ws + 0x68, rc_cli, 16);
@@ -2135,17 +2156,9 @@ GdiObject* Win32kState::get_gdi_object(uint64_t h) {
 
 void Win32kState::compute_top_window_rect(const Win32Window& win, int& out_x, int& out_y,
     int& out_w, int& out_h, int* out_title_h, int* out_menu_h) const {
-    const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
-    const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
-    const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
-    const int title_h = has_caption ? 34 : 0;
-    const int menu_h = has_menubar ? 28 : 0;
-    if (out_title_h) *out_title_h = title_h;
-    if (out_menu_h) *out_menu_h = menu_h;
-    const int client_w = (win.w > 0) ? win.w : 0;
-    const int client_h = (win.h > 0) ? win.h : 0;
-    out_w = client_w;
-    out_h = title_h + menu_h + client_h;
+    const auto insets = window_insets(win, out_title_h, out_menu_h);
+    out_w = std::max(0, win.w) + insets.left + insets.right;
+    out_h = std::max(0, win.h) + insets.top + insets.bottom;
     out_x = win.x;
     out_y = win.y;
     if (!win.maximized && win.class_name == "#32770" && win.x <= 48 && win.y <= 48) {
@@ -2155,17 +2168,15 @@ void Win32kState::compute_top_window_rect(const Win32Window& win, int& out_x, in
 }
 
 void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32Window& win, int outer_x, int outer_y) {
-    const auto* top_menu = (win.hmenu != 0) ? get_menu(win.hmenu) : nullptr;
-    const bool has_menubar = (top_menu != nullptr && !top_menu->items.empty());
-    const bool has_caption = (win.style & 0x00C00000u) == 0x00C00000u;
-    const int title_h = has_caption ? 34 : 0;
-    const int menu_h = has_menubar ? 28 : 0;
+    int title_h = 0, menu_h = 0;
+    const auto insets = window_insets(win, &title_h, &menu_h);
+    const auto* top_menu = menu_h ? get_menu(win.hmenu) : nullptr;
     const int client_w = (win.w > 0) ? win.w : 0;
     const int client_h = (win.h > 0) ? win.h : 0;
     if (client_w <= 0 || client_h <= 0) return;
-    const int outer_w = client_w;
-    const int outer_h = title_h + menu_h + client_h;
-    const bool has_border = has_caption || ((win.style & 0x00800000u) != 0);
+    const int outer_w = client_w + insets.left + insets.right;
+    const int outer_h = client_h + insets.top + insets.bottom;
+    const bool has_border = !win.nonclient_insets && (win.style & 0x00800000u);
 
     if (has_border || win.client_canvas.empty()) {
         fill_rect_alpha(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 0xFFF0F0F0u);
@@ -2174,7 +2185,7 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
         draw_rect_border(fb, fw, fh, outer_x, outer_y, outer_w, outer_h, 0xFF404040u);
     }
 
-        if (has_caption) {
+        if (title_h) {
             fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + 1, outer_w - 2, title_h - 1, 0xFFDCDCDCu);
             fill_rect_alpha(fb, fw, fh, outer_x + 1, outer_y + title_h - 1, outer_w - 2, 1, 0xFFA0A0A0u);
 
@@ -2206,7 +2217,7 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
             }
         }
 
-        if (has_menubar) {
+        if (top_menu) {
             int my = outer_y + title_h;
             fill_rect_alpha(fb, fw, fh, outer_x + 1, my, outer_w - 2, menu_h, 0xFFF0F0F0u);
             fill_rect_alpha(fb, fw, fh, outer_x + 1, my + menu_h - 1, outer_w - 2, 1, 0xFFC0C0C0u);
@@ -2238,8 +2249,8 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
             }
         }
 
-        const int client_x = outer_x;
-        const int client_y = outer_y + title_h + menu_h;
+        const int client_x = outer_x + insets.left;
+        const int client_y = outer_y + insets.top;
 
         if (win.w > 0 && win.h > 0 && win.client_canvas.size() == static_cast<size_t>(win.w) * win.h) {
             int max_cy = std::min(win.h, client_h);
@@ -2524,15 +2535,16 @@ void Win32kState::sync_session_surfaces() {
             oy = std::clamp<int64_t>(static_cast<int64_t>(oy) + win_off_y_, -oh, fb_height_);
         }
         auto band = surface_band(*this, win);
+        const uint32_t surface_style = win.nonclient_insets ? win.style & ~0x00c00000u : win.style;
         if (!win.visible || win.minimized) {
             sess.sync_surface(win.hwnd, ox, oy, ow, oh,
-                win.visible, win.style, band, win.class_name, win.title, nullptr, win.minimized, win.maximized);
+                win.visible, surface_style, band, win.class_name, win.title, nullptr, win.minimized, win.maximized);
             continue;
         }
         std::vector<uint32_t> surf_buf(static_cast<size_t>(ow) * static_cast<size_t>(oh), 0xFFF0F0F0u);
         composite_top_window(surf_buf.data(), ow, oh, win, 0, 0);
         sess.sync_surface(win.hwnd, ox, oy, ow, oh,
-            true, win.style, band, win.class_name, win.title, surf_buf.data(), false, win.maximized);
+            true, surface_style, band, win.class_name, win.title, surf_buf.data(), false, win.maximized);
     }
 }
 

@@ -291,6 +291,67 @@ uint64_t invoke_guest_wndproc(TrapFrame& tf, uint64_t proc_va,
     return windroid_call_guest4(proc_va, cb_sp, tf.x[18], hwnd, msg, wparam, lparam);
 }
 
+struct GuestWindowPos {
+    uint64_t hwnd;
+    uint64_t after;
+    int32_t x;
+    int32_t y;
+    int32_t cx;
+    int32_t cy;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+struct GuestNcCalcSize {
+    GdiRect rect[3];
+    GuestWindowPos* pos;
+};
+static_assert(sizeof(GuestNcCalcSize) == 56);
+
+GdiRect inset_client_rect(GdiRect rect, WindowInsets insets) {
+    rect.left += std::min<int64_t>(insets.left, int64_t(rect.right) - rect.left);
+    rect.top += std::min<int64_t>(insets.top, int64_t(rect.bottom) - rect.top);
+    rect.right -= std::min<int64_t>(insets.right, int64_t(rect.right) - rect.left);
+    rect.bottom -= std::min<int64_t>(insets.bottom, int64_t(rect.bottom) - rect.top);
+    return rect;
+}
+
+int32_t outer_extent(int32_t client, int32_t leading, int32_t trailing) {
+    return static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t(client) + leading + trailing));
+}
+
+Win32Window* recalculate_client(TrapFrame& tf, const Win32Window& win,
+    int32_t outer_w, int32_t outer_h, GuestWindowPos* pos) {
+    auto& w32 = Win32kState::instance();
+    const uint64_t hwnd = win.hwnd;
+    const GdiRect outer{win.x, win.y,
+        static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t(win.x) + outer_w)),
+        static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t(win.y) + outer_h))};
+    GuestNcCalcSize calc{{outer, {}, {}}, pos};
+    if (pos && win.wnd_struct) {
+        std::memcpy(calc.rect + 1, reinterpret_cast<const void*>(win.wnd_struct + 0x58), 32);
+    }
+    const uint64_t result = invoke_guest_wndproc(tf, win.wnd_proc, hwnd, 0x0083u, pos != nullptr,
+        reinterpret_cast<uint64_t>(&calc));
+    auto* current = w32.get_window(hwnd);
+    if (!current || current->destroyed) return nullptr;
+    if (result & 0x0400u) std::fprintf(stderr, "[WIN32K] WM_NCCALCSIZE WVR_VALIDRECTS unsupported\n");
+    const auto rc = calc.rect[0];
+    if (!pos && rc.left == outer.left && rc.top == outer.top &&
+        rc.right == outer.right && rc.bottom == outer.bottom) return current;
+
+    const int32_t left = std::clamp(rc.left, outer.left, outer.right);
+    const int32_t top = std::clamp(rc.top, outer.top, outer.bottom);
+    const int32_t right = std::clamp(rc.right, left, outer.right);
+    const int32_t bottom = std::clamp(rc.bottom, top, outer.bottom);
+    const WindowInsets insets{left - outer.left, top - outer.top,
+        outer.right - right, outer.bottom - bottom};
+    if (insets == w32.default_window_insets(*current)) current->nonclient_insets.reset();
+    else current->nonclient_insets = insets;
+    current->resize_client(right - left, bottom - top);
+    return current;
+}
+
 constexpr uint16_t kWndProcProbeSsn = 0xfffe;
 
 bool wndproc_probe_enabled() {
@@ -1548,6 +1609,15 @@ NTSTATUS sys_NtUserCreateWindowEx(TrapFrame& tf) {
             }
 
             if (auto* w_after_nc = Win32kState::instance().get_window(hwnd)) {
+                auto& w32 = Win32kState::instance();
+                if (!w_after_nc->parent) {
+                    const auto insets = w32.window_insets(*w_after_nc);
+                    w_after_nc = recalculate_client(tf, *w_after_nc,
+                        outer_extent(w_after_nc->w, insets.left, insets.right),
+                        outer_extent(w_after_nc->h, insets.top, insets.bottom), nullptr);
+                    if (!w_after_nc) return 0;
+                    w32.sync_window_rects(hwnd);
+                }
                 wnd_proc = w_after_nc->wnd_proc;
             }
             uint64_t cr_res = invoke_guest_wndproc(tf, wnd_proc, hwnd, 0x0001u, 0, slot_va);
@@ -1665,9 +1735,8 @@ void Win32kState::apply_window_action(TrapFrame& tf, uint64_t hwnd, WindowAction
         raise_window(hwnd);
         return;
     }
-    const auto* menu = get_menu(win->hmenu);
-    const int chrome = ((win->style & 0x00c00000u) == 0x00c00000u ? 34 : 0) +
-        (menu && !menu->items.empty() ? 28 : 0);
+    const auto insets = window_insets(*win);
+    const int chrome = insets.top + insets.bottom;
     const int fw = width(), fh = height();
     if (action == WindowAction::Minimize) {
         if (win->minimized) return;
@@ -1699,10 +1768,17 @@ void Win32kState::apply_window_action(TrapFrame& tf, uint64_t hwnd, WindowAction
                 h = bounds.max_size.y;
             }
             int min_w = std::clamp(bounds.min_track.x, 120, fw);
-            int min_h = std::clamp(bounds.min_track.y, 60 + chrome, fh);
+            const int min_h = std::clamp<int64_t>(bounds.min_track.y,
+                std::min<int64_t>(60LL + chrome, fh), fh);
             w = std::clamp(w, min_w, std::clamp(bounds.max_track.x, min_w, fw));
             h = std::clamp(h, min_h, std::clamp(bounds.max_track.y, min_h, fh));
-            win->resize_client(w, h - chrome);
+            if (win->nonclient_insets && win->wnd_proc > 0x10000ULL) {
+                GuestWindowPos wp{hwnd, 0, win->x, win->y, w, h, 0x0014u, 0};
+                win = recalculate_client(tf, *win, w, h, &wp);
+                if (!win) return;
+            } else {
+                win->resize_client(w, h - chrome);
+            }
         } else if (win->maximized && (!win->minimized || action == WindowAction::Normal)) {
             win->maximized = false;
             win->x = win->restore_x;
@@ -1734,17 +1810,6 @@ void Win32kState::apply_window_action(TrapFrame& tf, uint64_t hwnd, WindowAction
 }
 
 namespace {
-struct GuestWindowPos {
-    uint64_t hwnd;
-    uint64_t after;
-    int32_t x;
-    int32_t y;
-    int32_t cx;
-    int32_t cy;
-    uint32_t flags;
-    uint32_t pad;
-};
-
 NTSTATUS sys_NtUserShowWindow(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     int32_t cmd = static_cast<int32_t>(arg_at(tf, 1));
@@ -1828,7 +1893,23 @@ void apply_window_pos_change(TrapFrame& tf, uint64_t hwnd, uint64_t after,
         win->x = wp.x;
         win->y = wp.y;
     }
-    if (!(wp.flags & 0x0001u)) {
+    const bool frame_changed = wp.flags & 0x0020u;
+    const bool resize = !(wp.flags & 0x0001u);
+    if (!win->parent && win->wnd_proc > 0x10000ULL &&
+        (frame_changed || (resize && win->nonclient_insets))) {
+        auto& w32 = Win32kState::instance();
+        const auto insets = w32.window_insets(*win);
+        const int32_t old_w = win->w, old_h = win->h;
+        GuestWindowPos proposed = wp;
+        proposed.x = win->x;
+        proposed.y = win->y;
+        proposed.cx = resize ? std::max(0, wp.cx) : outer_extent(old_w, insets.left, insets.right);
+        proposed.cy = resize ? std::max(0, wp.cy) : outer_extent(old_h, insets.top, insets.bottom);
+        win = recalculate_client(tf, *win, proposed.cx, proposed.cy, &proposed);
+        if (!win) return;
+        size_changed = win->w != old_w || win->h != old_h;
+        if (size_changed) wp.flags &= ~0x0001u;
+    } else if (resize) {
         int32_t nw = std::max(0, wp.cx);
         int32_t nh = std::max(0, wp.cy);
         size_changed = (win->w != nw || win->h != nh);
@@ -1869,7 +1950,7 @@ void apply_window_pos_change(TrapFrame& tf, uint64_t hwnd, uint64_t after,
     }
     win = Win32kState::instance().get_window(hwnd);
     if (win && win->visible && win->w > 0 && win->h > 0 &&
-        (size_changed || vis_changed || force_repaint) && !(wp.flags & 0x0008u)) {
+        (size_changed || frame_changed || vis_changed || force_repaint) && !(wp.flags & 0x0008u)) {
         mark_window_dirty(win, true);
         if (win->wnd_proc > 0x10000ULL) {
             Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
@@ -2138,6 +2219,8 @@ NTSTATUS sys_NtUserBeginPaint(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+thread_local uint32_t last_message_pos = 0;
+
 void write_guest_msg(uint8_t* msg_buf, const Win32Msg& m) {
     if (!msg_buf) return;
     std::memset(msg_buf, 0, 48);
@@ -2145,14 +2228,10 @@ void write_guest_msg(uint8_t* msg_buf, const Win32Msg& m) {
     std::memcpy(msg_buf + 0x08, &m.message, 4);
     std::memcpy(msg_buf + 0x10, &m.wparam, 8);
     std::memcpy(msg_buf + 0x18, &m.lparam, 8);
-    timespec ts{};
-    ::clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint32_t ms = static_cast<uint32_t>(ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL);
-    int32_t px = Win32kState::instance().cursor_x();
-    int32_t py = Win32kState::instance().cursor_y();
-    std::memcpy(msg_buf + 0x20, &ms, 4);
-    std::memcpy(msg_buf + 0x24, &px, 4);
-    std::memcpy(msg_buf + 0x28, &py, 4);
+    const auto data = m.sequence ? m.data : Win32kState::instance().message_data();
+    std::memcpy(msg_buf + 0x20, &data, sizeof(data));
+    last_message_pos = (static_cast<uint32_t>(static_cast<uint16_t>(data.y)) << 16) |
+        static_cast<uint16_t>(data.x);
 }
 
 uint32_t current_guest_tid(const TrapFrame& tf) {
@@ -2808,6 +2887,12 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
         return 0;
     }
     if (msg == 0x0081u) return 1;
+    if (msg == 0x0083u && win) {
+        auto* rect = reinterpret_cast<GdiRect*>(lparam);
+        if (!writable_user_buffer(rect, sizeof(*rect))) return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+        if (!rect->empty()) *rect = inset_client_rect(*rect, Win32kState::instance().default_window_insets(*win));
+        return 0;
+    }
     if (msg == 0x0014u) {
         if (!win || win->hbr_background == 0) return 0;
         uint32_t col = 0xFFF0F0F0u;
@@ -4018,10 +4103,7 @@ NTSTATUS sys_NtUserKillTimer(TrapFrame& tf) {
 NTSTATUS sys_NtUserValidateTimerCallback(TrapFrame& /*tf*/) { return 1; }
 
 NTSTATUS sys_NtUserGetMessagePos(TrapFrame& tf) {
-    auto& w32 = Win32kState::instance();
-    uint32_t pos = (static_cast<uint32_t>(static_cast<uint16_t>(w32.cursor_y())) << 16) |
-        static_cast<uint16_t>(w32.cursor_x());
-    tf.x[0] = pos;
+    tf.x[0] = last_message_pos;
     tf.preserve_x0 = true;
     return STATUS_SUCCESS;
 }
@@ -4839,13 +4921,14 @@ NTSTATUS sys_NtUserWindowFromPoint(TrapFrame& tf) {
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         auto* w = w32.get_window(*it);
         if (!w || w->parent != 0 || !w->visible) continue;
-        bool has_cap = (w->style & 0x00C00000u) == 0x00C00000u;
-        const auto* m = (w->hmenu != 0) ? w32.get_menu(w->hmenu) : nullptr;
-        int off_y = (has_cap ? 34 : 0) + ((m && !m->items.empty()) ? 28 : 0);
-        if (px >= w->x && px < w->x + w->w && py >= w->y && py < w->y + off_y + w->h) {
+        const auto insets = w32.window_insets(*w);
+        const int64_t cx = int64_t(px) - w->x - insets.left;
+        const int64_t cy = int64_t(py) - w->y - insets.top;
+        if (cx >= -insets.left && cx < int64_t(w->w) + insets.right &&
+            cy >= -insets.top && cy < int64_t(w->h) + insets.bottom) {
             int rx = 0, ry = 0;
-            found = (py >= w->y + off_y)
-                ? w32.hit_test_child(w->hwnd, px - w->x, py - (w->y + off_y), rx, ry)
+            found = cx >= 0 && cy >= 0 && cx < w->w && cy < w->h
+                ? w32.hit_test_child(w->hwnd, static_cast<int>(cx), static_cast<int>(cy), rx, ry)
                 : w->hwnd;
             break;
         }
