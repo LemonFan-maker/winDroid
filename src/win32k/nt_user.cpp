@@ -4740,19 +4740,19 @@ NTSTATUS sys_NtUserQueryDisplayConfig(TrapFrame& tf) {
 
     const uint32_t w = Win32kState::instance().width();
     const uint32_t h = Win32kState::instance().height();
-    const uint64_t adapter_luid = 0x1ULL;
+    const uint64_t adapter_luid = 0x0000000157415250ULL; // matches kWarpLuid
 
     uint8_t path[72]{};
     // sourceInfo (20 bytes)
     std::memcpy(path + 0, &adapter_luid, 8);
-    uint32_t src_id = 0, src_mode_idx = 0, src_status = 1u;
+    uint32_t src_id = 0, src_mode_idx = virt ? 0x0000FFFFu : 0u, src_status = 1u;
     std::memcpy(path + 8, &src_id, 4);
     std::memcpy(path + 12, &src_mode_idx, 4);
     std::memcpy(path + 16, &src_status, 4);
     // targetInfo (48 bytes at +20)
     std::memcpy(path + 20, &adapter_luid, 8);
     uint32_t tgt_id = 1u;
-    uint32_t tgt_mode_field = virt ? ((2u << 16) | 1u) : 1u;
+    uint32_t tgt_mode_field = virt ? ((1u << 16) | 2u) : 1u;
     uint32_t tech = 0x80000000u; // internal
     uint32_t rot = 1u, scale = 1u;
     uint32_t refresh_num = 60u, refresh_den = 1u;
@@ -4899,7 +4899,56 @@ NTSTATUS sys_NtUserDisplayConfigGetDeviceInfo(TrapFrame& tf) {
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [DisplayConfig] unsupported type=%d size=%u\n", type, size);
     }
-    return STATUS_NOT_SUPPORTED;
+    return type < 0 ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS sys_NtUserEnumDisplaySettings(TrapFrame& tf) {
+    uint64_t device_va = arg_at(tf, 0);
+    uint32_t mode = static_cast<uint32_t>(arg_at(tf, 1));
+    uint64_t devmode_va = arg_at(tf, 2);
+    if (device_va) {
+        UNICODE_STRING us{};
+        if (!user_buffer(device_va, sizeof(us), PROT_READ)) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(&us, reinterpret_cast<const void*>(device_va), sizeof(us));
+        if (us.Length > us.MaximumLength || (us.Length & 1u)) return STATUS_INVALID_PARAMETER;
+        if (us.Length) {
+            if (us.Length != sizeof(Win32kState::display_name) - 2) return STATUS_OBJECT_NAME_NOT_FOUND;
+            if (!user_buffer(us.Buffer, us.Length, PROT_READ)) return STATUS_ACCESS_VIOLATION;
+            char16_t name[std::size(Win32kState::display_name) - 1];
+            std::memcpy(name, reinterpret_cast<const void*>(us.Buffer), sizeof(name));
+            for (size_t i = 0; i < std::size(name); ++i) {
+                char16_t c = name[i];
+                if (c >= u'a' && c <= u'z') c -= u'a' - u'A';
+                if (c != Win32kState::display_name[i]) return STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+        }
+    }
+    if (!user_buffer(devmode_va, 188, PROT_READ | PROT_WRITE)) return STATUS_ACCESS_VIOLATION;
+    uint16_t in_size = 0;
+    std::memcpy(&in_size, reinterpret_cast<const void*>(devmode_va + 68), sizeof(in_size));
+    if (in_size < 188) return STATUS_INVALID_PARAMETER;
+    const size_t copy_size = std::min<size_t>(in_size, 220);
+    if (!user_buffer(devmode_va, copy_size, PROT_WRITE)) return STATUS_ACCESS_VIOLATION;
+    if (mode != 0u && mode != 0xFFFFFFFFu && mode != 0xFFFFFFFEu)
+        return STATUS_NO_MORE_ENTRIES;
+    auto& w32 = Win32kState::instance();
+    w32.ensure_initialized();
+    if (!w32.framebuffer()) return STATUS_NO_MORE_ENTRIES;
+    uint8_t dm[220]{};
+    const uint16_t spec_ver = 0x0401u, drv_ver = 0x0400u, dm_size = static_cast<uint16_t>(copy_size);
+    const uint32_t fields = 0x005C0020u; // position|bpp|width|height|flags|freq
+    const uint32_t bpp = 32u, w = w32.width(), h = w32.height(), freq = 60u;
+    std::memcpy(dm, Win32kState::display_name, sizeof(Win32kState::display_name));
+    std::memcpy(dm + 64, &spec_ver, sizeof(spec_ver));
+    std::memcpy(dm + 66, &drv_ver, sizeof(drv_ver));
+    std::memcpy(dm + 68, &dm_size, sizeof(dm_size));
+    std::memcpy(dm + 72, &fields, sizeof(fields));
+    std::memcpy(dm + 168, &bpp, sizeof(bpp));
+    std::memcpy(dm + 172, &w, sizeof(w));
+    std::memcpy(dm + 176, &h, sizeof(h));
+    std::memcpy(dm + 184, &freq, sizeof(freq));
+    std::memcpy(reinterpret_cast<void*>(devmode_va), dm, copy_size);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtUserTrackMouseEvent(TrapFrame& /*tf*/) { return 1; }
@@ -5029,6 +5078,7 @@ REGISTER_NT_SYSCALL(NtUserSetProp2, 0x1565, sys_NtUserSetProp2);
 REGISTER_NT_SYSCALL(NtUserInitThreadCoreMessagingIocp2, 0x1496, sys_NtUserInitThreadCoreMessagingIocp2);
 REGISTER_NT_SYSCALL(NtUserBuildHwndList, 0x101A, sys_NtUserBuildHwndList);
 REGISTER_NT_SYSCALL(NtUserEnumDisplayDevices, 0x10E4, sys_NtUserEnumDisplayDevices);
+REGISTER_NT_SYSCALL(NtUserEnumDisplaySettings, 0xFFFF, sys_NtUserEnumDisplaySettings);
 REGISTER_NT_SYSCALL(NtUserGetHDevName, 0x1438, sys_NtUserGetHDevName);
 REGISTER_NT_SYSCALL(NtUserEnumDisplayMonitors, 0x1045, sys_NtUserEnumDisplayMonitors);
 REGISTER_NT_SYSCALL(NtUserPostThreadMessage, 0x1059, sys_NtUserPostThreadMessage);

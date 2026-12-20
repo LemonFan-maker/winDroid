@@ -12,6 +12,7 @@ __declspec(dllimport) U NtDCompositionWaitForChannel(H, U, U);
 __declspec(dllimport) U NtUserGetDisplayConfigBufferSizes(U, U *, U *);
 __declspec(dllimport) U NtUserQueryDisplayConfig(U, U *, void *, U *, void *, U *);
 __declspec(dllimport) U NtUserDisplayConfigGetDeviceInfo(void *);
+__declspec(dllimport) U NtUserEnumDisplaySettings(void *, U, void *, U);
 __declspec(dllimport) U NtUserSetProcessDpiAwarenessContext(H);
 __declspec(dllimport) H NtUserGetProcessDpiAwarenessContext(void);
 __declspec(dllimport) U NtUserGetKeyboardState(uint8_t *);
@@ -148,8 +149,16 @@ static void check_display_config(void) {
     modes = 3;
     CHECK(!NtUserQueryDisplayConfig(0x12, &paths, path_buf, &modes, mode_buf, 0));
     CHECK(paths == 1 && modes == 3);
-    U pflags = 0;
-    for (U i = 0; i < 4; ++i) pflags |= (U)path_buf[68 + i] << (i * 8);
+    U pflags = 0, src_idx = 0, tgt_idx = 0;
+    H path_luid = 0;
+    for (U i = 0; i < 8; ++i) path_luid |= (H)path_buf[i] << (i * 8);
+    for (U i = 0; i < 4; ++i) {
+        src_idx |= (U)path_buf[12 + i] << (i * 8);
+        tgt_idx |= (U)path_buf[32 + i] << (i * 8);
+        pflags |= (U)path_buf[68 + i] << (i * 8);
+    }
+    CHECK(path_luid == 0x0000000157415250ULL);
+    CHECK(src_idx == 0x0000ffffu && tgt_idx == ((1u << 16) | 2u));
     CHECK((pflags & 9u) == 9u);
 
     paths = 1;
@@ -162,7 +171,7 @@ static void check_display_config(void) {
         H luid;
         U id;
         uint16_t name[32];
-    } src_pkt = {1, 84, 1, 0, {0}};
+    } src_pkt = {1, 84, 0x0000000157415250ULL, 0, {0}};
     CHECK(!NtUserDisplayConfigGetDeviceInfo(&src_pkt));
     CHECK(src_pkt.name[0] == L'\\' && src_pkt.name[4] == L'D');
 
@@ -174,9 +183,45 @@ static void check_display_config(void) {
         U val;
         U enc;
         U bpc;
-    } color_pkt = {9, 32, 1, 1, 0, 0, 0};
+    } color_pkt = {9, 32, 0x0000000157415250ULL, 1, 0, 0, 0};
     CHECK(!NtUserDisplayConfigGetDeviceInfo(&color_pkt));
     CHECK(color_pkt.bpc == 8);
+
+    struct {
+        U type;
+        U size;
+        H luid;
+        U id;
+    } bad_pkt = {0xffffu, 20, 0, 0};
+    CHECK(NtUserDisplayConfigGetDeviceInfo(&bad_pkt) == 0xc000000du);
+
+    uint8_t dm[220];
+    for (U i = 0; i < sizeof(dm); ++i) dm[i] = 0;
+    dm[68] = 187;
+    CHECK(NtUserEnumDisplaySettings(0, 0xffffffffu, dm, 0) == 0xc000000du);
+    dm[68] = 220;
+    CHECK(!NtUserEnumDisplaySettings(0, 0xffffffffu, dm, 0));
+    U dm_size = (U)dm[68] | ((U)dm[69] << 8);
+    U bpp = 0, dw = 0, dh = 0, freq = 0;
+    for (U i = 0; i < 4; ++i) {
+        bpp |= (U)dm[168 + i] << (i * 8);
+        dw |= (U)dm[172 + i] << (i * 8);
+        dh |= (U)dm[176 + i] << (i * 8);
+        freq |= (U)dm[184 + i] << (i * 8);
+    }
+    CHECK(dm_size == 220 && bpp == 32 && dw > 0 && dh > 0 && freq == 60);
+    struct {
+        uint16_t len, max;
+        U pad;
+        const uint16_t *buf;
+    } d1 = {24, 26, 0, L"\\\\.\\DISPLAY1"}, d2 = {24, 26, 0, L"\\\\.\\DISPLAY2"};
+    CHECK(!NtUserEnumDisplaySettings(&d1, 0, dm, 0));
+    CHECK(NtUserEnumDisplaySettings(&d1, 1, dm, 0) == 0x8000001au);
+    CHECK(NtUserEnumDisplaySettings(&d2, 0xffffffffu, dm, 0) == 0xc0000034u);
+    for (U i = 0; i < sizeof(dm); ++i) dm[i] = 0;
+    dm[68] = 188;
+    CHECK(!NtUserEnumDisplaySettings(&d1, 0xfffffffeu, dm, 0));
+    CHECK(((U)dm[68] | ((U)dm[69] << 8)) == 188);
 }
 
 static void check_menu_and_dpi(void) {

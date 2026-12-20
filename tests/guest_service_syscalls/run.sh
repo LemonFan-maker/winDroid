@@ -92,7 +92,8 @@ if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.
         NtDCompositionReleaseAllResources NtDCompositionSetChannelCommitCompletionEvent \
         NtDCompositionWaitForChannel \
         NtUserGetDisplayConfigBufferSizes NtUserQueryDisplayConfig \
-        NtUserDisplayConfigGetDeviceInfo NtUserSetProcessDpiAwarenessContext \
+        NtUserDisplayConfigGetDeviceInfo NtUserEnumDisplaySettings \
+        NtUserSetProcessDpiAwarenessContext \
         NtUserGetProcessDpiAwarenessContext NtUserGetKeyboardState \
         NtUserGetCursorInfo NtUserGetProcessWindowStation \
         NtUserBuildNameList NtUserOpenDesktop NtUserCloseDesktop \
