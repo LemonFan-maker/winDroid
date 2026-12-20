@@ -4836,10 +4836,17 @@ NTSTATUS sys_NtUserDisplayConfigGetDeviceInfo(TrapFrame& tf) {
         return STATUS_INVALID_PARAMETER;
     }
     int32_t type = 0;
-    uint32_t size = 0;
+    uint32_t size = 0, dc_id = 0;
+    uint64_t dc_luid = 0;
     std::memcpy(&type, reinterpret_cast<const void*>(pkt_va), 4);
     std::memcpy(&size, reinterpret_cast<const void*>(pkt_va + 4), 4);
+    std::memcpy(&dc_luid, reinterpret_cast<const void*>(pkt_va + 8), 8);
+    std::memcpy(&dc_id, reinterpret_cast<const void*>(pkt_va + 16), 4);
     if (size < 20u || !is_mapped_user_va(pkt_va + size - 1)) return STATUS_INVALID_PARAMETER;
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [DisplayConfig] type=%d size=%u luid=0x%llx id=%u\n",
+            type, size, static_cast<unsigned long long>(dc_luid), dc_id);
+    }
     auto* pkt = reinterpret_cast<uint8_t*>(pkt_va);
     const uint32_t w = Win32kState::instance().width();
     const uint32_t h = Win32kState::instance().height();
