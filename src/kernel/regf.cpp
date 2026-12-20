@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 namespace ntkernel {
@@ -591,19 +592,73 @@ bool RegistryManager::resolve_backing_hive_unlocked(const std::string& norm_path
 }
 
 bool RegistryManager::mount_hive(const std::string& nt_prefix, const std::string& host_file_path) {
+    std::string full_path;
+    uint32_t hive_id = 0, cell = 0;
+    return load_hive(nt_prefix, host_file_path, false, full_path, hive_id, cell) == HiveLoadStatus::Ok;
+}
+
+HiveLoadStatus RegistryManager::load_hive(const std::string& nt_prefix,
+    const std::string& host_file_path,
+    bool allow_reuse,
+    std::string& out_full_path,
+    uint32_t& out_hive_id,
+    uint32_t& out_cell) {
+    out_full_path.clear();
+    out_hive_id = 0;
+    out_cell = 0;
+    std::string norm = normalize_reg_path("", nt_prefix);
+    if (norm.empty()) return HiveLoadStatus::NotFound;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_seed_unlocked();
+        for (const auto& h : hives_) {
+            if (h.mount_prefix == norm) {
+                if (allow_reuse && h.host_path == host_file_path) {
+                    out_full_path = norm;
+                    out_hive_id = h.id;
+                    out_cell = h.hive.root_cell();
+                    return HiveLoadStatus::Ok;
+                }
+                return HiveLoadStatus::Collision;
+            }
+        }
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(host_file_path, ec)) {
+        return HiveLoadStatus::NotFound;
+    }
+
     MountedHive mh{};
     if (!mh.hive.load(host_file_path)) {
-        return false;
+        return HiveLoadStatus::Corrupt;
     }
+
     std::lock_guard<std::mutex> lk(mu_);
     ensure_seed_unlocked();
+    for (const auto& h : hives_) {
+        if (h.mount_prefix == norm) {
+            if (allow_reuse && h.host_path == host_file_path) {
+                out_full_path = norm;
+                out_hive_id = h.id;
+                out_cell = h.hive.root_cell();
+                return HiveLoadStatus::Ok;
+            }
+            return HiveLoadStatus::Collision;
+        }
+    }
     mh.id = static_cast<uint32_t>(hives_.size() + 1);
-    mh.mount_prefix = normalize_reg_path("", nt_prefix);
+    mh.mount_prefix = norm;
+    mh.host_path = host_file_path;
     ensure_overlay_chain_unlocked(nt_prefix, mh.mount_prefix);
+    out_full_path = mh.mount_prefix;
+    out_hive_id = mh.id;
+    out_cell = mh.hive.root_cell();
     std::fprintf(stderr, "[ntkernel] Mounted regf hive '%s' -> %s\n",
         host_file_path.c_str(), nt_prefix.c_str());
     hives_.push_back(std::move(mh));
-    return true;
+    return HiveLoadStatus::Ok;
 }
 
 bool RegistryManager::persisted_device_ids(std::u16string& ids) const {

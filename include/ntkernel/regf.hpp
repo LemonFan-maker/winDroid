@@ -42,7 +42,15 @@ private:
 struct MountedHive {
     uint32_t id = 0;
     std::string mount_prefix;
+    std::string host_path;
     RegfHive hive;
+};
+
+enum class HiveLoadStatus {
+    Ok,
+    NotFound,
+    Corrupt,
+    Collision,
 };
 
 struct OverlayKeyNode {
@@ -65,6 +73,12 @@ public:
     bool persisted_device_ids(std::u16string& ids) const;
     void mount_standard_hives(const std::string& sandbox_root);
     bool mount_hive(const std::string& nt_prefix, const std::string& host_file_path);
+    HiveLoadStatus load_hive(const std::string& nt_prefix,
+        const std::string& host_file_path,
+        bool allow_reuse,
+        std::string& out_full_path,
+        uint32_t& out_hive_id,
+        uint32_t& out_cell);
     std::string key_display_name(const std::string& normalized_path,
         uint32_t hive_id, uint32_t key_cell) const;
     std::u16string key_class(const std::string& normalized_path,

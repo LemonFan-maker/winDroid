@@ -4,6 +4,10 @@ src="$(cd "$(dirname "$0")" && pwd -P)"
 project="$(cd "$src/../.." && pwd -P)"
 kernel="$(realpath "${1:-$project/build-arm64/ntkernel}")"
 test -x "$kernel"
+winroot=""
+if [[ -n "${WINDROID_WIN11_ROOT:-}" && -d "${WINDROID_WIN11_ROOT}" ]]; then
+    winroot="$(realpath "${WINDROID_WIN11_ROOT}")"
+fi
 unset WINDROID_SESSION
 umask 077
 mkdir -p "$project/build-arm64"
@@ -43,5 +47,32 @@ run() {
 failed=0
 run parent-first --hive "$parent" --hive "$nested" || failed=1
 run nested-first --hive "$nested" --hive "$parent" || failed=1
+if [[ -n "$winroot" && -s "$winroot/Windows/System32/ntdll.dll" ]]; then
+    mkdir -p drive/Windows/System32
+    ln -s "$winroot/Windows/System32/ntdll.dll" drive/Windows/System32/ntdll.dll
+    cp parent.hive drive/app.hive
+    cp nested.hive drive/other.hive
+    python3 -B -c "open('drive/corrupt.hive','wb').write(b'bad!'*1050)"
+    printf '%s\n' "LIBRARY ntdll.dll" EXPORTS NtWriteFile NtClose NtOpenKey \
+        NtQueryValueKey NtLoadKeyEx NtTerminateProcess >ntdll.def
+    llvm-dlltool -m arm64 -d ntdll.def -l ntdll.lib
+    clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
+        -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Werror -Wno-unused-parameter \
+        -O2 -c "$src/load_key.c" -o load_key.obj
+    lld-link /entry:ProbeEntry /subsystem:native /machine:arm64 /nodefaultlib \
+        /out:load_key.exe load_key.obj ntdll.lib
+    (
+        ulimit -f 512
+        timeout --kill-after=1s 5s "${runner[@]}" "$kernel" --root drive --trap=patch \
+            --boot-ntdll load_key.exe >load_key.out 2>load_key.log
+    ) || {
+        cat load_key.out load_key.log >&2
+        failed=1
+    }
+    if [[ "$failed" -eq 0 ]]; then
+        printf 'load-key: '
+        grep -F '[PASS] NtLoadKeyEx app hive load, reuse, and error checks' load_key.out || failed=1
+    fi
+fi
 sha256sum -c hashes
 exit "$failed"

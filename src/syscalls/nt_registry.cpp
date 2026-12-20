@@ -579,6 +579,119 @@ NTSTATUS sys_NtQueryMultipleValueKey(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtLoadKeyEx(TrapFrame& tf) {
+    auto* target_oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(arg_at(tf, 0));
+    auto* source_oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(arg_at(tf, 1));
+    uint32_t flags = static_cast<uint32_t>(arg_at(tf, 2));
+    auto* root_handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 6));
+    auto* io_status = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 7));
+
+    if (!target_oa || !source_oa) return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(target_oa, sizeof(*target_oa)) ||
+        !readable_user_buffer(source_oa, sizeof(*source_oa))) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (root_handle_out && !writable_user_buffer(root_handle_out, sizeof(*root_handle_out))) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (io_status && !writable_user_buffer(io_status, sizeof(*io_status))) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    constexpr uint32_t kRegNoLazyFlush = 0x0004u;
+    constexpr uint32_t kRegAppHive = 0x0010u;
+    constexpr uint32_t kRegProcessPrivate = 0x0020u;
+    constexpr uint32_t kRegHiveExactGrowth = 0x0080u;
+    constexpr uint32_t kRegHiveNoRm = 0x0100u;
+    constexpr uint32_t kRegHiveSingleLog = 0x0200u;
+    constexpr uint32_t kRegLoadHiveOpenHandle = 0x0800u;
+    constexpr uint32_t kRegFlushHiveGrowth = 0x1000u;
+    constexpr uint32_t kRegOpenReadOnly = 0x2000u;
+    constexpr uint32_t kRegNoImpersonationFallback = 0x8000u;
+    constexpr uint32_t kSupportedFlags = kRegNoLazyFlush | kRegAppHive | kRegProcessPrivate |
+        kRegHiveExactGrowth | kRegHiveNoRm | kRegHiveSingleLog | kRegLoadHiveOpenHandle |
+        kRegFlushHiveGrowth | kRegOpenReadOnly | kRegNoImpersonationFallback;
+    if (flags & ~kSupportedFlags) {
+        std::fprintf(stderr, "[REG] NtLoadKeyEx unsupported flags=0x%x\n", flags);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    std::string parent_path, sub_path;
+    uint32_t parent_hive = 0, parent_cell = 0;
+    if (!extract_key_target(target_oa, parent_path, parent_hive, parent_cell, sub_path)) {
+        return target_oa->RootDirectory ? STATUS_INVALID_HANDLE : STATUS_INVALID_PARAMETER;
+    }
+    std::string nt_target;
+    if (!parent_path.empty()) {
+        nt_target = parent_path;
+        if (!sub_path.empty()) {
+            if (nt_target.back() != '\\') nt_target.push_back('\\');
+            nt_target += sub_path;
+        }
+    } else {
+        nt_target = sub_path;
+    }
+    if (nt_target.empty()) return STATUS_INVALID_PARAMETER;
+
+    if (!source_oa->ObjectName) return STATUS_INVALID_PARAMETER;
+    const auto* src_us = reinterpret_cast<const UNICODE_STRING*>(source_oa->ObjectName);
+    if (!readable_user_buffer(src_us, sizeof(*src_us))) return STATUS_ACCESS_VIOLATION;
+    if (src_us->Length > 0 &&
+        (!src_us->Buffer || !readable_user_buffer(reinterpret_cast<const void*>(src_us->Buffer), src_us->Length))) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    std::string src_nt = NtVfs::utf16_to_utf8(*src_us);
+    if (src_nt.empty()) return STATUS_INVALID_PARAMETER;
+    if (source_oa->RootDirectory != 0) {
+        auto dir_obj = ObjectManager::instance().get(source_oa->RootDirectory);
+        if (!dir_obj || dir_obj->type != NtObjectType::File) return STATUS_INVALID_HANDLE;
+        std::string base = dir_obj->file_location().name;
+        if (!base.empty()) {
+            if (base.back() != '\\' && src_nt.front() != '\\') base.push_back('\\');
+            base += src_nt;
+            src_nt = std::move(base);
+        }
+    }
+    std::string src_host;
+    if (!NtVfs::instance().resolve_nt_path(src_nt, src_host)) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    std::string full_path;
+    uint32_t hive_id = 0, cell = 0;
+    bool allow_reuse = (flags & kRegAppHive) != 0;
+    auto rc = RegistryManager::instance().load_hive(
+        nt_target, src_host, allow_reuse, full_path, hive_id, cell);
+    NTSTATUS status = STATUS_SUCCESS;
+    if (rc == HiveLoadStatus::NotFound) {
+        status = STATUS_OBJECT_NAME_NOT_FOUND;
+    } else if (rc == HiveLoadStatus::Corrupt) {
+        status = static_cast<NTSTATUS>(0xC000014Cu);
+    } else if (rc == HiveLoadStatus::Collision) {
+        status = STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "    [RegLoadKey] target='%s' file='%s' flags=0x%x -> 0x%x\n",
+            nt_target.c_str(), src_host.c_str(), flags, static_cast<unsigned>(status));
+    }
+    if (status != STATUS_SUCCESS) return status;
+
+    if (root_handle_out) {
+        auto obj = std::make_shared<NtObject>();
+        obj->type = NtObjectType::Key;
+        obj->name = nt_target;
+        obj->key_path = full_path;
+        obj->key_hive_id = hive_id;
+        obj->key_cell_offset = cell;
+        *root_handle_out = ObjectManager::instance().insert(std::move(obj));
+    }
+    if (io_status) {
+        io_status->Status = STATUS_SUCCESS;
+        io_status->Information = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
 REGISTER_NT_SYSCALL(NtOpenKey, 0x0012, sys_NtOpenKey);
 REGISTER_NT_SYSCALL(NtEnumerateValueKey, 0x0013, sys_NtEnumerateValueKey);
 REGISTER_NT_SYSCALL(NtQueryKey, 0x0016, sys_NtQueryKey);
@@ -590,6 +703,7 @@ REGISTER_NT_SYSCALL(NtCreateKeyTransacted, 0x00B6, sys_NtCreateKeyTransacted);
 REGISTER_NT_SYSCALL(NtDeleteKey, 0x00DC, sys_NtDeleteKey);
 REGISTER_NT_SYSCALL(NtDeleteValueKey, 0x00DF, sys_NtDeleteValueKey);
 REGISTER_NT_SYSCALL(NtFlushKey, 0x00F2, sys_NtFlushKey);
+REGISTER_NT_SYSCALL(NtLoadKeyEx, 0xFFFF, sys_NtLoadKeyEx);
 REGISTER_NT_SYSCALL(NtOpenKeyEx, 0x011A, sys_NtOpenKeyEx);
 REGISTER_NT_SYSCALL(NtNotifyChangeKey, 0x0123, sys_NtNotifyChangeKey);
 REGISTER_NT_SYSCALL(NtOpenKeyTransacted, 0x012C, sys_NtOpenKeyTransacted);
