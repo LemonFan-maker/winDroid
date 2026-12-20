@@ -449,21 +449,6 @@ void RegistryManager::ensure_seed_unlocked() {
         "\\Registry\\User\\S-1-5-18\\Software\\Microsoft\\Notepad",
         "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-18",
         "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Metadata",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Index\\UserSid\\S-1-5-18\\1",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Data\\1",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageFamily\\Index\\PackageFamilyName",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Package\\Index\\PackageFullName",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Package\\Data",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageUser\\Index\\UserAndPackage",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageUser\\Data",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\AppExtension\\Index\\Name",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\AppExtension\\Data",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\ApplicationExtension\\Data",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Application\\Data",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PkgExtension\\Index\\Name",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PkgExtension\\Data",
-        "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\PackageExtension\\Data",
     };
     for (const char* s : seeds) {
         std::string norm = normalize_reg_path("", s);
@@ -579,34 +564,6 @@ void RegistryManager::ensure_seed_unlocked() {
         add_dw(pers, "AppsUseLightTheme", "appsuselighttheme", 1);
         add_dw(pers, "SystemUsesLightTheme", "systemuseslighttheme", 0);
         add_dw(pers, "EnableTransparency", "enabletransparency", 0);
-    }
-    {
-        // Volatile cache normally built at boot by StateRepository service.
-        std::string sr_norm = normalize_reg_path("",
-            "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\Metadata");
-        auto& sr = overlay_[sr_norm];
-        RegistryValue rv{};
-        rv.name = "Revision";
-        rv.type = 4;
-        rv.data = {1, 0, 0, 0};
-        sr.value_order.push_back("revision");
-        sr.values["revision"] = std::move(rv);
-
-        std::string u_norm = normalize_reg_path("",
-            "\\Registry\\Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\StateRepository\\Cache\\User\\Data\\1");
-        auto& u = overlay_[u_norm];
-        RegistryValue sid{};
-        sid.name = "UserSid";
-        sid.type = 1; // REG_SZ
-        const char* sid_str = "S-1-5-18";
-        for (size_t i = 0; sid_str[i]; ++i) {
-            sid.data.push_back(static_cast<uint8_t>(sid_str[i]));
-            sid.data.push_back(0);
-        }
-        sid.data.push_back(0);
-        sid.data.push_back(0);
-        u.value_order.push_back("usersid");
-        u.values["usersid"] = std::move(sid);
     }
 }
 
