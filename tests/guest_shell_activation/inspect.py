@@ -19,8 +19,11 @@ def version(value):
 def main():
     parser = argparse.ArgumentParser(description='Read-only modern shell activation inputs and trace evidence')
     parser.add_argument('root', type=Path)
+    parser.add_argument('--profile', default='Administrator', help='Name of the installed user profile')
     parser.add_argument('--trace', action='append', default=[], type=Path)
     args = parser.parse_args()
+    if args.profile in ('', '.', '..') or Path(args.profile).name != args.profile:
+        parser.error('--profile needs a directory name under Users')
     root = args.root.resolve(strict=True)
     blockers = []
     packages = []
@@ -110,33 +113,42 @@ def main():
                                       for s in packaged)
                     global_key = any(s.lower().endswith('\\' + class_name.lower()) for s in global_classes)
                     print(f'Machine activation input: {class_name}: package_key={package_key} global_class_key={global_key}')
-                    if not package_key and not global_key:
-                        blockers.append(('registration/input', f'{class_name} missing from packaged and global WinRT activation keys in {software}'))
 
-    for relative in ('Users/Administrator/NTUSER.DAT',
-                     'Users/Administrator/AppData/Local/Microsoft/Windows/UsrClass.dat',
-                     'ProgramData/Microsoft/Windows/AppRepository'):
+    for relative in (f'Users/{args.profile}/NTUSER.DAT',
+        f'Users/{args.profile}/AppData/Local/Microsoft/Windows/UsrClass.dat',
+        'ProgramData/Microsoft/Windows/AppRepository/StateRepository-Machine.srd'):
         path = root / relative
-        print(f'Registration input {"present" if path.exists() else "missing"}: {path}')
+        present = path.is_file() and path.stat().st_size > 0
+        print(f'Registration input {"present" if present else "missing"}: {path}')
+        if not present:
+            blockers.append(('registration/input', f'Missing {path}'))
 
-    modern_seen = False
+    modern_seen = set()
     syscall_seen = False
     modern_failures = []
+    activation_result = re.compile(r'(FileExp\.[\w.]+|WinUI\.[\w.]+|RoInitialize|IMMERSIVE_SHELL)=0x([0-9a-fA-F]{8})')
     for trace in args.trace:
         with trace.open(errors='replace') as stream:
             for number, line in enumerate(stream, 1):
-                if re.search(r'(FileExp\.[\w.]+|WinUI\.BreadcrumbBar|RoInitialize)=0x', line):
-                    modern_seen = True
+                match = activation_result.search(line)
+                if match:
+                    modern_seen.add(match[1])
                     print(f'Modern activation result: {trace}:{number}: {line.strip()}')
-                if re.search(r'(FileExp\.[\w.]+|WinUI\.BreadcrumbBar|RoInitialize|IMMERSIVE_SHELL)=0x[89a-fA-F][0-9a-fA-F]{7}', line):
-                    print(f'COM/WinRT activation failure: {trace}:{number}: {line.strip()}')
-                    if re.search(r'(FileExp\.[\w.]+|WinUI\.BreadcrumbBar|RoInitialize|IMMERSIVE_SHELL)=', line):
-                        modern_failures.append(('COM/WinRT activation', f'{trace}:{number}: {line.strip()}'))
+                    if int(match[2], 16) & 0x80000000:
+                        evidence = f'{trace}:{number}: {line.strip()}'
+                        print(f'COM/WinRT activation failure: {evidence}')
+                        modern_failures.append(('COM/WinRT activation', evidence))
                 if '[UNIMPLEMENTED]' in line and not syscall_seen:
                     syscall_seen = True
                     print(f'Unimplemented syscall observed: {trace}:{number}: {line.strip()}')
     if not modern_seen:
         print('FileExp WinRT activation unchecked: run run.sh --modern ROOT KERNEL and retain its trace')
+    if args.trace:
+        expected = {'RoInitialize', 'FileExp.AddressBar', 'FileExp.Metadata',
+            'FileExp.Navigation', 'WinUI.BreadcrumbBar', 'IMMERSIVE_SHELL'}
+        missing = sorted(expected - modern_seen)
+        if missing:
+            blockers.append(('COM/WinRT activation', 'Missing trace results: ' + ', '.join(missing)))
     if not syscall_seen:
         print('Unimplemented syscall evidence: none supplied')
     blockers.extend(modern_failures)

@@ -30,11 +30,13 @@ lib() {
   printf '%s\n' "LIBRARY $dll.dll" EXPORTS "$@" >"$tmp/$dll.def"
   llvm-dlltool -m arm64 -d "$tmp/$dll.def" -l "$tmp/$dll.lib"
 }
-lib kernel32 GetStdHandle WriteFile ExitProcess
+kernel32=(GetStdHandle WriteFile ExitProcess)
 if (( modern )); then
+  kernel32+=(GetModuleHandleW GetProcAddress GetProcessHeap HeapFree)
   lib combase RoInitialize RoUninitialize WindowsCreateString WindowsDeleteString RoGetActivationFactory
   lib advapi32 RegOpenKeyExW RegCloseKey
 fi
+lib kernel32 "${kernel32[@]}"
 lib ole32 CoInitializeEx CoUninitialize CoCreateInstance CreateStreamOnHGlobal
 lib shell32 SHGetImageList SHCreateItemFromIDList SHCreateItemFromParsingName
 source=tests/guest_shell_activation/guest.c
@@ -53,6 +55,11 @@ printf 'winDroid original activation probe\n' >"$desktop/activation-probe.txt"
 ln -s "$root/Windows" "$tmp/drive/Windows"
 if [[ -d "$root/Program Files" ]]; then
   ln -s "$root/Program Files" "$tmp/drive/Program Files"
+fi
+repository=ProgramData/Microsoft/Windows/AppRepository
+if (( modern )) && [[ -d "$root/$repository" ]]; then
+  mkdir -p "$tmp/drive/${repository%/*}"
+  cp -a --reflink=auto -- "$root/$repository" "$tmp/drive/$repository"
 fi
 cd "$tmp"
 timeout 90 "${runner[@]}" "$kernel" --root "$tmp/drive" --trap=patch \

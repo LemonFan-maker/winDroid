@@ -158,6 +158,10 @@ if command -v wimextract >/dev/null 2>&1; then
       /Windows/Registration /Windows/SystemResources '/Windows/System32/*.dll' \
       /Windows/System32/winspool.drv /Windows/Globalization/Sorting/SortDefault.nls \
       --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
+    wimextract "$WIM_FILE" "$WIM_INDEX" /Windows/System32/lsass.exe \
+      /Windows/System32/config/{SAM,SECURITY} \
+      /ProgramData/Microsoft/Windows/AppRepository \
+      --nullglob --dest-dir="$OUT_DIR" --preserve-dir-structure --no-acls
     shell_packages="$(WIMLIB_IMAGEX_IGNORE_CASE=0 wimdir "$WIM_FILE" "$WIM_INDEX" --path=/ \
       | LC_ALL=C awk '
         /^\/Windows\/SystemApps\/MicrosoftWindows\.Client\.(CBS|Core|FileExp)_[^\/]+$/ ||

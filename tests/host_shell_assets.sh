@@ -14,6 +14,7 @@ src="$tmp/source/Windows"
 mkdir -p "$src"/{resources/themes/aero,Web/Wallpaper/Windows,Registration,SystemResources}
 files=(explorer.exe ImmersiveControlPanel/SystemSettings.exe)
 files+=(System32/{services.exe,svchost.exe,sihost.exe,SHCore.dll,winspool.drv})
+files+=(System32/lsass.exe System32/config/{SAM,SECURITY})
 files+=(Globalization/Sorting/SortDefault.nls)
 files+=(SystemApps/Microsoft.Windows.StartMenuExperienceHost_fixture/StartMenuExperienceHost.exe)
 files+=(SystemApps/ShellExperienceHost_fixture/ShellExperienceHost.exe)
@@ -29,6 +30,9 @@ done
 runtime='Program Files/WindowsApps/Microsoft.WindowsAppRuntime.1.5_fixture'
 mkdir -p "$tmp/source/$runtime"
 printf 'runtime fixture\n' >"$tmp/source/$runtime/AppxManifest.xml"
+repository=ProgramData/Microsoft/Windows/AppRepository/Packages
+mkdir -p "$tmp/source/$repository"
+printf '<Package />\n' >"$tmp/source/$repository/fixture.xml"
 printf 'manifest fixture\n' >"$src/WindowsShell.Manifest"
 mkdir -p "$src/Branding/shellbrd"
 printf 'branding fixture\n' >"$src/Branding/shellbrd/shellbrd.dll"
@@ -53,6 +57,7 @@ for file in "${files[@]}"; do
   cmp "$src/$file" "$tmp/lower.out/Windows/$file"
 done
 cmp "$tmp/source/$runtime/AppxManifest.xml" "$tmp/lower.out/$runtime/AppxManifest.xml"
+cmp "$tmp/source/$repository/fixture.xml" "$tmp/lower.out/$repository/fixture.xml"
 extract lower 1
 grep -Fqx 'Choose a new or empty desktop root to avoid mixing Windows builds.' "$tmp/lower.log"
 cmp "$src/WindowsShell.Manifest" "$tmp/lower.out/Windows/WindowsShell.Manifest"
