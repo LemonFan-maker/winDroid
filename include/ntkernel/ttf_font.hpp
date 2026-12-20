@@ -44,6 +44,7 @@ private:
     int16_t s16(size_t off) const;
     uint32_t u32(size_t off) const;
 
+    uint32_t map_format4(uint32_t sub, uint32_t cp) const;
     uint32_t map_codepoint(uint32_t cp) const;
     uint32_t glyph_offset(uint32_t glyph_id, uint32_t& out_len) const;
     void glyph_hmetrics(uint32_t glyph_id, uint16_t& advance, int16_t& lsb) const;
@@ -71,6 +72,7 @@ private:
     uint32_t off_hmtx_ = 0, len_hmtx_ = 0;
     uint32_t cmap_sub4_ = 0;
     uint32_t cmap_sub12_ = 0;
+    uint32_t cmap_sym4_ = 0;
 };
 
 class FontEngine {
@@ -79,11 +81,11 @@ public:
 
     void init(const std::string& sandbox_root, const std::string& custom_font_path = "");
 
-    const GlyphBitmap& get_glyph(uint32_t codepoint, int pixel_height);
+    const GlyphBitmap& get_glyph(uint32_t codepoint, int pixel_height, bool symbol = false);
 
-    int measure_text_width(const std::string& utf8, int pixel_height);
+    int measure_text_width(const std::string& utf8, int pixel_height, bool symbol = false);
 
-    int measure_codepoint_advance(uint32_t codepoint, int pixel_height);
+    int measure_codepoint_advance(uint32_t codepoint, int pixel_height, bool symbol = false);
 
     int draw_text_line(uint32_t* dst, int dst_w, int dst_h,
         int x, int y_top,
@@ -92,7 +94,8 @@ public:
         uint32_t argb_color,
         bool bold = false,
         bool underline = false,
-        const GdiClip* clip = nullptr);
+        const GdiClip* clip = nullptr,
+        bool symbol = false);
 
     void draw_text_wrapped(uint32_t* dst, int dst_w, int dst_h,
         int bx, int by, int bw, int bh,
@@ -110,6 +113,7 @@ private:
     GlyphBitmap make_fallback_ascii(uint32_t cp, int pixel_height) const;
 
     bool initialized_ = false;
+    TrueTypeFont marlett_;
     std::vector<TrueTypeFont> fonts_;
     std::unordered_map<uint64_t, GlyphBitmap> cache_;
 };

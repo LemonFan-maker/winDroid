@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -305,6 +306,21 @@ int main(int argc, char** argv) {
     ok &= report("syslink underline ink", link_underline_inside > 0,
         static_cast<int>(link_underline_inside), 1);
     ok &= report("syslink exact clip", link_outside == 0, static_cast<int>(link_outside), 0);
+
+    std::error_code ec;
+    if (std::filesystem::exists(font_dir + "marlett.ttf", ec)) {
+        ntkernel::TrueTypeFont marlett_donor;
+        ntkernel::GlyphBitmap marlett_direct{};
+        const bool m_ok = marlett_donor.load_file(font_dir + "marlett.ttf") &&
+            marlett_donor.has_codepoint('6') &&
+            marlett_donor.render_glyph('6', height, marlett_direct);
+        const auto& sym6 = engine.get_glyph('6', height, true);
+        const auto& ui6 = engine.get_glyph('6', height, false);
+        ok &= report("marlett symbol 6", m_ok && same_glyph(sym6, marlett_direct),
+            sym6.advance, marlett_direct.advance);
+        ok &= report("marlett isolated from UI 6", !same_glyph(sym6, ui6),
+            sym6.width, ui6.width);
+    }
 
     std::cout << "amp_ink=" << amp_ink << " clipped_inside=" << inside
               << " clipped_outside=" << outside << '\n';

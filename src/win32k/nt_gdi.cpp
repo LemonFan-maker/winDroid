@@ -889,26 +889,32 @@ bool is_zero_width_control(uint32_t cp) {
         (cp >= 0x2066u && cp <= 0x2069u) || cp == 0xFEFFu;
 }
 
-void resolve_dc_font(GdiObject* dc, int& fh, int& weight) {
+bool is_marlett_name(const std::string& name) {
+    return name.size() == 7 && !strcasecmp(name.c_str(), "marlett");
+}
+
+void resolve_dc_font(GdiObject* dc, int& fh, int& weight, bool* symbol = nullptr) {
     fh = 14;
     weight = 400;
+    if (symbol) *symbol = false;
     if (!dc) return;
     dc->sync_from_dc_attr();
     if (!dc->sel_font) return;
     if (auto* fobj = Win32kState::instance().get_gdi_object(dc->sel_font)) {
         fh = std::clamp(fobj->font_height, 10, 72);
         if (fobj->font_weight > 0) weight = fobj->font_weight;
+        if (symbol) *symbol = is_marlett_name(fobj->font_name);
     }
 }
 
-int codepoint_advance(uint32_t cp, int fh, bool bold) {
+int codepoint_advance(uint32_t cp, int fh, bool bold, bool symbol = false) {
     if (cp == '\r' || cp == '\n' || is_zero_width_control(cp)) return 0;
     if (cp == '\t') return FontEngine::instance().get_glyph(' ', fh).advance * 4;
-    if ((cp >= 0x2E80u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
-        (cp >= 0xFF01u && cp <= 0xFF60u)) {
+    if (!symbol && ((cp >= 0x2E80u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+        (cp >= 0xFF01u && cp <= 0xFF60u))) {
         return fh + (bold ? 1 : 0);
     }
-    return FontEngine::instance().get_glyph(cp, fh).advance + (bold ? 1 : 0);
+    return FontEngine::instance().get_glyph(cp, fh, symbol).advance + (bold ? 1 : 0);
 }
 
 std::string utf16_to_visible_utf8(const uint16_t* w, size_t cwc) {
@@ -941,7 +947,7 @@ std::string utf16_to_visible_utf8(const uint16_t* w, size_t cwc) {
 }
 
 int measure_utf16_extents(const uint16_t* w, size_t cwc, int fh, bool bold,
-    uint32_t dx_max, uint32_t* pc_ch, uint32_t* pdx_out) {
+    uint32_t dx_max, uint32_t* pc_ch, uint32_t* pdx_out, bool symbol = false) {
     int cum = 0;
     uint32_t fit = 0;
     bool exceeded = false;
@@ -953,7 +959,7 @@ int measure_utf16_extents(const uint16_t* w, size_t cwc, int fh, bool bold,
             cp = 0x10000u + ((cp - 0xD800u) << 10) + (w[i + 1] - 0xDC00u);
             step = 2;
         }
-        cum += codepoint_advance(cp, fh, bold);
+        cum += codepoint_advance(cp, fh, bold, symbol);
         if (pdx_out) {
             pdx_out[i] = static_cast<uint32_t>(cum);
             if (step == 2) pdx_out[i + 1] = static_cast<uint32_t>(cum);
@@ -1018,13 +1024,15 @@ bool text_out(GdiObject* dc, int pos_x, int pos_y, uint32_t opts, const int32_t*
         }
         int fh = 14;
         bool bold = false;
+        bool symbol = false;
         if (state.font) {
             if (auto* fobj = Win32kState::instance().get_gdi_object(state.font)) {
                 fh = std::clamp(fobj->font_height, 10, 72);
                 bold = (fobj->font_weight >= 600);
+                symbol = is_marlett_name(fobj->font_name);
             }
         }
-        int tw = measure_utf16_extents(w, static_cast<size_t>(cwc), fh, bold, 0, nullptr, nullptr);
+        int tw = measure_utf16_extents(w, static_cast<size_t>(cwc), fh, bold, 0, nullptr, nullptr, symbol);
         uint32_t halign = state.align & 6u;
         if (halign == 6u) x -= tw / 2;
         else if (halign == 2u) x -= tw;
@@ -1039,7 +1047,7 @@ bool text_out(GdiObject* dc, int pos_x, int pos_y, uint32_t opts, const int32_t*
             }
         }
         FontEngine::instance().draw_text_line(
-            dst.pixels, dst.width, dst.height, x, y, txt, fh, state.fg, bold, false, clip);
+            dst.pixels, dst.width, dst.height, x, y, txt, fh, state.fg, bold, false, clip, symbol);
     }
     if (dst.bmp) dst.bmp->sync_to_dib();
     return true;
@@ -1155,12 +1163,13 @@ NTSTATUS sys_NtGdiGetTextExtent(TrapFrame& tf) {
     auto* psize = reinterpret_cast<int32_t*>(arg_at(tf, 3));
     if (!psize) return 0;
     int fh = 14, weight = 400;
-    resolve_dc_font(dc, fh, weight);
+    bool symbol = false;
+    resolve_dc_font(dc, fh, weight, &symbol);
     if (cwc <= 0) {
         psize[0] = 0;
     } else if (pwsz > 0x10000ULL && cwc <= 4096) {
         psize[0] = measure_utf16_extents(reinterpret_cast<const uint16_t*>(pwsz),
-            static_cast<size_t>(cwc), fh, weight >= 600, 0, nullptr, nullptr);
+            static_cast<size_t>(cwc), fh, weight >= 600, 0, nullptr, nullptr, symbol);
     } else {
         psize[0] = cwc * std::max(4, fh / 2);
     }
@@ -1178,13 +1187,14 @@ NTSTATUS sys_NtGdiGetTextExtentExW(TrapFrame& tf) {
     auto* pdx_out = reinterpret_cast<uint32_t*>(arg_at(tf, 5));
     auto* psize = reinterpret_cast<int32_t*>(arg_at(tf, 6));
     int fh = 14, weight = 400;
-    resolve_dc_font(dc, fh, weight);
+    bool symbol = false;
+    resolve_dc_font(dc, fh, weight, &symbol);
     int total_w = 0;
     if (cwc == 0) {
         if (pc_ch) *pc_ch = 0;
     } else if (pwsz > 0x10000ULL && cwc <= 4096) {
         total_w = measure_utf16_extents(reinterpret_cast<const uint16_t*>(pwsz),
-            static_cast<size_t>(cwc), fh, weight >= 600, dx_max, pc_ch, pdx_out);
+            static_cast<size_t>(cwc), fh, weight >= 600, dx_max, pc_ch, pdx_out, symbol);
     } else {
         int adv = std::max(4, fh / 2);
         total_w = static_cast<int>(cwc) * adv;

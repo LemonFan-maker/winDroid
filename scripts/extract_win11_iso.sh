@@ -264,6 +264,7 @@ if command -v wimextract >/dev/null 2>&1; then
     /Windows/Fonts/msyh.ttc \
     /Windows/Fonts/SegoeIcons.ttf \
     /Windows/Fonts/segmdl2.ttf \
+    /Windows/Fonts/marlett.ttf \
     --nullglob --dest-dir="${OUT_DIR}/Windows/Fonts" --no-acls
   wimextract "${WIM_FILE}" "${WIM_INDEX}" \
     /Windows/System32/zh-CN/cmd.exe.mui \
