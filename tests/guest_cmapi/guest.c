@@ -60,10 +60,13 @@ static U output[32778];
 static const U code = 0x470803;
 static const U denied = 0xc0000022;
 static const U invalid = 0xc000000d;
+static const U invalid_handle = 0xc0000008;
 static const U bad_request = 0xc0000010;
 static const U bad_pointer = 0xc0000005;
 static const U unsupported = 0xc00000bb;
 static const U read = 0x80000000;
+static const U close_source = 1;
+static const U same_access = 2;
 #endif
 
 void Entry(void) {
@@ -123,13 +126,21 @@ void Entry(void) {
     Name* object = (Name*)meta;
     check(object->length == name.length);
     for (U i = 0; i < name.length / 2; ++i) check(object->buffer[i] == path[i]);
-    check(NtDuplicateObject(0, file, -1, &other, 0, 0, 2) == unsupported);
-    check(NtDuplicateObject(-1, file, 0, &other, 0, 0, 2) == unsupported);
-    check(NtDuplicateObject(-1, file, -1, &other, 0, 0, 1) == unsupported);
-    check(!other);
+    other = 1;
+    check(NtDuplicateObject(0, file, -1, &other, 0, 0, same_access) == invalid_handle && !other);
+    other = 1;
+    check(NtDuplicateObject(-1, file, 0, &other, 0, 0, same_access) == invalid && !other);
     check(NtDuplicateObject(-1, file, -1, &other, 0x80, 0, 0) == 0);
     check(NtQueryObject(other, 0, meta, sizeof(meta), 0) == 0 && meta[1] == 0x80);
-    check(NtDuplicateObject(-1, file, -1, &kept, 0, 0, 2) == 0);
+    H moving = 0;
+    check(NtDuplicateObject(-1, file, -1, &moving, 0, 0, same_access) == 0);
+    check(NtDuplicateObject(-1, moving, -1, &kept, 0, 0, close_source | same_access) == 0 && kept);
+    if (kept != moving) check(NtClose(moving) == invalid_handle);
+    check(NtQueryObject(kept, 0, meta, sizeof(meta), 0) == 0 && meta[1] == 0x120089);
+    H closing = 0;
+    check(NtDuplicateObject(-1, file, -1, &closing, 0, 0, same_access) == 0);
+    check(NtDuplicateObject(-1, closing, 0, 0, 0, 0, close_source) == 0);
+    check(NtClose(closing) == invalid_handle);
     check(NtCreateEvent(&event, 0x1f0003, 0, 0, 0) == 0);
     H zero = 0, one = 1;
     Query q = {24, 0, 0, 0, 20};
@@ -169,7 +180,7 @@ void Entry(void) {
     check(NtDeviceIoControlFile(file, 0, 0, 0, &io, code, &q, 24, output, 20) == unsupported);
     q.filter = 0;
     check(NtClose(file) == 0);
-    check(NtDeviceIoControlFile(file, 0, 0, 0, &io, code, &q, 24, output, 20) == 0xc0000008);
+    check(NtDeviceIoControlFile(file, 0, 0, 0, &io, code, &q, 24, output, 20) == invalid_handle);
     check(io.status == 1 && io.information == 2 && output[0] == 9);
     check(NtDeviceIoControlFile(kept, 0, 0, 0, &io, code, &q, 24, output, 20) == 0);
     check(io.status == 0 && io.information == 20);

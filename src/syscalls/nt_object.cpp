@@ -509,13 +509,22 @@ NTSTATUS query_token(HANDLE handle, std::shared_ptr<NtObject>& out) {
 }
 
 NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
+    constexpr ULONG close_source = 1;
+    constexpr ULONG same_access = 2;
     const HANDLE src_proc = arg_at(tf, 0);
     const HANDLE src_h = arg_at(tf, 1);
     const HANDLE dst_proc = arg_at(tf, 2);
     auto* dst_out = reinterpret_cast<HANDLE*>(arg_at(tf, 3));
     const auto desired = static_cast<ULONG>(arg_at(tf, 4));
     const auto options = static_cast<ULONG>(arg_at(tf, 6));
-    if (!dst_out && !(options & 1u)) return STATUS_INVALID_PARAMETER;
+    if (!dst_out && !(options & close_source)) return STATUS_INVALID_PARAMETER;
+    if (!src_proc || (!dst_proc && !(options & close_source))) {
+        if (dst_out) {
+            if (!writable_user_buffer(dst_out, sizeof(*dst_out))) return STATUS_ACCESS_VIOLATION;
+            *dst_out = 0;
+        }
+        return src_proc ? STATUS_INVALID_PARAMETER : STATUS_INVALID_HANDLE;
+    }
 
     auto resolve_proc_pid = [](HANDLE ph, uint64_t& pid) -> NTSTATUS {
         if (ph == NT_CURRENT_PROCESS) {
@@ -535,7 +544,8 @@ NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
     if (src_proc != NT_CURRENT_PROCESS) {
         if (NTSTATUS st = resolve_proc_pid(src_proc, src_pid); st != STATUS_SUCCESS) return st;
     }
-    if (dst_proc != NT_CURRENT_PROCESS) {
+    const bool close_only = src_pid == 0 && !dst_proc && (options & close_source);
+    if (dst_proc != NT_CURRENT_PROCESS && !close_only) {
         if (NTSTATUS st = resolve_proc_pid(dst_proc, dst_pid); st != STATUS_SUCCESS) return st;
     }
 
@@ -563,6 +573,7 @@ NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
     }
 
     if (src_h == NT_CURRENT_THREAD) {
+        if (close_only) return STATUS_INVALID_HANDLE;
         if (src_proc != NT_CURRENT_PROCESS || dst_proc != NT_CURRENT_PROCESS)
             return STATUS_NOT_SUPPORTED;
         auto current = current_guest_thread_object();
@@ -573,6 +584,7 @@ NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
     if (src_h == NT_CURRENT_PROCESS) {
+        if (close_only) return STATUS_INVALID_HANDLE;
         auto pseudo = std::make_shared<NtObject>();
         pseudo->type = NtObjectType::Process;
         pseudo->name = "\\Process\\Self";
@@ -612,15 +624,28 @@ NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
         }
     }
     if (obj->type == NtObjectType::AlpcPort && (!local || options != 2)) return STATUS_NOT_SUPPORTED;
-    if (obj->type == NtObjectType::CmApi || has_modeled_privileges(obj.get())) {
-        if (!local || (options & ~2u) || static_cast<ULONG>(arg_at(tf, 5))) return STATUS_NOT_SUPPORTED;
-        if (dst_out && !writable_user_buffer(dst_out, sizeof(*dst_out))) return STATUS_ACCESS_VIOLATION;
+    const bool cm_api = obj->type == NtObjectType::CmApi;
+    const bool restricted = cm_api || has_modeled_privileges(obj.get());
+    if (restricted) {
+        const ULONG supported = same_access | (cm_api ? close_source : 0);
+        if (!local || (options & ~supported) || static_cast<ULONG>(arg_at(tf, 5))) return STATUS_NOT_SUPPORTED;
     }
-    const ULONG mask = (options & 2) ? ~0u : desired;
+    if ((restricted || close_only) && dst_out &&
+        !writable_user_buffer(dst_out, sizeof(*dst_out))) return STATUS_ACCESS_VIOLATION;
+    if (close_only) {
+        bool inherit = false, protect = false;
+        auto& objects = ObjectManager::instance();
+        if (objects.get_handle_flags(src_h, inherit, protect) && protect)
+            return static_cast<NTSTATUS>(0xc0000235u);
+        if (!objects.close(src_h)) return STATUS_INVALID_HANDLE;
+        if (dst_out) *dst_out = 0;
+        return STATUS_SUCCESS;
+    }
+    const ULONG mask = (options & same_access) ? ~0u : desired;
     HANDLE copy = ObjectManager::instance().duplicate(src_h, mask);
     if (!copy) return STATUS_INVALID_HANDLE;
     if (dst_out) *dst_out = copy;
-    if (options & 1u) ObjectManager::instance().close(src_h);
+    if (options & close_source) ObjectManager::instance().close(src_h);
     return STATUS_SUCCESS;
 }
 
