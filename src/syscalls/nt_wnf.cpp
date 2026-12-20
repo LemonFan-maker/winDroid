@@ -52,7 +52,17 @@ template<class T> T read(const void* p) {
     return value;
 }
 
-NTSTATUS public_access(const char* operation, uint64_t name, ULONG desired, ULONG& maximum, bool* created = nullptr) {
+ULONG map_wnf_generic(ULONG mask) {
+    ULONG mapped = mask;
+    if (mask & 0x80000000u) mapped |= 0x00020001u;
+    if (mask & 0x40000000u) mapped |= 0x00020002u;
+    if (mask & 0x10000000u) mapped |= 0x000F0003u;
+    return mapped & ~0xF0000000u;
+}
+
+NTSTATUS public_access(const char* operation, uint64_t name, ULONG desired, ULONG& maximum,
+    bool* created = nullptr, bool* has_type = nullptr, uint8_t* type_out = nullptr) {
+    if (has_type) *has_type = false;
     const auto unsupported = [&](const char* reason) {
         std::fprintf(stderr, "[WNF] %s unsupported state=0x%llx access=0x%x reason=%s\n",
             operation, static_cast<unsigned long long>(name), desired, reason);
@@ -89,13 +99,40 @@ NTSTATUS public_access(const char* operation, uint64_t name, ULONG desired, ULON
 
     const auto* sd = value.data.data();
     const auto size = value.data.size();
-    if (value.type != 3 || size < 32 || read<ULONG>(sd) != 0x80040001 ||
-        read<uint64_t>(sd + 4) || read<ULONG>(sd + 12) || read<ULONG>(sd + 16) != 20 ||
-        read<USHORT>(sd + 20) != 2 || read<USHORT>(sd + 22) != size - 24)
+    if (value.type != 3 || size < 32) return unsupported("notification security descriptor layout");
+    const ULONG rev_ctrl = read<ULONG>(sd);
+    if ((rev_ctrl != 0x80040001u && rev_ctrl != 0x80140001u) ||
+        read<uint64_t>(sd + 4))
         return unsupported("notification security descriptor layout");
-    const auto count = read<USHORT>(sd + 24);
-    const auto end = size - 4;
-    size_t pos = 28;
+    const ULONG sacl_off = read<ULONG>(sd + 12);
+    const ULONG dacl_off = read<ULONG>(sd + 16);
+    size_t sd_end = 20;
+    size_t sacl_end = 0;
+    if (rev_ctrl & 0x00100000u) {
+        if (sacl_off < 20 || sacl_off + 8 > size || read<USHORT>(sd + sacl_off) != 2)
+            return unsupported("notification SACL layout");
+        const ULONG sacl_len = read<USHORT>(sd + sacl_off + 2);
+        if (sacl_len < 8 || sacl_off + sacl_len > size)
+            return unsupported("notification SACL bounds");
+        sacl_end = sacl_off + sacl_len;
+        if (sacl_end > sd_end) sd_end = sacl_end;
+    } else if (sacl_off != 0) {
+        return unsupported("notification security descriptor layout");
+    }
+    if (dacl_off < 20 || dacl_off + 8 > size || read<USHORT>(sd + dacl_off) != 2)
+        return unsupported("notification security descriptor layout");
+    const ULONG dacl_len = read<USHORT>(sd + dacl_off + 2);
+    if (dacl_len < 8 || dacl_off + dacl_len > size)
+        return unsupported("notification security descriptor layout");
+    const size_t end = dacl_off + dacl_len;
+    if (sacl_end && !(sacl_end <= dacl_off || end <= sacl_off))
+        return unsupported("notification ACL overlap");
+    if (end > sd_end) sd_end = end;
+    const size_t trailer = size - sd_end;
+    if (trailer != 4 && trailer != 20)
+        return unsupported("notification security descriptor layout");
+    const auto count = read<USHORT>(sd + dacl_off + 4);
+    size_t pos = dacl_off + 8;
     ULONG granted = 0;
     for (unsigned i = 0; i < count; ++i) {
         if (end - pos < 16) return unsupported("notification ACE bounds");
@@ -105,16 +142,21 @@ NTSTATUS public_access(const char* operation, uint64_t name, ULONG desired, ULON
             length != 16 + 4 * ace[9] || length > end - pos)
             return unsupported("notification ACE layout");
         if (caller_has_sid(ace + 8))
-            granted |= read<ULONG>(ace + 4);
+            granted |= map_wnf_generic(read<ULONG>(ace + 4));
         pos += length;
     }
     if (pos != end) return unsupported("notification ACL length");
-    maximum = read<ULONG>(sd + end);
+    maximum = read<ULONG>(sd + sd_end);
+    if (trailer == 20 && has_type && type_out) {
+        *has_type = true;
+        std::memcpy(type_out, sd + sd_end + 4, 16);
+    }
     return (granted & desired) == desired ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
 // Called with wnf_mutex held, before touching state or query outputs.
-NTSTATUS data_contract(const char* operation, uint64_t name, bool created, const uint8_t* type, uint64_t scope) {
+NTSTATUS data_contract(const char* operation, uint64_t name, bool created, const uint8_t* type,
+    uint64_t scope, bool has_wk_type = false, const uint8_t* wk_type = nullptr) {
     auto it = created_names.find(name);
     if (created && it == created_names.end()) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (scope && (scope != NT_CURRENT_PROCESS || it == created_names.end() || it->second.scope != 3)) {
@@ -123,12 +165,25 @@ NTSTATUS data_contract(const char* operation, uint64_t name, bool created, const
         return STATUS_NOT_SUPPORTED;
     }
     if (!type) return STATUS_SUCCESS;
-    if (it == created_names.end() || !it->second.has_type) {
+    if (it != created_names.end()) {
+        if (!it->second.has_type) {
+            std::fprintf(stderr, "[WNF] %s unsupported TypeId without local type metadata for state 0x%llx\n",
+                operation, static_cast<unsigned long long>(name));
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (std::memcmp(type, it->second.type, sizeof(it->second.type))) {
+            std::fprintf(stderr, "[WNF] %s unsupported TypeId mismatch for state 0x%llx\n",
+                operation, static_cast<unsigned long long>(name));
+            return STATUS_NOT_SUPPORTED;
+        }
+        return STATUS_SUCCESS;
+    }
+    if (!has_wk_type || !wk_type) {
         std::fprintf(stderr, "[WNF] %s unsupported TypeId without local type metadata for state 0x%llx\n",
             operation, static_cast<unsigned long long>(name));
         return STATUS_NOT_SUPPORTED;
     }
-    if (std::memcmp(type, it->second.type, sizeof(it->second.type))) {
+    if (std::memcmp(type, wk_type, 16)) {
         std::fprintf(stderr, "[WNF] %s unsupported TypeId mismatch for state 0x%llx\n",
             operation, static_cast<unsigned long long>(name));
         return STATUS_NOT_SUPPORTED;
@@ -258,8 +313,9 @@ NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
         std::memcpy(type, type_id, sizeof(type));
     }
     ULONG maximum;
-    bool created;
-    if (auto error = public_access(__func__, name, 1, maximum, &created)) return error;
+    bool created, has_wk_type = false;
+    uint8_t wk_type[16]{};
+    if (auto error = public_access(__func__, name, 1, maximum, &created, &has_wk_type, wk_type)) return error;
     auto* stamp = reinterpret_cast<void*>(arg_at(tf, 3));
     auto* buffer = reinterpret_cast<void*>(arg_at(tf, 4));
     auto* count = reinterpret_cast<void*>(arg_at(tf, 5));
@@ -267,7 +323,8 @@ NTSTATUS sys_NtQueryWnfStateData(TrapFrame& tf) {
         !writable_user_buffer(count, 4)) return STATUS_ACCESS_VIOLATION;
     // A readable well-known name exists before its first publication.
     std::lock_guard lock(wnf_mutex);
-    if (auto error = data_contract(__func__, name, created, type_id ? type : nullptr, arg_at(tf, 2)))
+    if (auto error = data_contract(__func__, name, created, type_id ? type : nullptr, arg_at(tf, 2),
+        has_wk_type, wk_type))
         return error;
     auto it = states.find(name);
     const State* state = it == states.end() ? nullptr : &it->second;
@@ -295,8 +352,9 @@ NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
         std::memcpy(type, type_id, sizeof(type));
     }
     ULONG maximum;
-    bool created;
-    if (auto error = public_access(__func__, name, 3, maximum, &created)) return error;
+    bool created, has_wk_type = false;
+    uint8_t wk_type[16]{};
+    if (auto error = public_access(__func__, name, 3, maximum, &created, &has_wk_type, wk_type)) return error;
     const auto size = static_cast<ULONG>(arg_at(tf, 2));
     if (size > maximum || size > 4096) return STATUS_INVALID_PARAMETER;
     const auto* buffer = reinterpret_cast<const void*>(arg_at(tf, 1));
@@ -306,7 +364,8 @@ NTSTATUS sys_NtUpdateWnfStateData(TrapFrame& tf) {
     std::shared_ptr<NtObject> event;
     {
         std::lock_guard lock(wnf_mutex);
-        if (auto error = data_contract(__func__, name, created, type_id ? type : nullptr, arg_at(tf, 4)))
+        if (auto error = data_contract(__func__, name, created, type_id ? type : nullptr, arg_at(tf, 4),
+            has_wk_type, wk_type))
             return error;
         auto it = states.find(name);
         const auto current_stamp = it == states.end() ? 0 : it->second.stamp;

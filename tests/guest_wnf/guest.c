@@ -50,6 +50,8 @@ static void report(const char *text, U size) {
 
 static const H writable = 0x0c870b39a3bc1075ULL;
 static const H rpc = 0x07851e3fa3bc0875ULL;
+static const H cmfc = 0x0280032ea3bc0875ULL;
+static const H wer = 0x41940b3aa3bc0875ULL;
 static const H missing = 0x158e1506a3bc0875ULL;
 static const U payload = 0x65af7368;
 
@@ -252,6 +254,21 @@ void Entry(void) {
     CHECK(NtQueryWnfStateNameInformation(&name, 0, 0, &value, 2) == 0xc0000004);
     CHECK(value == 99 && name == rpc);
     CHECK(!NtQueryWnfStateNameInformation(&name, 0, 0, &value, 4) && value == 1);
+    value = 99;
+    CHECK(!NtQueryWnfStateNameInformation(&wer, 0, 0, &value, 4) && value == 1);
+    const U wrong_type[4] = {0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00};
+    stamp = 99;
+    size = 4;
+    value = 0xdeadbeef;
+    CHECK(NtQueryWnfStateData(&cmfc, wrong_type, 0, &stamp, &value, &size) == 0xc00000bb);
+    CHECK(stamp == 99 && size == 4 && value == 0xdeadbeef);
+    CHECK(!NtQueryWnfStateData(&cmfc, 0, 0, &stamp, &value, &size));
+    CHECK(!stamp && !size && value == 0xdeadbeef);
+    CHECK(NtUpdateWnfStateData(&cmfc, &payload, 4, 0, 0, 0, 0) == 0xc0000022);
+    CHECK(NtDeleteWnfStateData(&cmfc, 0) == 0xc0000022);
+    stamp = 99;
+    value = 1;
+    size = 4;
     CHECK(NtUpdateWnfStateData(&rpc, 0, 0, 0, 0, 0, 0) == 0xc0000022);
     CHECK(NtDeleteWnfStateData(&rpc, 0) == 0xc0000022);
     CHECK(NtQueryWnfStateData(&missing, 0, 0, &stamp, &value, &size) == 0xc0000034);
