@@ -56,6 +56,7 @@ static U32 used, offset, io_error, io_failed;
 static U32 candidates, exported, oversized, unsupported, errors, names, bounded;
 static U32 type_candidates, type_bounded;
 static U32 total_candidates, total_exported, total_errors, total_unsupported, total_oversized;
+static U32 total_bounded;
 static const char* module_name;
 static const U16* resource_name;
 static U32 resource_type, icon_id;
@@ -713,6 +714,7 @@ void ProbeEntry(void) {
         total_candidates += candidates;
         total_exported += exported;
         total_errors += errors;
+        total_bounded += bounded;
         total_unsupported += unsupported;
         total_oversized += oversized;
     }
@@ -733,6 +735,8 @@ void ProbeEntry(void) {
     number(total_unsupported);
     put(" errors ");
     number(total_errors);
+    put(" bounded ");
+    number(total_bounded);
     put(" bytes ");
     number(offset);
     put(" io_failed ");
@@ -741,5 +745,7 @@ void ProbeEntry(void) {
     number(io_error);
     put("\n");
     flush();
-    ExitProcess(failed || io_failed ? 1 : total_exported ? 0 : 77);
+    U32 status = total_exported ? 0 : 77;
+    if (failed || io_failed || total_errors || total_bounded) status = 1;
+    ExitProcess(status);
 }
