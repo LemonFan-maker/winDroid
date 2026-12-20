@@ -31,7 +31,7 @@ static void result(const char* name, U32 value) {
     wr(line);
 }
 
-#ifdef STATE_REPOSITORY_ONLY
+#if defined(STATE_REPOSITORY_ONLY) || defined(STATE_REPOSITORY_WAIT)
 typedef struct {
     U32 guid_data1;
     U16 guid_data2;
@@ -65,18 +65,30 @@ IMP int QueryServiceStatus(P, ServiceStatus*);
 IMP int CloseServiceHandle(P);
 IMP U32 GetLastError(void);
 
+static const struct {
+    const U16* name;
+    const char* label;
+} services[] = {
+    {L"StateRepository", "StateRepository.ServiceState"},
+    {L"RpcSs", "RpcSs.ServiceState"},
+    {L"RpcEptMapper", "RpcEptMapper.ServiceState"},
+    {L"DcomLaunch", "DcomLaunch.ServiceState"}
+};
+
 static U32 repository_endpoint(void) {
     const U32 match_interface = 1, exact_version = 3;
     RpcInterfaceId id = {0x78dcce84, 0x7f13, 0x4139, {0xb8, 0xcd, 0xef, 0x22, 0x2a, 0xa0, 0x40, 0x8b}, 1, 0};
     P binding = 0, inquiry = 0;
     U32 error = RpcBindingFromStringBindingW(L"ncalrpc:[epmapper]", &binding);
-    if (error) return error;
-    error = RpcMgmtEpEltInqBegin(binding, match_interface, &id, exact_version, 0, &inquiry);
-    if (!error) {
-        error = RpcMgmtEpEltInqNextW(inquiry, &id, 0, 0, 0);
-        RpcMgmtEpEltInqDone(&inquiry);
+    if (error) {
+        if (binding) RpcBindingFree(&binding);
+        return error;
     }
-    RpcBindingFree(&binding);
+    error = RpcMgmtEpEltInqBegin(binding, match_interface, &id, exact_version, 0, &inquiry);
+    if (!error)
+        error = RpcMgmtEpEltInqNextW(inquiry, &id, 0, 0, 0);
+    if (inquiry) RpcMgmtEpEltInqDone(&inquiry);
+    if (binding) RpcBindingFree(&binding);
     return error;
 }
 
@@ -90,6 +102,87 @@ static U32 service_state(P manager, const U16* name) {
     return state;
 }
 
+#ifdef STATE_REPOSITORY_WAIT
+IMP void Sleep(U32);
+IMP U32 NtQueryPerformanceCounter(long long*, long long*);
+#ifndef STATE_REPOSITORY_TIMEOUT_SECONDS
+#define STATE_REPOSITORY_TIMEOUT_SECONDS 120
+#endif
+#ifndef STATE_REPOSITORY_POLL_MS
+#define STATE_REPOSITORY_POLL_MS 200
+#endif
+
+typedef struct {
+    U32 endpoint;
+    U32 manager_error;
+    int manager_open;
+    U32 states[sizeof(services) / sizeof(*services)];
+} RepositoryObservation;
+
+static void observe_repository(RepositoryObservation* observation) {
+    const U32 connect = 1;
+    observation->endpoint = repository_endpoint();
+    observation->manager_error = 0;
+    observation->manager_open = 0;
+    P manager = OpenSCManagerW(0, 0, connect);
+    if (!manager) {
+        observation->manager_error = GetLastError();
+        return;
+    }
+    observation->manager_open = 1;
+    for (unsigned i = 0; i < sizeof(services) / sizeof(*services); ++i)
+        observation->states[i] = service_state(manager, services[i].name);
+    CloseServiceHandle(manager);
+}
+
+static U32 repository_failed(const RepositoryObservation* observation) {
+    const U32 running = 4;
+    U32 failed = observation->endpoint != 0;
+    if (!observation->manager_open) return failed | 2u;
+    for (unsigned i = 0; i < sizeof(services) / sizeof(*services); ++i)
+        if (observation->states[i] != running) failed |= 2u;
+    return failed;
+}
+
+static void print_observation(const RepositoryObservation* observation) {
+    result("StateRepository.RpcEndpoint", observation->endpoint);
+    if (!observation->manager_open) {
+        result("StateRepository.OpenSCManagerW", observation->manager_error);
+        return;
+    }
+    for (unsigned i = 0; i < sizeof(services) / sizeof(*services); ++i)
+        result(services[i].label, observation->states[i]);
+}
+
+static long long counter(void) {
+    long long value = 0;
+    NtQueryPerformanceCounter(&value, 0);
+    return value;
+}
+
+void ProbeEntry(void) {
+    long long start = 0, frequency = 0;
+    NtQueryPerformanceCounter(&start, &frequency);
+    if (frequency <= 0) ExitProcess(16);
+    const long long deadline =
+        start + (long long)STATE_REPOSITORY_TIMEOUT_SECONDS * frequency;
+    RepositoryObservation observation;
+    for (;;) {
+        observe_repository(&observation);
+        U32 failed = repository_failed(&observation);
+        if (!failed) {
+            print_observation(&observation);
+            ExitProcess(0);
+        }
+        if (counter() >= deadline) {
+            print_observation(&observation);
+            wr("StateRepository.WaitTimeout=1\n");
+            ExitProcess(failed);
+        }
+        Sleep(STATE_REPOSITORY_POLL_MS);
+    }
+}
+#else
 void ProbeEntry(void) {
     const U32 connect = 1, running = 4;
     U32 endpoint = repository_endpoint();
@@ -99,15 +192,6 @@ void ProbeEntry(void) {
         result("StateRepository.OpenSCManagerW", GetLastError());
         ExitProcess((endpoint != 0) | 2u);
     }
-    const struct {
-        const U16* name;
-        const char* label;
-    } services[] = {
-        {L"StateRepository", "StateRepository.ServiceState"},
-        {L"RpcSs", "RpcSs.ServiceState"},
-        {L"RpcEptMapper", "RpcEptMapper.ServiceState"},
-        {L"DcomLaunch", "DcomLaunch.ServiceState"}
-    };
     U32 failed = endpoint != 0;
     for (unsigned i = 0; i < sizeof(services) / sizeof(*services); ++i) {
         U32 state = service_state(manager, services[i].name);
@@ -117,6 +201,7 @@ void ProbeEntry(void) {
     CloseServiceHandle(manager);
     ExitProcess(failed);
 }
+#endif
 #else
 IMP long RoInitialize(U32);
 IMP void RoUninitialize(void);

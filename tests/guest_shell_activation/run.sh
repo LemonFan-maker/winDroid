@@ -9,6 +9,7 @@ case "${1:-}" in
     ;;
   --modern) mode=modern; shift ;;
   --state-repository) mode=repository; shift ;;
+  --wait-state-repository) mode=wait; shift ;;
 esac
 root="$(realpath "${1:-${WINDROID_WIN11_ROOT:-rootfs}}")"
 kernel="$(realpath "${2:-build-arm64/ntkernel}")"
@@ -20,8 +21,16 @@ if [[ -n "${WINDROID_SHELL_ACTIVATION_SOCKET:-}" ]]; then
   [[ -S "$socket" ]]
   session=(--session "$socket")
 fi
+if [[ "$mode" == wait ]]; then
+  wait_timeout="${WINDROID_SHELL_ACTIVATION_TIMEOUT:-120}"
+  if [[ ! "$wait_timeout" =~ ^[0-9]{1,9}$ || ! "$wait_timeout" =~ [1-9] ]]; then
+    printf 'WINDROID_SHELL_ACTIVATION_TIMEOUT must be a positive integer\n' >&2
+    exit 2
+  fi
+  wait_timeout=$((10#$wait_timeout))
+fi
 dlls=(ntdll.dll)
-if [[ "$mode" == repository ]]; then
+if [[ "$mode" == repository || "$mode" == wait ]]; then
   dlls+=(advapi32.dll rpcrt4.dll)
 else
   dlls+=(combase.dll ole32.dll shell32.dll)
@@ -40,10 +49,16 @@ lib() {
 kernel32=(GetStdHandle WriteFile ExitProcess)
 source=tests/guest_shell_activation/guest.c
 flags=()
-if [[ "$mode" == repository ]]; then
+if [[ "$mode" == repository || "$mode" == wait ]]; then
   source=tests/guest_shell_activation/modern.c
-  flags=(-DSTATE_REPOSITORY_ONLY)
-  kernel32+=(GetLastError)
+  if [[ "$mode" == wait ]]; then
+    flags=(-DSTATE_REPOSITORY_WAIT "-DSTATE_REPOSITORY_TIMEOUT_SECONDS=$wait_timeout")
+    kernel32+=(GetLastError Sleep)
+    lib ntdll NtQueryPerformanceCounter
+  else
+    flags=(-DSTATE_REPOSITORY_ONLY)
+    kernel32+=(GetLastError)
+  fi
   lib advapi32 OpenSCManagerW OpenServiceW QueryServiceStatus CloseServiceHandle
   lib rpcrt4 RpcBindingFromStringBindingW RpcBindingFree RpcMgmtEpEltInqBegin \
     RpcMgmtEpEltInqNextW RpcMgmtEpEltInqDone
@@ -54,7 +69,7 @@ elif [[ "$mode" == modern ]]; then
   lib advapi32 RegOpenKeyExW RegCloseKey
 fi
 lib kernel32 "${kernel32[@]}"
-if [[ "$mode" != repository ]]; then
+if [[ "$mode" != repository && "$mode" != wait ]]; then
   lib ole32 CoInitializeEx CoUninitialize CoCreateInstance CreateStreamOnHGlobal
   lib shell32 SHGetImageList SHCreateItemFromIDList SHCreateItemFromParsingName
 fi
@@ -78,6 +93,10 @@ if [[ "$mode" == modern && -d "$root/$repository" ]]; then
   mkdir -p "$tmp/drive/${repository%/*}"
   cp -a --reflink=auto -- "$root/$repository" "$tmp/drive/$repository"
 fi
+limit=90
+if [[ "$mode" == wait ]]; then
+  limit=$((wait_timeout + 30))
+fi
 cd "$tmp"
-timeout 90 "${runner[@]}" "$kernel" --root "$tmp/drive" --trap=patch \
+timeout "$limit" "${runner[@]}" "$kernel" --root "$tmp/drive" --trap=patch \
   --boot-ntdll "${session[@]}" "$tmp/guest.exe"
