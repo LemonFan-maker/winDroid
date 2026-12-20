@@ -22,6 +22,14 @@ expected_hresult = 0x80070032
 expected_feature_level = 0x00000000
 expected_device = 0
 expected_context = 0
+expected_null_hresult = 0x80070032
+expected_null_feature_level = 0x00000000
+expected_null_device = 0
+expected_null_context = 0
+expected_factory = 0x80070032
+expected_factory2 = 0x80070032
+expected_dcomp = 0x00000000
+expected_dcomp_ptr = 1 if expected_dcomp >= 0 else 0
 
 dlls = [
     "ntdll.dll", "KernelBase.dll", "kernel32.dll", "apisetschema.dll",
@@ -29,6 +37,7 @@ dlls = [
     "gdi32.dll", "gdi32full.dll", "user32.dll", "combase.dll", "sechost.dll",
     "rpcrt4.dll", "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll",
     "d3d11.dll", "dxgi.dll", "d3d10warp.dll", "d3d11on12.dll",
+    "dcomp.dll", "Microsoft.Internal.WarpPal.dll", "OLEAUT32.dll",
     "D3DSCache.dll", "DXCore.dll", "mfplat.dll", "userenv.dll",
     "directxdatabasehelper.dll", "ResourcePolicyClient.dll",
     "kernel.appcore.dll", "cfgmgr32.dll", "devobj.dll", "drvstore.dll",
@@ -118,7 +127,8 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
     sandbox = Path(tmp) / "root"
     copy_guest_inputs(sandbox)
     import_library("d3d11", ["D3D11CreateDevice"])
-    import_library("dxgi", ["CreateDXGIFactory1"])
+    import_library("dxgi", ["CreateDXGIFactory1", "CreateDXGIFactory2"])
+    import_library("dcomp", ["DCompositionCreateDevice"])
     import_library("kernel32", ["GetStdHandle", "WriteFile", "ExitProcess"])
     build()
     extra = ["--trace"] if os.environ.get("TRACE") else []
@@ -155,6 +165,14 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
         fl = int(fields["feature_level"], 16)
         device = int(fields["device"])
         context = int(fields["context"])
+        null_hr = int(fields["D3D11CreateDeviceNull"], 16)
+        null_fl = int(fields["null_feature_level"], 16)
+        null_device = int(fields["null_device"])
+        null_context = int(fields["null_context"])
+        factory_hr = int(fields["DXGIFactory"], 16)
+        factory2_hr = int(fields["DXGIFactory2"], 16)
+        dcomp_hr = int(fields["DCompositionCreateDevice"], 16)
+        dcomp_ptr = int(fields["dcomp"])
         probe_exit = int(fields["exit"], 10)
     except (KeyError, ValueError) as exc:
         print(f"FAIL probe output malformed: {exc}")
@@ -177,4 +195,54 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
         ok = False
     else:
         print(f"PASS D3D11CreateDevice baseline 0x{hr:08x}")
+    print(f"EXPECTED D3D11CreateDeviceNull=0x{expected_null_hresult:08x} "
+          f"null_feature_level=0x{expected_null_feature_level:08x} "
+          f"null_device={expected_null_device} null_context={expected_null_context}")
+    print(f"OBSERVED D3D11CreateDeviceNull=0x{null_hr:08x} "
+          f"null_feature_level=0x{null_fl:08x} "
+          f"null_device={null_device} null_context={null_context}")
+    if (null_hr, null_fl, null_device, null_context) != (
+            expected_null_hresult, expected_null_feature_level,
+            expected_null_device, expected_null_context):
+        print(f"FAIL D3D11CreateDeviceNull baseline "
+              f"expected=0x{expected_null_hresult:08x} "
+              f"fl=0x{expected_null_feature_level:08x} "
+              f"device={expected_null_device} context={expected_null_context} "
+              f"observed=0x{null_hr:08x} fl=0x{null_fl:08x} "
+              f"device={null_device} context={null_context}")
+        ok = False
+    else:
+        print(f"PASS D3D11CreateDeviceNull baseline 0x{null_hr:08x}")
+    print(f"EXPECTED DXGIFactory=0x{expected_factory:08x}")
+    print(f"OBSERVED DXGIFactory=0x{factory_hr:08x}")
+    if factory_hr != expected_factory:
+        print(f"FAIL DXGIFactory baseline expected=0x{expected_factory:08x} "
+              f"observed=0x{factory_hr:08x}")
+        ok = False
+    else:
+        print(f"PASS DXGIFactory baseline 0x{factory_hr:08x}")
+    print(f"EXPECTED DXGIFactory2=0x{expected_factory2:08x}")
+    print(f"OBSERVED DXGIFactory2=0x{factory2_hr:08x}")
+    if factory2_hr != expected_factory2:
+        print(f"FAIL DXGIFactory2 baseline expected=0x{expected_factory2:08x} "
+              f"observed=0x{factory2_hr:08x}")
+        ok = False
+    else:
+        print(f"PASS DXGIFactory2 baseline 0x{factory2_hr:08x}")
+    print(f"EXPECTED DCompositionCreateDevice=0x{expected_dcomp:08x} "
+          f"dcomp={expected_dcomp_ptr}")
+    print(f"OBSERVED DCompositionCreateDevice=0x{dcomp_hr:08x} dcomp={dcomp_ptr}")
+    if dcomp_hr != expected_dcomp:
+        print(f"FAIL DCompositionCreateDevice baseline "
+              f"expected=0x{expected_dcomp:08x} dcomp={expected_dcomp_ptr} "
+              f"observed=0x{dcomp_hr:08x} dcomp={dcomp_ptr}")
+        ok = False
+    else:
+        print(f"PASS DCompositionCreateDevice baseline 0x{dcomp_hr:08x}")
+    if dcomp_ptr != expected_dcomp_ptr:
+        print(f"FAIL DCompositionCreateDevice pointer expected={expected_dcomp_ptr} "
+              f"observed={dcomp_ptr}")
+        ok = False
+    else:
+        print(f"PASS DCompositionCreateDevice pointer {dcomp_ptr}")
     sys.exit(0 if ok else 1)
