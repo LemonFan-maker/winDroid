@@ -18,18 +18,18 @@ else:
 assert kernel.is_file(), f"missing kernel: {kernel}"
 assert (root / "Windows/System32/d3d11.dll").is_file(), f"missing rootfs d3d11.dll: {root}"
 
-expected_hresult = 0x80070032
-expected_feature_level = 0x00000000
-expected_device = 0
-expected_context = 0
-expected_null_hresult = 0x80070032
-expected_null_feature_level = 0x00000000
-expected_null_device = 0
-expected_null_context = 0
-expected_factory = 0x80070032
-expected_factory2 = 0x80070032
+expected_hresult = 0x00000000
+expected_feature_level = 0x0000b000
+expected_device = 1
+expected_context = 1
+expected_null_hresult = 0x00000000
+expected_null_feature_level = 0x0000b000
+expected_null_device = 1
+expected_null_context = 1
+expected_factory = 0x00000000
+expected_factory2 = 0x00000000
 expected_dcomp = 0x00000000
-expected_dcomp_ptr = 1 if expected_dcomp >= 0 else 0
+expected_dcomp_ptr = 1 if expected_dcomp < 0x80000000 else 0
 
 dlls = [
     "ntdll.dll", "KernelBase.dll", "kernel32.dll", "apisetschema.dll",

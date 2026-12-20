@@ -449,7 +449,7 @@ void Entry(void) {
     struct QueryAdapterInfo query = {open.adapter, KMTQAITYPE_ADAPTERTYPE,
         &adapter_type, sizeof(adapter_type)};
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(adapter_type.value == 0x5);
+    CHECK(adapter_type.value == 0x105);
     query.data_size = sizeof(adapter_type) - 1;
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc0000023u);
     query.data_size = sizeof(adapter_type);
@@ -546,7 +546,7 @@ void Entry(void) {
     CHECK(device_ids.device_ids.subvendor_id == 0);
     CHECK(device_ids.device_ids.subsystem_id == 0);
     CHECK(device_ids.device_ids.revision_id == 0);
-    CHECK(device_ids.device_ids.bus_type == 0);
+    CHECK(device_ids.device_ids.bus_type == 3);
     struct {
         struct QueryDeviceIds info;
         U tail;
@@ -722,9 +722,9 @@ void Entry(void) {
     query.data = &wddm_caps;
     query.data_size = sizeof(wddm_caps);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(wddm_caps.graphics_preemption_granularity == 0);
-    CHECK(wddm_caps.compute_preemption_granularity == 0);
-    CHECK(wddm_caps.value == 0);
+    CHECK(wddm_caps.graphics_preemption_granularity == 500u);
+    CHECK(wddm_caps.compute_preemption_granularity == 500u);
+    CHECK(wddm_caps.value == 0x34u);
     struct {
         struct Wddm12Caps info;
         U tail;
@@ -732,18 +732,18 @@ void Entry(void) {
     query.data = &wddm_caps_buffer;
     query.data_size = sizeof(wddm_caps_buffer.info);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(wddm_caps_buffer.info.graphics_preemption_granularity == 0);
-    CHECK(wddm_caps_buffer.info.compute_preemption_granularity == 0);
-    CHECK(wddm_caps_buffer.info.value == 0);
+    CHECK(wddm_caps_buffer.info.graphics_preemption_granularity == 500u);
+    CHECK(wddm_caps_buffer.info.compute_preemption_granularity == 500u);
+    CHECK(wddm_caps_buffer.info.value == 0x34u);
     CHECK(wddm_caps_buffer.tail == 0xdeadbeefu);
     wddm_caps_buffer.info.graphics_preemption_granularity = UINT32_MAX;
     wddm_caps_buffer.info.compute_preemption_granularity = UINT32_MAX;
     wddm_caps_buffer.info.value = UINT32_MAX;
     query.data_size = sizeof(wddm_caps_buffer);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(wddm_caps_buffer.info.graphics_preemption_granularity == 0);
-    CHECK(wddm_caps_buffer.info.compute_preemption_granularity == 0);
-    CHECK(wddm_caps_buffer.info.value == 0);
+    CHECK(wddm_caps_buffer.info.graphics_preemption_granularity == 500u);
+    CHECK(wddm_caps_buffer.info.compute_preemption_granularity == 500u);
+    CHECK(wddm_caps_buffer.info.value == 0x34u);
     CHECK(wddm_caps_buffer.tail == 0xdeadbeefu);
 
     struct UmdDriverVersion umd_version = {-1};
@@ -751,7 +751,7 @@ void Entry(void) {
     query.data = &umd_version;
     query.data_size = sizeof(umd_version);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(umd_version.driver_version == (int64_t)(UINT64_C(10) << 48));
+    CHECK(umd_version.driver_version == (int64_t)UINT64_C(0x000a000065f40001));
     struct {
         struct UmdDriverVersion info;
         uint64_t tail;
@@ -760,13 +760,13 @@ void Entry(void) {
     query.data_size = sizeof(umd_version_buffer.info);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
     CHECK(umd_version_buffer.info.driver_version ==
-        (int64_t)(UINT64_C(10) << 48));
+        (int64_t)UINT64_C(0x000a000065f40001));
     CHECK(umd_version_buffer.tail == UINT64_C(0xdeadbeefdeadbeef));
     umd_version_buffer.info.driver_version = -1;
     query.data_size = sizeof(umd_version_buffer);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
     CHECK(umd_version_buffer.info.driver_version ==
-        (int64_t)(UINT64_C(10) << 48));
+        (int64_t)UINT64_C(0x000a000065f40001));
     CHECK(umd_version_buffer.tail == UINT64_C(0xdeadbeefdeadbeef));
 
     U render_version = 0xdeadbeefu;
@@ -774,7 +774,7 @@ void Entry(void) {
     query.data = &render_version;
     query.data_size = sizeof(render_version);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(render_version == 3100u);
+    CHECK(render_version == 3200u);
     struct {
         U info;
         U tail;
@@ -782,12 +782,12 @@ void Entry(void) {
     query.data = &render_version_buffer;
     query.data_size = sizeof(render_version_buffer.info);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(render_version_buffer.info == 3100u);
+    CHECK(render_version_buffer.info == 3200u);
     CHECK(render_version_buffer.tail == 0xdeadbeefu);
     render_version_buffer.info = 0xdeadbeefu;
     query.data_size = sizeof(render_version_buffer);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(render_version_buffer.info == 3100u);
+    CHECK(render_version_buffer.info == 3200u);
     CHECK(render_version_buffer.tail == 0xdeadbeefu);
 
     struct DriverVersion driver_version = {0xdeadbeefu};
@@ -795,7 +795,7 @@ void Entry(void) {
     query.data = &driver_version;
     query.data_size = sizeof(driver_version);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(driver_version.version == 3100u);
+    CHECK(driver_version.version == 3200u);
     struct {
         struct DriverVersion info;
         U tail;
@@ -803,12 +803,12 @@ void Entry(void) {
     query.data = &driver_version_buffer;
     query.data_size = sizeof(driver_version_buffer.info);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(driver_version_buffer.info.version == 3100u);
+    CHECK(driver_version_buffer.info.version == 3200u);
     CHECK(driver_version_buffer.tail == 0xdeadbeefu);
     driver_version_buffer.info.version = 0xdeadbeefu;
     query.data_size = sizeof(driver_version_buffer);
     CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
-    CHECK(driver_version_buffer.info.version == 3100u);
+    CHECK(driver_version_buffer.info.version == 3200u);
     CHECK(driver_version_buffer.tail == 0xdeadbeefu);
 
     struct AdapterUniqueGuid unique_guid;
