@@ -84,6 +84,24 @@ struct D3dkmtDriverDescription {
     uint16_t text[4096];
 };
 
+struct D3dkmtWddm12Caps {
+    uint32_t graphics_preemption_granularity;
+    uint32_t compute_preemption_granularity;
+    uint32_t value;
+};
+
+struct D3dkmtUmdDriverVersion {
+    int64_t driver_version;
+};
+
+struct D3dkmtDriverVersionRender {
+    uint32_t version;
+};
+
+struct D3dkmtAdapterUniqueGuid {
+    uint16_t text[40];
+};
+
 static_assert(sizeof(D3dkmtLuid) == 8);
 static_assert(sizeof(D3dkmtAdapterInfo) == 20);
 static_assert(sizeof(D3dkmtEnumAdapters2) == 16);
@@ -121,12 +139,27 @@ static_assert(offsetof(D3dkmtQueryDeviceIds, device_ids) == 4);
 static_assert(sizeof(D3dkmtUmdFilenameInfo) == 524);
 static_assert(offsetof(D3dkmtUmdFilenameInfo, filename) == 4);
 static_assert(sizeof(D3dkmtDriverDescription) == 8192);
+static_assert(sizeof(D3dkmtWddm12Caps) == 12);
+static_assert(alignof(D3dkmtWddm12Caps) == 4);
+static_assert(offsetof(D3dkmtWddm12Caps, graphics_preemption_granularity) == 0);
+static_assert(offsetof(D3dkmtWddm12Caps, compute_preemption_granularity) == 4);
+static_assert(offsetof(D3dkmtWddm12Caps, value) == 8);
+static_assert(sizeof(D3dkmtUmdDriverVersion) == 8);
+static_assert(alignof(D3dkmtUmdDriverVersion) == 8);
+static_assert(offsetof(D3dkmtUmdDriverVersion, driver_version) == 0);
+static_assert(sizeof(D3dkmtDriverVersionRender) == 4);
+static_assert(alignof(D3dkmtDriverVersionRender) == 4);
+static_assert(offsetof(D3dkmtDriverVersionRender, version) == 0);
+static_assert(sizeof(D3dkmtAdapterUniqueGuid) == 80);
+static_assert(alignof(D3dkmtAdapterUniqueGuid) == 2);
+static_assert(offsetof(D3dkmtAdapterUniqueGuid, text) == 0);
 
 constexpr uint32_t kWarpAdapter = 0x1001u;
 constexpr D3dkmtLuid kWarpLuid{0x57415250u, 1};
 constexpr uint64_t kEnumAdapterFilters = 0xf;
 constexpr uint32_t kQueryUmdDriverName = 1;
 constexpr uint32_t kQuerySegmentSize = 3;
+constexpr uint32_t kQueryDriverVersion = 13;
 constexpr uint32_t kQueryAdapterType = 15;
 constexpr uint32_t kQueryWddm12Caps = 17;
 constexpr uint32_t kQueryUmdDriverVersion = 18;
@@ -139,9 +172,7 @@ constexpr uint32_t kQueryNodePerfData = 61;
 constexpr uint32_t kQueryAdapterPerfData = 62;
 constexpr uint32_t kQueryDriverDescription = 65;
 constexpr uint32_t kQueryDriverDescriptionRender = 66;
-constexpr uint32_t kUmdDx10 = 1;
 constexpr uint32_t kUmdDx12 = 3;
-constexpr uint32_t kUmdVersionCount = 6;
 
 D3dkmtAdapterInfo warp_adapter_info() {
     return {kWarpAdapter, kWarpLuid, 0, 0};
@@ -205,6 +236,9 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     case kQuerySegmentSize:
         required = sizeof(D3dkmtSegmentSizeInfo);
         break;
+    case kQueryDriverVersion:
+        required = sizeof(D3dkmtDriverVersionRender);
+        break;
     case kQueryAdapterType:
         required = sizeof(D3dkmtAdapterType);
         break;
@@ -219,19 +253,19 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         required = sizeof(D3dkmtDriverDescription);
         break;
     case kQueryWddm12Caps:
-        unsupported = "WDDM 1.2 system capabilities require KMD initialization";
+        required = sizeof(D3dkmtWddm12Caps);
         break;
     case kQueryUmdDriverVersion:
-        unsupported = "UMD driver version unavailable";
+        required = sizeof(D3dkmtUmdDriverVersion);
+        break;
+    case kQueryDriverVersionRender:
+        required = sizeof(D3dkmtDriverVersionRender);
+        break;
+    case kQueryAdapterUniqueGuid:
+        required = sizeof(D3dkmtAdapterUniqueGuid);
         break;
     case kQueryRegistry:
         unsupported = "driver installation keys, driver-store and KMD image paths unavailable";
-        break;
-    case kQueryDriverVersionRender:
-        unsupported = "render KMD WDDM level unavailable";
-        break;
-    case kQueryAdapterUniqueGuid:
-        unsupported = "persistent adapter GUID identity unavailable";
         break;
     case kQueryNodePerfData:
         unsupported = "per-node GPU frequency, voltage and transition telemetry unavailable";
@@ -257,10 +291,11 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     if (request.type == kQueryUmdDriverName) {
         D3dkmtUmdFilenameInfo info{};
         std::memcpy(&info.version, request.data, sizeof(info.version));
-        if (info.version >= kUmdVersionCount)
+        if (info.version > kUmdDx12) {
+            std::fprintf(stderr, "[DXGK] UMD driver name version=%u invalid\n",
+                info.version);
             return STATUS_INVALID_PARAMETER;
-        if (info.version < kUmdDx10 || info.version > kUmdDx12)
-            return STATUS_NOT_SUPPORTED;
+        }
         write_utf16(info.filename, 260, "C:\\Windows\\System32\\d3d10warp.dll");
         std::memcpy(request.data, &info, sizeof(info));
     } else if (request.type == kQuerySegmentSize) {
@@ -281,6 +316,21 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
             return STATUS_INVALID_PARAMETER;
         info.device_ids = {0x1414, 0x008c, 0, 0, 0, 0};
         std::memcpy(request.data, &info, sizeof(info));
+    } else if (request.type == kQueryWddm12Caps) {
+        const D3dkmtWddm12Caps caps{};
+        std::memcpy(request.data, &caps, sizeof(caps));
+    } else if (request.type == kQueryUmdDriverVersion) {
+        const D3dkmtUmdDriverVersion version{
+            static_cast<int64_t>(UINT64_C(10) << 48)};
+        std::memcpy(request.data, &version, sizeof(version));
+    } else if (request.type == kQueryDriverVersion ||
+        request.type == kQueryDriverVersionRender) {
+        const D3dkmtDriverVersionRender version{3100};
+        std::memcpy(request.data, &version, sizeof(version));
+    } else if (request.type == kQueryAdapterUniqueGuid) {
+        D3dkmtAdapterUniqueGuid guid{};
+        write_utf16(guid.text, 40, "{57415250-0001-0000-0000-000000000000}");
+        std::memcpy(request.data, &guid, sizeof(guid));
     } else {
         D3dkmtDriverDescription description{};
         write_utf16(description.text, 4096, "Microsoft Basic Render Driver");
@@ -356,7 +406,13 @@ NTSTATUS sys_NtGdiDdDDIQueryAdapterInfo(TrapFrame &tf) {
         return STATUS_ACCESS_VIOLATION;
     D3dkmtQueryAdapterInfo request{};
     std::memcpy(&request, user_request, sizeof(request));
-    return query_adapter_info(request);
+    NTSTATUS status = query_adapter_info(request);
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DXGK] QueryAdapterInfo adapter=0x%x type=%u size=%u status=0x%08x\n",
+            request.adapter, request.type, request.data_size,
+            static_cast<uint32_t>(status));
+    return status;
 }
 }
 
