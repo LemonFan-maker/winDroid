@@ -4903,6 +4903,40 @@ NTSTATUS sys_NtUserDisplayConfigGetDeviceInfo(TrapFrame& tf) {
         std::memset(pkt + 20, 0, 12);
         return STATUS_SUCCESS;
     }
+    if (type == -14 && size >= 40u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (type == -21 && size >= 2056u) {
+        std::memset(pkt + 20, 0, 2036u);
+        auto write_block = [&](size_t off) {
+            uint32_t bus_type = 3u, vendor = 0x1414u, device = 0x008cu, wddm = 0x0c80u;
+            std::memcpy(pkt + off + 0x00, &bus_type, 4);
+            std::memcpy(pkt + off + 0x04, &vendor, 4);
+            std::memcpy(pkt + off + 0x08, &device, 4);
+            std::memcpy(pkt + off + 0x18, &wddm, 4);
+            utf8_to_utf16_buf("Microsoft Basic Render Driver",
+                reinterpret_cast<uint16_t*>(pkt + off + 0x1c), 128);
+            utf8_to_utf16_buf("\\\\?\\ROOT#BasicRender#0000#{1024e4c9-47c9-48d3-b4a8-f9df78523b53}",
+                reinterpret_cast<uint16_t*>(pkt + off + 0x11c), 264);
+        };
+        write_block(0x14);
+        write_block(0x340);
+        return STATUS_SUCCESS;
+    }
+    if (type == -34 && size >= 776u) {
+        std::memset(pkt + 20, 0, 756u);
+        uint32_t one = 1u, two = 2u, four = 4u;
+        std::memcpy(pkt + 0x18, &four, 4);
+        std::memcpy(pkt + 0x1c, &one, 4);
+        std::memcpy(pkt + 0x20, &four, 4);
+        std::memcpy(pkt + 0x24, &one, 4);
+        std::memcpy(pkt + 0x30, &one, 4);
+        std::memcpy(pkt + 0x34, &two, 4);
+        std::memcpy(pkt + 0x194, &one, 4);
+        std::memcpy(pkt + 0x198, &two, 4);
+        std::memcpy(pkt + 0x2f8, &one, 4);
+        return STATUS_SUCCESS;
+    }
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [DisplayConfig] unsupported type=%d size=%u\n", type, size);
     }
