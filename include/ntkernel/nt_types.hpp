@@ -221,7 +221,8 @@ struct PEB {
     PVOID UnicodeCaseTableData;
     ULONG NumberOfProcessors;
     ULONG NtGlobalFlag;
-    uint8_t Reserved[0x118 - 0xC0];
+    int64_t CriticalSectionTimeout;
+    uint8_t Reserved[0x118 - 0xC8];
     ULONG OSMajorVersion;
     ULONG OSMinorVersion;
     USHORT OSBuildNumber;
@@ -242,6 +243,7 @@ static_assert(offsetof(PEB, ProcessParameters) == 0x20);
 static_assert(offsetof(PEB, ApiSetMap) == 0x68);
 static_assert(offsetof(PEB, AnsiCodePageData) == 0xA0);
 static_assert(offsetof(PEB, NumberOfProcessors) == 0xB8);
+static_assert(offsetof(PEB, CriticalSectionTimeout) == 0xC0);
 static_assert(offsetof(PEB, OSMajorVersion) == 0x118);
 static_assert(offsetof(PEB, ActivationContextData) == 0x2F8);
 

@@ -30,6 +30,7 @@ static int equal(String s, const wchar_t* expected, size_t count) {
 }
 
 uint64_t Entry(const uint8_t* peb) {
+    if (*(const int64_t*)(peb + 0xC0) != -25920000000000LL) return 17;
     const Params* p = *(const Params* const*)(peb + 0x20);
     if (!p || !p->command.ptr || p->command.length < 2) return 10;
     String s = p->command;

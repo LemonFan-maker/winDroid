@@ -564,6 +564,15 @@ NTSTATUS sys_NtWaitForAlertByThreadId(TrapFrame& tf) {
         return STATUS_TIMEOUT;
     }
 
+    if (!timeout_ptr) {
+        for (;;) {
+            ::syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, 0u, nullptr, nullptr, 0);
+            if (__atomic_exchange_n(word, 0u, __ATOMIC_SEQ_CST) != 0u) {
+                return kStatusAlerted;
+            }
+        }
+    }
+
     auto budget = compute_wait_budget(timeout_ptr, true);
     auto deadline = std::chrono::steady_clock::now() +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget);

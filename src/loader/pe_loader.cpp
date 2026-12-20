@@ -659,6 +659,7 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
     ctx.peb->ImageSubsystem = ctx.main_image.subsystem;
     long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
     ctx.peb->NumberOfProcessors = static_cast<ULONG>(nprocs > 0 ? nprocs : 1);
+    ctx.peb->CriticalSectionTimeout = -25920000000000LL; // 30 days in 100ns units
 
     if (!sandbox_root.empty()) {
         std::string apiset_candidates[] = {
