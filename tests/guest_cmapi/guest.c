@@ -51,10 +51,11 @@ __declspec(dllimport) __declspec(noreturn) void ExitProcess(U);
 
 #define check(expr) do { if (!(expr)) ExitProcess(__LINE__); } while (0)
 
+static W ids[65536];
+#ifndef CMAPI_ENUM_ONLY
 static const W path[] = L"\\Device\\DeviceApi\\CMApi";
 static const W notify_path[] = L"\\Device\\DeviceApi\\CMNotify";
 static const W sibling[] = L"\\Device\\DeviceApi\\NoSuchDevice";
-static W ids[65536];
 static U output[32778];
 static const U code = 0x470803;
 static const U denied = 0xc0000022;
@@ -63,6 +64,7 @@ static const U bad_request = 0xc0000010;
 static const U bad_pointer = 0xc0000005;
 static const U unsupported = 0xc00000bb;
 static const U read = 0x80000000;
+#endif
 
 void Entry(void) {
     U n = 0;
@@ -75,6 +77,7 @@ void Entry(void) {
     U present = 0;
     check(CM_Get_Device_ID_List_SizeW(&present, 0, 0x100) != 0);
 
+#ifndef CMAPI_ENUM_ONLY
     Name name = {sizeof(path)-2, sizeof(path), path};
     Attributes oa = {sizeof(oa), 0, &name, 0, 0, 0};
     H file = 0, other = 0, kept = 0, event = 0;
@@ -178,6 +181,7 @@ void Entry(void) {
     check(output[2] == n*2 && !output[3] && payload[n] == 91);
     for (U i = 0; i < n; ++i) check(payload[i] == ids[i]);
     check(NtClose(kept) == 0 && NtClose(other) == 0 && NtClose(event) == 0);
+#endif
     U wrote;
     check(WriteFile(GetStdHandle((U)-11), ids, 2*n, &wrote, 0) && wrote == 2*n);
     ExitProcess(0);

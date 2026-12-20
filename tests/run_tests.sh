@@ -121,6 +121,9 @@ echo ""
 if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; then
   echo "[test] Running ARM64 service syscall svc regression"
   bash "${ROOT_DIR}/tests/guest_service_syscalls/run.sh" "${NTKERNEL}" "${WIN11_ROOT}"
+  if [[ -f "${WIN11_ROOT}/Windows/System32/cfgmgr32.dll" && -f "${WIN11_ROOT}/Windows/System32/ucrtbase.dll" ]]; then
+    bash "${ROOT_DIR}/tests/guest_cmapi/run.sh" --enum "${WIN11_ROOT}" "${NTKERNEL}"
+  fi
 else
   echo "[SKIP] service syscall suite needs an extracted Windows ntdll.dll"
 fi

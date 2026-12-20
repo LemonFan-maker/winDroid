@@ -675,7 +675,7 @@ bool RegistryManager::persisted_device_ids(std::u16string& ids) const {
     auto valid = [](const std::string& part) {
         return !part.empty() && part.size() < 200 &&
             std::all_of(part.begin(), part.end(), [](unsigned char c) {
-                return c > ' ' && c < 0x7f && c != ',' && c != '?' && c != '\\' && c != '/';
+                return c > ' ' && c < 0x7f && c != ',' && c != '\\' && c != '/';
             });
     };
     std::vector<std::string> buses;
@@ -693,9 +693,10 @@ bool RegistryManager::persisted_device_ids(std::u16string& ids) const {
                 !hive.list_subkeys(device_key, instances)) return false;
             for (const auto& instance : instances) {
                 uint32_t instance_key;
-                if (!valid(instance) || !hive.find_key(device_key, instance, instance_key) ||
-                    !hive.query_value(instance_key, "HardwareID", value) || value.type != 7 ||
-                    value.data.size() < 6 || value.data.size() % 2 || !rd16(value.data.data()) ||
+                if (!valid(instance) || !hive.find_key(device_key, instance, instance_key)) return false;
+                if (!hive.query_value(instance_key, "HardwareID", value)) continue;
+                if (value.type != 7 || value.data.size() < 6 || value.data.size() % 2 ||
+                    !rd16(value.data.data()) ||
                     rd32(value.data.data() + value.data.size() - 4) != 0) return false;
                 const auto id = bus + "\\" + device + "\\" + instance;
                 if (id.size() >= 200 || ids.size() + id.size() + 2 > 1024 * 1024) return false;
