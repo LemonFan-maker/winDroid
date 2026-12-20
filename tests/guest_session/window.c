@@ -61,6 +61,10 @@ DEFINE_NT_SYSCALL(NtUserGetMessagePos_raw, 0x144C)
 static unsigned nc_calcs;
 static int32_t creation_top;
 #endif
+#ifdef REMOTE_PROC
+DEFINE_NT_SYSCALL(NtQueryInformationProcess_raw, 0x0019)
+DEFINE_NT_SYSCALL(NtOpenProcess_raw, 0x0026)
+#endif
 DEFINE_NT_SYSCALL(NtUserCreateWindowEx_raw, 0x110A)
 DEFINE_NT_SYSCALL(NtUserShowWindow_raw, 0x110E)
 DEFINE_NT_SYSCALL(NtUserGetForegroundWindow_raw, 0x1108)
@@ -422,6 +426,49 @@ void GuiTestEntry(void* peb_arg) {
     NtUserWaitMessage_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     if (NtUserGetForegroundWindow_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
         fail_test(output, "Hidden surface retained focus", 20);
+#endif
+#ifdef REMOTE_PROC
+    while (NtUserGetMessage_raw((uint64_t)msg, 0, 0x0111, 0x0111, 0, 0, 0, 0, 0, 0, 0, 0)) {
+        if ((msg[2] & 0xF0000000u) != 0x20000000u) continue;
+        uint64_t target_pid = msg[2] & 0x0FFFFFFFu;
+        uint64_t oa[6] = {48, 0, 0, 0, 0, 0};
+        uint64_t cid[2] = {target_pid, 0};
+        HANDLE hp = 0;
+        if (NtOpenProcess_raw((uint64_t)&hp, 0x400, (uint64_t)oa, (uint64_t)cid,
+            0, 0, 0, 0, 0, 0, 0, 0) != 0 || !hp)
+            fail_test(output, "NtOpenProcess remote peer failed", 50);
+        static uint8_t info[1024];
+        ULONG need = 0;
+        uint32_t classes[3] = {27, 43, 60};
+        const uint16_t* suffix = L"visible.exe";
+        for (int c = 0; c < 3; ++c) {
+            need = 0;
+            if (NtQueryInformationProcess_raw(hp, classes[c], (uint64_t)info, sizeof(info),
+                (uint64_t)&need, 0, 0, 0, 0, 0, 0, 0) != 0)
+                fail_test(output, "Remote NtQueryInformationProcess failed", 51 + c);
+            uint16_t len = 0;
+            uint64_t buf_va = 0;
+            len = (uint16_t)(info[0] | (info[1] << 8));
+            buf_va = *(uint64_t*)(info + 8);
+            const uint16_t* str = (const uint16_t*)buf_va;
+            int n = len / 2;
+            if (n < 11) fail_test(output, "Remote process string too short", 54 + c);
+            for (int i = 0; i < 11; ++i) {
+                if (str[n - 11 + i] != suffix[i])
+                    fail_test(output, "Remote process string suffix mismatch", 57 + c);
+            }
+            if (classes[c] == 27) {
+                const uint16_t* prefix = L"\\Device\\HarddiskVolume1\\";
+                for (int i = 0; i < 24; ++i) {
+                    if (str[i] != prefix[i])
+                        fail_test(output, "Remote ProcessImageFileName prefix mismatch", 60);
+                }
+            }
+        }
+        NtClose_raw(hp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        NtTerminateProcess_raw((uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        for (;;) {}
+    }
 #endif
     while (NtUserGetMessage_raw((uint64_t)msg, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) {
 #ifdef NATIVE_INPUT

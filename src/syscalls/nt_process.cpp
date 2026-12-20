@@ -1,4 +1,5 @@
 #include "ntkernel/object.hpp"
+#include "ntkernel/session.hpp"
 #include "ntkernel/shell_flow_trace.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/token.hpp"
@@ -1347,11 +1348,21 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
         if (!is_self) {
             proc_obj = ObjectManager::instance().get(proc_h);
             if (!proc_obj || proc_obj->type != NtObjectType::Process) return STATUS_INVALID_HANDLE;
-            if (proc_obj->name == "\\Process\\Self" || proc_obj->child_pid == getpid()) is_self = true;
+            if (proc_obj->name == "\\Process\\Self" || proc_obj->child_pid == getpid() ||
+                proc_obj->sender_pid == static_cast<uint64_t>(getpid())) is_self = true;
         }
+        const uint64_t remote_pid = !is_self && proc_obj
+            ? (proc_obj->sender_pid ? proc_obj->sender_pid
+                : (proc_obj->child_pid > 0 ? static_cast<uint64_t>(proc_obj->child_pid) : 0))
+            : 0;
         if (info_class == 60) {
             if (!is_self) {
                 text = proc_obj->child_cmdline;
+                if (text.empty() && remote_pid > 0 && remote_pid <= UINT32_MAX &&
+                    SessionClient::instance().is_connected()) {
+                    SessionClient::instance().remote_query_process_string(
+                        static_cast<uint32_t>(remote_pid), info_class, text);
+                }
             } else {
                 auto* teb = reinterpret_cast<const TEB*>(tf.x[18]);
                 if (teb && teb->ProcessEnvironmentBlock) {
@@ -1365,6 +1376,16 @@ NTSTATUS sys_NtQueryInformationProcess(TrapFrame& tf) {
         } else {
             if (!is_self) {
                 text = proc_obj->name;
+                if ((text.empty() || text.rfind("\\Process\\", 0) == 0) &&
+                    remote_pid > 0 && remote_pid <= UINT32_MAX &&
+                    SessionClient::instance().is_connected()) {
+                    std::string remote_text;
+                    if (SessionClient::instance().remote_query_process_string(
+                        static_cast<uint32_t>(remote_pid), info_class, remote_text) == STATUS_SUCCESS &&
+                        !remote_text.empty()) {
+                        text = std::move(remote_text);
+                    }
+                }
                 if (text.rfind("\\??\\", 0) == 0) text = text.substr(4);
             } else {
                 auto* teb = reinterpret_cast<const TEB*>(tf.x[18]);

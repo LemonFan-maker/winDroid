@@ -229,6 +229,8 @@ public:
         ULONG granted_access, HANDLE& out_handle);
     NTSTATUS remote_query_token(uint32_t target_pid, uint32_t target_tid,
         std::vector<uint8_t>& out_blob);
+    NTSTATUS remote_query_process_string(uint32_t target_pid, uint32_t info_class,
+        std::string& out_text);
     NTSTATUS remote_dup_from(uint32_t src_pid, HANDLE src_handle, ULONG desired_access,
         ULONG options, std::shared_ptr<NtObject>& out_obj, ULONG& out_access);
     NTSTATUS remote_dup_to(uint32_t dst_pid, const std::shared_ptr<NtObject>& obj,

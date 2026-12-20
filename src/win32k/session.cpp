@@ -51,6 +51,7 @@ enum : uint64_t {
     kVmQueryToken = 7,
     kVmDupFrom = 8,
     kVmDupTo = 9,
+    kVmQueryProcessString = 10,
 };
 
 struct SessionDupMeta {
@@ -497,6 +498,32 @@ void SessionClient::run_alpc_io(std::stop_token stop) {
                         std::memcpy(out_pay.data() + sizeof(uint64_t), blob.data(), blob.size());
                     }
                     st = STATUS_SUCCESS;
+                } else if (hdr.p0 == kVmQueryProcessString) {
+                    std::string text;
+                    const uint64_t peb_va = kernel_launch_config().peb_addr;
+                    if (peb_va && readable_user_buffer(reinterpret_cast<const void*>(peb_va), sizeof(PEB))) {
+                        const auto* peb = reinterpret_cast<const PEB*>(peb_va);
+                        const auto* pp = reinterpret_cast<const RTL_USER_PROCESS_PARAMETERS*>(peb->ProcessParameters);
+                        if (pp && readable_user_buffer(pp, sizeof(*pp))) {
+                            const UNICODE_STRING* us = nullptr;
+                            if (req.arg1 == 60) us = &pp->CommandLine;
+                            else if (req.arg1 == 27 || req.arg1 == 43) us = &pp->ImagePathName;
+                            if (us && us->Buffer && us->Length > 0 &&
+                                readable_user_buffer(reinterpret_cast<const void*>(us->Buffer), us->Length)) {
+                                text = NtVfs::utf16_to_utf8(*us);
+                            }
+                        }
+                    }
+                    if (text.size() > kMaxPayload - sizeof(uint64_t)) {
+                        st = STATUS_INFO_LENGTH_MISMATCH;
+                    } else {
+                        out_size = text.size();
+                        out_pay.resize(sizeof(uint64_t) + text.size());
+                        if (!text.empty()) {
+                            std::memcpy(out_pay.data() + sizeof(uint64_t), text.data(), text.size());
+                        }
+                        st = STATUS_SUCCESS;
+                    }
                 } else if (hdr.p0 == kVmDupFrom) {
                     HANDLE src_h = static_cast<HANDLE>(req.addr);
                     ULONG src_granted = 0;
@@ -857,6 +884,27 @@ NTSTATUS SessionClient::remote_query_token(uint32_t target_pid, uint32_t target_
         if (blen <= rpay.size() - sizeof(uint64_t)) {
             out_blob.assign(rpay.begin() + sizeof(uint64_t),
                 rpay.begin() + sizeof(uint64_t) + static_cast<size_t>(blen));
+        }
+    }
+    return st;
+}
+
+NTSTATUS SessionClient::remote_query_process_string(uint32_t target_pid, uint32_t info_class,
+    std::string& out_text) {
+    out_text.clear();
+    SessionVmReq req{0, 0, info_class, 0};
+    SessionMsgHdr reply{};
+    std::vector<uint8_t> rpay;
+    if (!rpc(SessionOp::VmOp, target_pid, kVmQueryProcessString, &req, sizeof(req), -1,
+        reply, rpay, nullptr, nullptr, ReplyMode::Deferred))
+        return STATUS_PROCESS_IS_TERMINATING;
+    auto st = static_cast<NTSTATUS>(static_cast<uint32_t>(reply.p0));
+    if (st == STATUS_SUCCESS && rpay.size() >= sizeof(uint64_t)) {
+        uint64_t slen = 0;
+        std::memcpy(&slen, rpay.data(), sizeof(slen));
+        if (slen <= rpay.size() - sizeof(uint64_t)) {
+            out_text.assign(reinterpret_cast<const char*>(rpay.data() + sizeof(uint64_t)),
+                static_cast<size_t>(slen));
         }
     }
     return st;

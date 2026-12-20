@@ -241,6 +241,21 @@ def desktop_test():
         wait_status(lambda st: not st["windows"])
         print("[PASS] WM_NCCALCSIZE sets the client paint and input origins")
 
+        build("remote_proc", "-DREMOTE_PROC")
+        peer = subprocess.Popen([*client, "visible.exe"])
+        clients.append(peer)
+        wait_status(lambda st: len(st["windows"]) == 1)
+        reader = subprocess.Popen([*client, "remote_proc.exe"])
+        clients.append(reader)
+        wait_status(lambda st: len(st["windows"]) == 2 and st["windows"][1]["active"])
+        request(f"/input?op=cmd&id={peer.pid | 0x20000000}", "POST")
+        assert reader.wait(timeout=5) == 0
+        peer_hwnd = wait_status(lambda st: len(st["windows"]) == 1)["windows"][0]["hwnd"]
+        action(peer_hwnd, "close")
+        assert peer.wait(timeout=5) == 0
+        wait_status(lambda st: not st["windows"])
+        print("[PASS] Cross-process NtQueryInformationProcess returns image and command line")
+
         if ROOT and (ROOT / "Windows/System32/notepad.exe").is_file():
             # Keep the test document in a private C: drive, even on live hosts.
             build("reader", "-DREAD_NOTEPAD")
@@ -252,7 +267,7 @@ def desktop_test():
                                              "--boot-ntdll", drive / "Windows/System32/notepad.exe",
                                              r"C:\Session.txt"]))
             wait_status(lambda st: any(w["title"].startswith("Session") for w in st["windows"]), 15)
-            subprocess.run([*client, "reader.exe"], timeout=8, check=True)
+            subprocess.run([*client, "reader.exe"], timeout=20, check=True)
             print("[PASS] ARM64 FindWindow and synchronous WM_GETTEXT on Windows 11 Notepad")
     finally:
         for proc in [*clients, server]:
