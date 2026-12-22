@@ -62,6 +62,8 @@ bool is_se_rm_port(const std::string& name) {
     return name.size() == sizeof(port) - 1 && !strcasecmp(name.c_str(), port);
 }
 
+bool alpc_buffer(const void* ptr, size_t size, bool write = false);
+
 NTSTATUS connect_port_common(TrapFrame& tf, bool is_secure) {
     auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
     auto* name_ustr = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 1));
@@ -71,33 +73,59 @@ NTSTATUS connect_port_common(TrapFrame& tf, bool is_secure) {
     auto* conn_len = reinterpret_cast<ULONG*>(arg_at(tf, is_secure ? 8 : 7));
 
     if (!handle_out) return STATUS_INVALID_PARAMETER;
-    std::string port_name = name_ustr ? NtVfs::utf16_to_utf8(*name_ustr) : "";
+    if (!alpc_buffer(handle_out, sizeof(*handle_out), true)) return STATUS_ACCESS_VIOLATION;
+    std::string port_name;
+    if (name_ustr) {
+        if (!alpc_buffer(name_ustr, sizeof(*name_ustr))) return STATUS_ACCESS_VIOLATION;
+        UNICODE_STRING us{};
+        std::memcpy(&us, name_ustr, sizeof(us));
+        if (us.Length && !alpc_buffer(reinterpret_cast<const void*>(us.Buffer), us.Length))
+            return STATUS_ACCESS_VIOLATION;
+        port_name = NtVfs::utf16_to_utf8(us);
+    }
+    PORT_VIEW view{};
+    if (client_view) {
+        if (!alpc_buffer(client_view, sizeof(*client_view), true)) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(&view, client_view, sizeof(view));
+    }
+    if (max_msg_len && !alpc_buffer(max_msg_len, sizeof(*max_msg_len), true))
+        return STATUS_ACCESS_VIOLATION;
+    ULONG conn_len_val = 0;
+    if (conn_len) {
+        if (!alpc_buffer(conn_len, sizeof(*conn_len))) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(&conn_len_val, conn_len, sizeof(conn_len_val));
+    }
+    const bool fill_conn = conn_info && conn_len && conn_len_val >= 0x30 &&
+        port_name.find("ApiPort") != std::string::npos;
+    if (fill_conn && !alpc_buffer(conn_info, conn_len_val, true))
+        return STATUS_ACCESS_VIOLATION;
 
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [ConnectPort] name='%s' conn_len=%u\n",
-            port_name.c_str(), conn_len ? *conn_len : 0u);
+            port_name.c_str(), conn_len_val);
     }
 
     if (is_rpc_port(port_name) || is_theme_port(port_name) || is_fontcache_port(port_name))
         return STATUS_OBJECT_NAME_NOT_FOUND;
 
-    if (client_view && client_view->SectionHandle != 0) {
-        auto sec = ObjectManager::instance().get(client_view->SectionHandle);
+    if (client_view && view.SectionHandle != 0) {
+        auto sec = ObjectManager::instance().get(view.SectionHandle);
         if (sec && sec->fd >= 0) {
-            size_t sz = client_view->ViewSize ? client_view->ViewSize : 65536;
-            void* mapped = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED,
-                sec->fd, static_cast<off_t>(client_view->SectionOffset));
+            size_t sz = view.ViewSize ? view.ViewSize : 65536;
+            void* mapped = host_mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED,
+                sec->fd, static_cast<off_t>(view.SectionOffset));
             if (mapped != MAP_FAILED) {
-                client_view->ViewBase = reinterpret_cast<PVOID>(mapped);
-                client_view->ViewRemoteBase = client_view->ViewBase;
-                client_view->ViewSize = sz;
+                view.ViewBase = reinterpret_cast<PVOID>(mapped);
+                view.ViewRemoteBase = view.ViewBase;
+                view.ViewSize = sz;
+                std::memcpy(client_view, &view, sizeof(view));
             }
         }
     }
 
     if (max_msg_len) *max_msg_len = 0x1000;
 
-    if (conn_info && conn_len && *conn_len >= 0x30 && port_name.find("ApiPort") != std::string::npos) {
+    if (fill_conn) {
         constexpr uint64_t kSrvBase = 0x7F000000ULL;
         uint64_t shared_base = kSrvBase;
         uint64_t static_data = kSrvBase + 0x0000ULL;
@@ -124,7 +152,7 @@ NTSTATUS sys_NtSecureConnectPort(TrapFrame& tf) {
     return connect_port_common(tf, true);
 }
 
-bool alpc_buffer(const void* ptr, size_t size, bool write = false) {
+bool alpc_buffer(const void* ptr, size_t size, bool write) {
     constexpr uint64_t top = 0x00007FFFFFFF0000ULL;
     auto address = reinterpret_cast<uint64_t>(ptr);
     if (address < 0x10000 || address >= top || size > top - address) return false;
@@ -312,7 +340,7 @@ NTSTATUS alpc_delete_view_internal(uint64_t base) {
         map_sz = it->second.map_size;
         g_alpc_views.erase(it);
     }
-    if (map_sz) ::munmap(reinterpret_cast<void*>(base), map_sz);
+    if (map_sz) host_munmap(reinterpret_cast<void*>(base), map_sz);
     return STATUS_SUCCESS;
 }
 
@@ -1243,7 +1271,7 @@ NTSTATUS exchange_alpc(TrapFrame& tf, AlpcPort& port) {
         std::memcpy(&send_id, send + offsetof(alpc::PortMessage, id), sizeof(send_id));
     }
     const bool reply_only = send && !receive &&
-        (flags == reply_message || (send_id != 0 &&
+        (flags == reply_message || (flags != 0 && send_id != 0 &&
             (flags & ~(reply_message | release_message | signal_alertable | wake_policy2)) == 0));
     const bool reply_and_recv = send && receive && send_id != 0 &&
         (flags & ~(reply_message | release_message | signal_alertable | wake_policy2)) == 0;
@@ -1509,6 +1537,7 @@ NTSTATUS sys_NtAlpcDisconnectPort(TrapFrame& tf) {
 NTSTATUS sys_NtAlpcCreateResourceReserve(TrapFrame& tf) {
     auto* res_id = reinterpret_cast<uint64_t*>(arg_at(tf, 3));
     if (res_id) {
+        if (!alpc_buffer(res_id, sizeof(*res_id), true)) return STATUS_ACCESS_VIOLATION;
         static std::atomic<uint64_t> s_res_id{1};
         *res_id = s_res_id.fetch_add(1);
     }
@@ -1780,6 +1809,8 @@ NTSTATUS sys_NtAlpcQueryInformation(TrapFrame& tf) {
         std::fprintf(stderr, "[ALPC] unsupported query class=%u\n", cls);
         return STATUS_NOT_IMPLEMENTED;
     }
+    if (buf && len > 0 && !alpc_buffer(buf, len, true)) return STATUS_ACCESS_VIOLATION;
+    if (ret_len && !alpc_buffer(ret_len, sizeof(*ret_len), true)) return STATUS_ACCESS_VIOLATION;
     if (buf && len > 0) std::memset(buf, 0, len);
     if (ret_len) *ret_len = len;
     return STATUS_SUCCESS;
@@ -1791,9 +1822,12 @@ NTSTATUS sys_NtRequestWaitReplyPort(TrapFrame& tf) {
     const auto* req = reinterpret_cast<const uint8_t*>(arg_at(tf, 1));
     auto* rep = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
     if (req && rep) {
+        if (!alpc_buffer(req, 4)) return STATUS_ACCESS_VIOLATION;
         uint16_t total_len = 0;
         std::memcpy(&total_len, req + 2, 2);
         if (total_len > 0 && total_len <= 0x1000) {
+            if (!alpc_buffer(req, total_len) || !alpc_buffer(rep, total_len, true))
+                return STATUS_ACCESS_VIOLATION;
             std::memcpy(rep, req, total_len);
         }
     }
@@ -1816,19 +1850,35 @@ NTSTATUS alpc_send_wait_receive_port(TrapFrame& tf) {
     if (port) {
         if (is_rpc_port(port->name)) return STATUS_NOT_IMPLEMENTED;
         if (port->name == "\\SmApiPort" && send_msg) {
+            if (!alpc_buffer(send_msg, 4)) return STATUS_ACCESS_VIOLATION;
             uint16_t stlen = 0;
             std::memcpy(&stlen, send_msg + 2, 2);
-            if (SyscallTable::instance().trace_enabled()) {
-                const size_t n = stlen > 128 ? 128 : stlen;
-                std::fprintf(stderr, "    [SmApi] req total=0x%x:", stlen);
-                for (size_t i = 0; i < n; ++i) std::fprintf(stderr, " %02x", send_msg[i]);
-                std::fprintf(stderr, "\n");
-            }
-            if (stlen >= 0x34) {
-                uint32_t sm_api = 0;
-                uint32_t mu_session = 0;
+            uint32_t sm_api = 0;
+            uint32_t mu_session = 0;
+            const bool has_sm_hdr = stlen >= 0x34;
+            if (has_sm_hdr) {
+                if (!alpc_buffer(send_msg, 0x34) || !alpc_buffer(send_msg + 0x2C, 4, true))
+                    return STATUS_ACCESS_VIOLATION;
                 std::memcpy(&sm_api, send_msg + 0x28, 4);
                 std::memcpy(&mu_session, send_msg + 0x30, 4);
+            }
+            if (has_sm_hdr && sm_api == 5 && stlen >= 0x148) {
+                if (!alpc_buffer(send_msg, 0x148) || !alpc_buffer(send_msg + 0x138, 16, true))
+                    return STATUS_ACCESS_VIOLATION;
+            }
+            if (recv_msg && send_msg != recv_msg && stlen > 0 && stlen <= 0x1000) {
+                if (!alpc_buffer(send_msg, stlen) || !alpc_buffer(recv_msg, stlen, true))
+                    return STATUS_ACCESS_VIOLATION;
+            }
+            if (SyscallTable::instance().trace_enabled()) {
+                const size_t n = stlen > 128 ? 128 : stlen;
+                if (n && alpc_buffer(send_msg, n)) {
+                    std::fprintf(stderr, "    [SmApi] req total=0x%x:", stlen);
+                    for (size_t i = 0; i < n; ++i) std::fprintf(stderr, " %02x", send_msg[i]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            if (has_sm_hdr) {
                 uint32_t status = STATUS_SUCCESS;
                 std::memcpy(send_msg + 0x2C, &status, 4);
                 if (sm_api == 5 && stlen >= 0x148) { // SmStartCsrApi
@@ -1845,23 +1895,42 @@ NTSTATUS alpc_send_wait_receive_port(TrapFrame& tf) {
         if (port->name.find("CoreMessagingRegistrar") != std::string::npos) {
             auto* recv_len = reinterpret_cast<SIZE_T*>(arg_at(tf, 5));
             uint16_t req_method = 0;
+            uint16_t stlen = 0;
             if (send_msg) {
-                uint16_t stlen = 0;
+                if (!alpc_buffer(send_msg, 4)) return STATUS_ACCESS_VIOLATION;
                 std::memcpy(&stlen, send_msg + 2, 2);
-                if (stlen >= 0x58) std::memcpy(&req_method, send_msg + 0x56, 2);
-                if (SyscallTable::instance().trace_enabled()) {
-                    uint32_t sfl = 0, spl = 0;
-                    std::memcpy(&sfl, send_msg + 0x38, 4);
-                    std::memcpy(&spl, send_msg + 0x48, 4);
-                    std::fprintf(stderr, "    [CoreMsgReg] req tlen=0x%x flags=0x%x plen=0x%x method=%u\n",
-                        stlen, sfl, spl, req_method);
+                if (stlen >= 0x58) {
+                    if (!alpc_buffer(send_msg, 0x58)) return STATUS_ACCESS_VIOLATION;
+                    std::memcpy(&req_method, send_msg + 0x56, 2);
                 }
             }
-            if (recv_msg && (!recv_len || *recv_len >= 0x8C)) {
-                const bool is_m23 = (req_method == 23);
-                const bool is_m20 = (req_method == 20);
-                const uint16_t kPayload = is_m23 ? 0x3C : (is_m20 ? 0x2C : 0x38);
-                const uint16_t kTotal = static_cast<uint16_t>(0x50 + kPayload);
+            const bool is_m23 = (req_method == 23);
+            const bool is_m20 = (req_method == 20);
+            const uint16_t kPayload = is_m23 ? 0x3C : (is_m20 ? 0x2C : 0x38);
+            const uint16_t kTotal = static_cast<uint16_t>(0x50 + kPayload);
+            bool reply = false;
+            SIZE_T recv_cap = 0;
+            if (recv_msg) {
+                if (recv_len) {
+                    if (!alpc_buffer(recv_len, sizeof(*recv_len), true))
+                        return STATUS_ACCESS_VIOLATION;
+                    std::memcpy(&recv_cap, recv_len, sizeof(recv_cap));
+                    reply = recv_cap >= 0x8C;
+                } else {
+                    reply = true;
+                }
+                if (reply && !alpc_buffer(recv_msg, kTotal, true))
+                    return STATUS_ACCESS_VIOLATION;
+            }
+            if (SyscallTable::instance().trace_enabled() && send_msg &&
+                stlen >= 0x4C && alpc_buffer(send_msg, 0x4C)) {
+                uint32_t sfl = 0, spl = 0;
+                std::memcpy(&sfl, send_msg + 0x38, 4);
+                std::memcpy(&spl, send_msg + 0x48, 4);
+                std::fprintf(stderr, "    [CoreMsgReg] req tlen=0x%x flags=0x%x plen=0x%x method=%u\n",
+                    stlen, sfl, spl, req_method);
+            }
+            if (reply) {
                 const uint16_t kData = static_cast<uint16_t>(kTotal - 0x28);
                 std::memset(recv_msg, 0, kTotal);
                 uint16_t dlen = kData, tlen = kTotal, mtype = 3; // LPC_DATAGRAM
@@ -1928,21 +1997,35 @@ NTSTATUS alpc_send_wait_receive_port(TrapFrame& tf) {
     }
 
     if (send_msg) {
+        if (!alpc_buffer(send_msg, 4)) return STATUS_ACCESS_VIOLATION;
         uint16_t data_len = 0;
         uint16_t total_len = 0;
         std::memcpy(&data_len, send_msg + 0, 2);
         std::memcpy(&total_len, send_msg + 2, 2);
-
+        uint32_t api_num = 0;
+        uint32_t dll_idx = 0;
+        uint64_t conn_ptr = 0;
+        uint32_t conn_len = 0;
+        bool usersrv = false;
+        bool sxs = false;
         if (total_len >= 0x54) {
-            uint32_t api_num = 0;
-            uint32_t dll_idx = 0;
-            uint64_t conn_ptr = 0;
-            uint32_t conn_len = 0;
+            if (!alpc_buffer(send_msg, 0x54)) return STATUS_ACCESS_VIOLATION;
             std::memcpy(&api_num, send_msg + 0x30, 4);
             std::memcpy(&dll_idx, send_msg + 0x40, 4);
             std::memcpy(&conn_ptr, send_msg + 0x48, 8);
             std::memcpy(&conn_len, send_msg + 0x50, 4);
+            usersrv = dll_idx == 3 && conn_ptr > 0x10000 && conn_len >= 0x200 && conn_len <= 0x1000;
+            sxs = api_num == 0x1001Eu;
+            if (usersrv && !alpc_buffer(reinterpret_cast<const void*>(conn_ptr), conn_len, true))
+                return STATUS_ACCESS_VIOLATION;
+            if ((usersrv || sxs) && !alpc_buffer(send_msg + 0x34, 4, true))
+                return STATUS_ACCESS_VIOLATION;
+        }
+        const bool copy_msg = recv_msg && send_msg != recv_msg && total_len > 0 && total_len <= 0x1000;
+        if (copy_msg && (!alpc_buffer(send_msg, total_len) ||
+            !alpc_buffer(recv_msg, total_len, true))) return STATUS_ACCESS_VIOLATION;
 
+        if (total_len >= 0x54) {
             if (SyscallTable::instance().trace_enabled()) {
                 std::fprintf(stderr,
                     "    [ALPC] total=0x%x api=0x%x dll_idx=%u conn_ptr=0x%llx conn_len=0x%x\n",
@@ -1950,17 +2033,17 @@ NTSTATUS alpc_send_wait_receive_port(TrapFrame& tf) {
                     static_cast<unsigned long long>(conn_ptr), conn_len);
             }
 
-            if (dll_idx == 3 && conn_ptr > 0x10000 && conn_len >= 0x200 && conn_len <= 0x1000) { // usersrv
+            if (usersrv) {
                 Win32kState::instance().fill_user_connect_info(reinterpret_cast<void*>(conn_ptr), conn_len);
                 uint32_t zero = 0;
                 std::memcpy(send_msg + 0x34, &zero, 4);
-            } else if (api_num == 0x1001Eu) { // BaseSrvSxsCreateActivationContext
+            } else if (sxs) {
                 uint32_t res_nf = 0xC0000089u; // STATUS_RESOURCE_DATA_NOT_FOUND
                 std::memcpy(send_msg + 0x34, &res_nf, 4);
             }
         }
 
-        if (recv_msg && send_msg != recv_msg && total_len > 0 && total_len <= 0x1000) {
+        if (copy_msg) {
             std::memcpy(recv_msg, send_msg, total_len);
         }
     }

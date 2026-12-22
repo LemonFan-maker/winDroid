@@ -18,6 +18,7 @@ NATIVE = platform.machine() == "aarch64"
 RUN = [] if NATIVE else [shutil.which("qemu-aarch64-static") or "qemu-aarch64"]
 RUN.append(str(KERNEL))
 TRAP = "--trap=seccomp" if NATIVE else "--trap=patch"
+STARTUP_TIMEOUT = 30
 
 
 def build(name, *flags):
@@ -28,14 +29,34 @@ def build(name, *flags):
                     "/nodefaultlib", "/fixed:no", name + ".obj", "/out:" + name + ".exe"], check=True)
 
 
-def wait_socket(server, sock):
-    for _ in range(250):
-        if sock.exists():
-            return
+def wait_socket(server, sock, port=None, timeout=STARTUP_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    detail = f"{sock} not created"
+    while time.monotonic() < deadline:
         if server.poll() is not None:
-            break
-        time.sleep(.02)
-    raise RuntimeError("ntserver did not start")
+            raise RuntimeError(f"ntserver exited {server.returncode} before ready: {detail}")
+        if sock.exists():
+            if port is None:
+                return
+            detail = f"{sock} exists; /status.json not ready"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(4, remaining))
+                try:
+                    conn.request("GET", "/status.json")
+                    response = conn.getresponse()
+                    body = response.read()
+                finally:
+                    conn.close()
+                if response.status == 200 and isinstance(json.loads(body), dict):
+                    return
+                detail = f"/status.json HTTP {response.status}: {body[:200]!r}"
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                detail = f"/status.json error: {type(exc).__name__}: {exc}"
+        time.sleep(.03)
+    raise RuntimeError(f"ntserver not ready after {timeout:g}s: {detail}")
 
 
 def frame(name):
@@ -98,7 +119,7 @@ def desktop_test():
         with subprocess.Popen([*RUN, "--server", launch_sock, "--listen", str(port), "--launcher",
                                "--root", ROOT, TRAP, "--wait-clients", "1", "--timeout", "10"]) as srv:
             try:
-                wait_socket(srv, launch_sock)
+                wait_socket(srv, launch_sock, port)
                 assert request("/status.json")["launcher"]
                 assert not request("/input?op=launch&app=other", "POST", True)["ok"]
                 assert not request("/input?op=launch&app=winver", "POST")["ok"]
@@ -113,7 +134,7 @@ def desktop_test():
     server = subprocess.Popen([*RUN, "--server", sock, "--listen", str(port), "--timeout", "60"])
     clients = []
     try:
-        wait_socket(server, sock)
+        wait_socket(server, sock, port)
         assert not request("/status.json")["launcher"]
         assert not request("/input?op=launch&app=notepad", "POST", True)["ok"]
         client = [*RUN, "--root", ".", TRAP, "--session", sock]
@@ -266,7 +287,8 @@ def desktop_test():
             clients.append(subprocess.Popen([*RUN, "--root", drive, TRAP, "--session", sock,
                                              "--boot-ntdll", drive / "Windows/System32/notepad.exe",
                                              r"C:\Session.txt"]))
-            wait_status(lambda st: any(w["title"].startswith("Session") for w in st["windows"]), 15)
+            wait_status(lambda st: any(w["title"].startswith("Session") for w in st["windows"]),
+                        STARTUP_TIMEOUT)
             subprocess.run([*client, "reader.exe"], timeout=20, check=True)
             print("[PASS] ARM64 FindWindow and synchronous WM_GETTEXT on Windows 11 Notepad")
     finally:

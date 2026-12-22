@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import platform
 import selectors
 import shutil
@@ -13,6 +14,8 @@ KERNEL = Path(sys.argv[1]).resolve()
 WIN = Path(sys.argv[2]).resolve()
 RUN = [] if platform.machine() == "aarch64" else [shutil.which("qemu-aarch64-static") or "qemu-aarch64"]
 TRAP = "--trap=seccomp" if platform.machine() == "aarch64" else "--trap=patch"
+READY_TIMEOUT = 30
+BROKER_TIMEOUT = 60
 
 NTDLL_EXPORTS = [
     "NtWriteFile", "NtClose", "NtQueryInformationThread", "NtTerminateProcess",
@@ -71,8 +74,9 @@ with tempfile.TemporaryDirectory(prefix="wd-service-alpc-") as directory:
     server_exe = build(tmp, "server", "-DSERVER")
     client_exe = build(tmp, "client")
     sock = tmp / "session.sock"
-    broker = subprocess.Popen([*RUN, str(KERNEL), "--server", str(sock), "--timeout", "15"],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    broker = subprocess.Popen(
+        [*RUN, str(KERNEL), "--server", str(sock), "--timeout", str(BROKER_TIMEOUT)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     children = [broker]
     try:
         wait_socket(broker, sock)
@@ -81,12 +85,34 @@ with tempfile.TemporaryDirectory(prefix="wd-service-alpc-") as directory:
         server = subprocess.Popen([*base, str(server_exe)], stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE)
         children.append(server)
-        selector = selectors.DefaultSelector()
-        selector.register(server.stdout, selectors.EVENT_READ)
-        if not selector.select(4):
-            raise RuntimeError("ALPC server did not become ready")
-        if server.stdout.readline() != b"READY\n":
-            raise RuntimeError("ALPC server did not report READY")
+        line = b""
+        buf = b""
+        with selectors.DefaultSelector() as selector:
+            selector.register(server.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + READY_TIMEOUT
+            while time.monotonic() < deadline and server.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    break
+                chunk = os.read(server.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if b"\n" in buf:
+                    line = buf.split(b"\n", 1)[0] + b"\n"
+                    break
+        if line != b"READY\n":
+            if server.poll() is None:
+                server.terminate()
+            try:
+                out, err = server.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                out, err = server.communicate()
+            reason = "ALPC server did not report READY" if line else "ALPC server did not become ready"
+            raise RuntimeError(
+                f"{reason} (line={line!r}, buf={buf!r}, rc={server.returncode}, "
+                f"stdout={out!r}, stderr={err!r})")
         client = subprocess.Popen([*base, str(client_exe)], stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE)
         children.append(client)

@@ -13,6 +13,14 @@ typedef struct {
     U value, guard;
 } Msg;
 _Static_assert(offsetof(Msg, value) == 40 && sizeof(Msg) == 48, "ARM64 message");
+typedef struct {
+    U allocated, valid;
+    H security[3], view[4];
+    H port, message;
+    U sequence, id, callback, padding;
+    H guard;
+} MessageAttr;
+_Static_assert(sizeof(MessageAttr) == 104 && offsetof(MessageAttr, port) == 64, "ARM64 message attrs");
 #define NAME(s) {sizeof(s) - 2, sizeof(s), s}
 #define NT(name, ...) __declspec(dllimport) U name(__VA_ARGS__)
 NT(NtWaitForSingleObject, H, U, const int64_t *);
@@ -233,15 +241,20 @@ void Entry(void) {
     CHECK(!NtAlpcSendWaitReceivePort(h, 0x20000, &m, 0, &m, &size, 0, &limit), 34);
     CHECK(m.value == (0x33445566 ^ 0x08070605) && m.guard == 0x12345678, 35);
     CHECK(NtRemoveIoCompletion(info[1], 0, 0, 0, &now) == 0x102, 73);
-    Msg am = {.length = 4, .total = 44, .value = 0x44556677, .guard = 0x87654321};
-    CHECK(!NtAlpcSendWaitReceivePort(h, 0, &am, 0, 0, 0, 0, 0) && am.id, 74);
+    Msg am = {.length = 4, .total = 44, .id = 0x12345678, .value = 0x44556677, .guard = 0x87654321};
+    MessageAttr am_attrs = {.allocated = 0xe0000000, .valid = 0x20000000,
+        .message = 0x1122334455667788ULL, .guard = 0x87654321};
+    CHECK(!NtAlpcSendWaitReceivePort(h, 0, &am, (H)&am_attrs, 0, 0, 0, 0) && am.id, 74);
     H key = 0, apc = 1, io[2] = {1, 1};
     CHECK(!NtRemoveIoCompletion(info[1], &key, &apc, io, &limit), 75);
     CHECK(key == info[0] && !apc && !io[0] && !io[1], 76);
     Msg rm = {.guard = 0x87654321};
+    MessageAttr rm_attrs = {.allocated = 0xe0000000, .guard = 0x87654321};
     H rsize = 44;
-    CHECK(!NtAlpcSendWaitReceivePort(h, 0, 0, 0, &rm, &rsize, 0, &limit), 77);
+    CHECK(!NtAlpcSendWaitReceivePort(h, 0, 0, 0, &rm, &rsize, (H)&rm_attrs, &limit), 77);
     CHECK(rsize == 44 && (rm.type & 255) == 2 && rm.id == am.id, 78);
+    CHECK(rm_attrs.valid == 0x20000000 && rm_attrs.message == 0x1122334455667788ULL &&
+        rm_attrs.guard == 0x87654321, 83);
     CHECK(rm.value == (0x44556677 ^ 0x08070605) && rm.guard == 0x87654321, 79);
     CHECK(NtRemoveIoCompletion(info[1], 0, 0, 0, &now) == 0x102 && !NtClose(info[1]), 80);
     CHECK(!NtClose(h), 36);

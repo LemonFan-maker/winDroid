@@ -265,15 +265,14 @@ void SessionClient::disconnect() {
     vm_requests_.clear();
     for (auto token : wait_tokens_) wait_ready_.emplace_back(token, false);
     wait_tokens_.clear();
-    for (auto& [id, binding] : alpc_bindings_) --binding.queue->iocp_alpc_sources;
+    for (auto& [id, endpoint_state] : alpc_bindings_)
+        for (auto& binding : endpoint_state.bindings) --binding.queue->iocp_alpc_sources;
     alpc_bindings_.clear();
-    alpc_server_associated_.clear();
-    alpc_last_.clear();
     wake_alpc_io();
     alpc_cv_.notify_all();
     ++generation_;
     for (auto& [h, surf] : surfaces_) {
-        if (surf.mapped && surf.map_bytes > 0) ::munmap(surf.mapped, surf.map_bytes);
+        if (surf.mapped && surf.map_bytes > 0) host_munmap(surf.mapped, surf.map_bytes);
         if (surf.memfd >= 0) ::close(surf.memfd);
     }
     surfaces_.clear();
@@ -389,9 +388,9 @@ void SessionClient::enqueue_event(const SessionMsgHdr& hdr, std::vector<uint8_t>
         if (in_fd >= 0) ::close(in_fd);
         auto it = alpc_bindings_.find(hdr.p0);
         if (!bytes.empty() || hdr.seq || it == alpc_bindings_.end() ||
-            hdr.p1 <= it->second.last || hdr.p1 > UINT32_MAX) return;
+            it->second.bindings.empty() || hdr.p1 <= it->second.last ||
+            hdr.p1 > UINT32_MAX) return;
         it->second.last = static_cast<uint32_t>(hdr.p1);
-        alpc_last_[hdr.p0] = it->second.last;
         alpc_ready_.push_back(hdr.p0);
         wake_alpc_io();
         return;
@@ -676,16 +675,32 @@ void SessionClient::run_alpc_io(std::stop_token stop) {
         alpc_ready_.pop_front();
         auto it = alpc_bindings_.find(id);
         if (it == alpc_bindings_.end()) continue;
-        const auto binding = it->second;
-        if (binding.one_shot) {
-            --it->second.queue->iocp_alpc_sources;
+        if (it->second.bindings.empty()) {
             alpc_bindings_.erase(it);
+            std::erase(alpc_ready_, id);
+            continue;
+        }
+        const bool one_shot = it->second.bindings.front().one_shot;
+        std::vector<AlpcBinding> bindings;
+        if (one_shot) {
+            bindings = std::move(it->second.bindings);
+            for (auto& binding : bindings) --binding.queue->iocp_alpc_sources;
+            alpc_bindings_.erase(it);
+            std::erase(alpc_ready_, id);
+        } else {
+            bindings.push_back(it->second.bindings.front());
         }
         alpc_dispatching_ = id;
         lock.unlock();
-        post_io_completion(binding.queue,
-            {binding.key, binding.apc, binding.status, binding.info},
-            kernel_launch_config().main_teb_addr);
+        for (auto& binding : bindings) {
+            IoCompletionPacket packet{binding.key, binding.apc, binding.status, binding.info};
+            if (binding.one_shot) {
+                packet.wait_packet = binding.wait_packet;
+                packet.wait_association = binding.wait_association;
+            }
+            post_io_completion(binding.queue, std::move(packet),
+                kernel_launch_config().main_teb_addr);
+        }
         lock.lock();
         alpc_dispatching_ = 0;
         alpc_cv_.notify_all();
@@ -711,81 +726,129 @@ NTSTATUS SessionClient::alpc_associate(uint64_t endpoint, uint64_t generation,
     std::shared_ptr<NtObject> queue, uint64_t key) {
     std::lock_guard lock(io_mutex_);
     if (!endpoint || generation != generation_ || fd_ < 0) return STATUS_PORT_DISCONNECTED;
-    if (alpc_bindings_.contains(endpoint)) return STATUS_INVALID_PARAMETER;
+    if (auto it = alpc_bindings_.find(endpoint);
+        it != alpc_bindings_.end() && !it->second.bindings.empty())
+        return STATUS_INVALID_PARAMETER;
     if (auto status = ensure_io_thread()) return status;
     uint64_t ignored = 0;
     alpc::Bytes reply;
     auto status = alpc_request(SessionOp::AlpcAssociate, endpoint, 0, {}, {}, {},
         ignored, reply, generation);
     if (status != STATUS_SUCCESS) return status;
-    alpc_server_associated_.insert(endpoint);
-    alpc_bindings_.emplace(endpoint, AlpcBinding{queue, key, alpc_last_[endpoint]});
+    auto& entry = alpc_bindings_[endpoint];
+    entry.last = 0;
+    entry.bindings.push_back(AlpcBinding{queue, key, 0, 0, 0, false, {}, 0});
     ++queue->iocp_alpc_sources;
     alpc_cv_.notify_all();
     return STATUS_SUCCESS;
 }
 
 NTSTATUS SessionClient::alpc_associate_wait(uint64_t endpoint, uint64_t generation,
-    std::shared_ptr<NtObject> queue, uint64_t key, uint64_t apc,
+    std::shared_ptr<NtObject> queue, std::shared_ptr<NtObject> wait_packet,
+    uint64_t wait_association, uint64_t key, uint64_t apc,
     NTSTATUS status, uint64_t info) {
     std::lock_guard lock(io_mutex_);
     if (!endpoint || generation != generation_ || fd_ < 0) return STATUS_PORT_DISCONNECTED;
     if (auto err = ensure_io_thread()) return err;
-    uint32_t last = alpc_last_[endpoint];
-    if (auto it = alpc_bindings_.find(endpoint); it != alpc_bindings_.end()) {
-        last = std::max(last, it->second.last);
-        --it->second.queue->iocp_alpc_sources;
-        alpc_bindings_.erase(it);
-    }
-    alpc_bindings_.emplace(endpoint, AlpcBinding{queue, key, last, apc, status, info, true});
-    ++queue->iocp_alpc_sources;
-    if (!alpc_server_associated_.contains(endpoint)) {
-        uint64_t ignored = 0;
-        alpc::Bytes reply;
-        auto st = alpc_request(SessionOp::AlpcAssociate, endpoint, 0, {}, {}, {},
-            ignored, reply, generation);
-        if (st != STATUS_SUCCESS) {
-            if (auto it = alpc_bindings_.find(endpoint); it != alpc_bindings_.end()) {
-                --it->second.queue->iocp_alpc_sources;
-                alpc_bindings_.erase(it);
-            }
-            return st;
+    uint64_t ignored = 0;
+    alpc::Bytes reply;
+    auto st = alpc_request(SessionOp::AlpcAssociate, endpoint, 0, {}, {}, {},
+        ignored, reply, generation);
+    if (st != STATUS_SUCCESS) return st;
+    auto& entry = alpc_bindings_[endpoint];
+    for (auto it = entry.bindings.begin(); it != entry.bindings.end();) {
+        if (it->one_shot) {
+            ++it;
+            continue;
         }
-        alpc_server_associated_.insert(endpoint);
+        --it->queue->iocp_alpc_sources;
+        it = entry.bindings.erase(it);
     }
+    std::erase(alpc_ready_, endpoint);
+    entry.last = 0;
+    entry.bindings.push_back(AlpcBinding{queue, key, apc, status, info, true,
+        wait_packet, wait_association});
+    ++queue->iocp_alpc_sources;
     alpc_cv_.notify_all();
     wake_alpc_io();
     return STATUS_SUCCESS;
 }
 
-void SessionClient::alpc_cancel_wait(uint64_t endpoint) {
+void SessionClient::alpc_cancel_wait(uint64_t endpoint, uint64_t wait_association,
+    const NtObject* wait_packet) {
     if (!endpoint) return;
     std::lock_guard lock(io_mutex_);
     auto it = alpc_bindings_.find(endpoint);
-    if (it == alpc_bindings_.end() || !it->second.one_shot) return;
-    --it->second.queue->iocp_alpc_sources;
+    if (it == alpc_bindings_.end()) return;
+    auto& bindings = it->second.bindings;
+    auto binding = std::find_if(bindings.begin(), bindings.end(), [&](const AlpcBinding& entry) {
+        return entry.one_shot && entry.wait_association == wait_association &&
+            entry.wait_packet.get() == wait_packet;
+    });
+    if (binding == bindings.end()) return;
+    --binding->queue->iocp_alpc_sources;
+    bindings.erase(binding);
+    if (!bindings.empty()) return;
     alpc_bindings_.erase(it);
     std::erase(alpc_ready_, endpoint);
     if (alpc_bindings_.empty()) wake_alpc_io();
 }
 
+void SessionClient::alpc_cancel_queue(const NtObject* queue) {
+    if (!queue) return;
+    std::lock_guard lock(io_mutex_);
+    bool removed = false;
+    for (auto it = alpc_bindings_.begin(); it != alpc_bindings_.end();) {
+        auto& bindings = it->second.bindings;
+        for (auto binding = bindings.begin(); binding != bindings.end();) {
+            if (binding->queue.get() != queue) {
+                ++binding;
+                continue;
+            }
+            --binding->queue->iocp_alpc_sources;
+            binding = bindings.erase(binding);
+            removed = true;
+        }
+        if (bindings.empty()) {
+            std::erase(alpc_ready_, it->first);
+            it = alpc_bindings_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (removed) {
+        if (alpc_bindings_.empty()) wake_alpc_io();
+        alpc_cv_.notify_all();
+    }
+}
+
 NTSTATUS SessionClient::alpc_request(SessionOp op, uint64_t endpoint, uint32_t flags,
     alpc::Request req, const std::string& name, const alpc::Bytes& body,
     uint64_t& info, alpc::Bytes& output, uint64_t generation) {
-    std::unique_lock lock(io_mutex_, std::defer_lock);
     if (op == SessionOp::AlpcClose) {
-        lock.lock();
-        if (generation != generation_) return STATUS_PORT_DISCONNECTED;
-        auto it = alpc_bindings_.find(endpoint);
-        if (it != alpc_bindings_.end()) {
-            --it->second.queue->iocp_alpc_sources;
-            alpc_bindings_.erase(it);
-            if (alpc_bindings_.empty()) wake_alpc_io();
-            std::erase(alpc_ready_, endpoint);
-            alpc_cv_.wait(lock, [&] { return alpc_dispatching_ != endpoint; });
+        struct Detach {
+            uint64_t association;
+            std::shared_ptr<NtObject> wait_packet;
+        };
+        std::vector<Detach> detached;
+        {
+            std::unique_lock close_lock(io_mutex_);
+            if (generation != generation_) return STATUS_PORT_DISCONNECTED;
+            auto it = alpc_bindings_.find(endpoint);
+            if (it != alpc_bindings_.end()) {
+                for (auto& binding : it->second.bindings) {
+                    --binding.queue->iocp_alpc_sources;
+                    if (binding.one_shot && binding.wait_packet)
+                        detached.push_back({binding.wait_association, binding.wait_packet});
+                }
+                alpc_bindings_.erase(it);
+                if (alpc_bindings_.empty()) wake_alpc_io();
+                std::erase(alpc_ready_, endpoint);
+                alpc_cv_.wait(close_lock, [&] { return alpc_dispatching_ != endpoint; });
+            }
         }
-        alpc_server_associated_.erase(endpoint);
-        alpc_last_.erase(endpoint);
+        for (auto& item : detached)
+            alpc_detach_wait_packet(endpoint, item.association, item.wait_packet);
     }
     if (name.size() > 255 || req.handle_blob_size > 4096 || req.view_size > alpc::max_view_bytes ||
         body.size() > (alpc::max_total - alpc::header_size) + req.handle_blob_size + req.view_size)
@@ -1169,7 +1232,7 @@ void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
     bool need_attach = (surf.memfd < 0 || surf.w != w || surf.h != h);
 
     if (need_attach) {
-        if (surf.mapped && surf.map_bytes > 0) ::munmap(surf.mapped, surf.map_bytes);
+        if (surf.mapped && surf.map_bytes > 0) host_munmap(surf.mapped, surf.map_bytes);
         if (surf.memfd >= 0) ::close(surf.memfd);
         surf.mapped = nullptr;
         surf.memfd = -1;
@@ -1181,7 +1244,7 @@ void SessionClient::sync_surface(uint64_t hwnd, int x, int y, int w, int h,
             ::close(mfd);
             return;
         }
-        void* p = ::mmap(nullptr, need_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        void* p = host_mmap(nullptr, need_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
         if (p == MAP_FAILED) {
             ::close(mfd);
             return;
@@ -1272,7 +1335,7 @@ void SessionClient::destroy_surface(uint64_t hwnd) {
     auto it = surfaces_.find(hwnd);
     if (it != surfaces_.end()) {
         if (it->second.mapped && it->second.map_bytes > 0) {
-            ::munmap(it->second.mapped, it->second.map_bytes);
+            host_munmap(it->second.mapped, it->second.map_bytes);
         }
         if (it->second.memfd >= 0) ::close(it->second.memfd);
         surfaces_.erase(it);
@@ -1865,7 +1928,7 @@ void SessionServer::remove_client(uint32_t client_id) {
             if (s.drawable()) mark_damage(s.x, s.y, s.w, s.h);
             uint64_t h = it->first;
             if (it->second.mapped && it->second.map_bytes > 0) {
-                ::munmap(const_cast<uint32_t*>(it->second.mapped), it->second.map_bytes);
+                host_munmap(const_cast<uint32_t*>(it->second.mapped), it->second.map_bytes);
             }
             if (it->second.fd >= 0) ::close(it->second.fd);
             z_order_.erase(std::remove(z_order_.begin(), z_order_.end(), h), z_order_.end());
@@ -2267,11 +2330,11 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         }
 
         if (attach) {
-            if (s.mapped && s.map_bytes > 0) ::munmap(const_cast<uint32_t*>(s.mapped), s.map_bytes);
+            if (s.mapped && s.map_bytes > 0) host_munmap(const_cast<uint32_t*>(s.mapped), s.map_bytes);
             if (s.fd >= 0) ::close(s.fd);
             size_t need = static_cast<size_t>(std::max(1, meta.w)) *
                 static_cast<size_t>(std::max(1, meta.h)) * 4ULL;
-            void* p = ::mmap(nullptr, need, PROT_READ, MAP_SHARED, recv_fd, 0);
+            void* p = host_mmap(nullptr, need, PROT_READ, MAP_SHARED, recv_fd, 0);
             if (p != MAP_FAILED) {
                 s.fd = recv_fd;
                 s.mapped = static_cast<const uint32_t*>(p);
@@ -2359,7 +2422,7 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
             const auto& s = it->second;
             if (s.drawable()) mark_damage(s.x, s.y, s.w, s.h);
             if (it->second.mapped && it->second.map_bytes > 0) {
-                ::munmap(const_cast<uint32_t*>(it->second.mapped), it->second.map_bytes);
+                host_munmap(const_cast<uint32_t*>(it->second.mapped), it->second.map_bytes);
             }
             if (it->second.fd >= 0) ::close(it->second.fd);
             surfaces_.erase(it);
@@ -3246,7 +3309,7 @@ int SessionServer::run(const Config& cfg) {
     clients_.clear();
     alpc_ = {};
     for (auto& [h, s] : surfaces_) {
-        if (s.mapped && s.map_bytes > 0) ::munmap(const_cast<uint32_t*>(s.mapped), s.map_bytes);
+        if (s.mapped && s.map_bytes > 0) host_munmap(const_cast<uint32_t*>(s.mapped), s.map_bytes);
         if (s.fd >= 0) ::close(s.fd);
     }
     surfaces_.clear();

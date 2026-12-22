@@ -166,9 +166,15 @@ class Broker {
         Event event = Event::reply;
         std::optional<Bytes> view{};
     };
+    struct ClosedReply {
+        Message id;
+        Endpoint listener;
+        size_t limit;
+    };
     std::map<Endpoint, Port> ports_;
     std::map<std::string, Endpoint> names_;
     std::list<InFlight> pending_;
+    std::list<ClosedReply> closed_replies_;
     std::list<ClientReply> client_replies_;
     std::list<Wait> receivers_;
     std::vector<Completion> done_;
@@ -354,8 +360,10 @@ public:
         if (it == ports_.end()) return Code::missing;
         if (it->second.owner != owner) return Code::denied;
         if (it->second.role != Role::listener && it->second.role != Role::client) return Code::invalid;
-        if (it->second.associated) return Code::invalid;
         it->second.associated = true;
+        // Re-association (as done by recurring wait-completion-packet arms)
+        // must replay any pending notification that raced with the previous arm.
+        it->second.notified = 0;
         return Code::ok;
     }
 
@@ -490,7 +498,16 @@ public:
         if (port->second.owner != owner) return Code::denied;
         if (port->second.role == Role::client) return Code::invalid;
         auto p = lookup(id);
-        if (p == pending_.end() || !p->client_port) return Code::stale;
+        if (p == pending_.end()) {
+            auto closed = std::find_if(closed_replies_.begin(), closed_replies_.end(),
+                [id, server](const ClosedReply& r) { return r.id == id && r.listener == server; });
+            if (port->second.role != Role::listener || closed == closed_replies_.end())
+                return Code::stale;
+            if (body.size() > closed->limit - header_size) return Code::too_large;
+            closed_replies_.erase(closed);
+            return Code::ok;
+        }
+        if (!p->client_port) return Code::stale;
         // A listener can answer any delivered request on its own connections.
         if (port->second.role == Role::listener ? p->wait.listener != server : p->client_port != port->second.peer)
             return Code::stale;
@@ -545,10 +562,22 @@ public:
             client_replies_.remove_if([&clients](const ClientReply& r) {
                 return std::find(clients.begin(), clients.end(), r.client_port) != clients.end();
             });
+            closed_replies_.remove_if([id](const ClosedReply& r) { return r.listener == id; });
             std::erase_if(names_, [id](const auto& n) { return n.second == id; });
             std::erase_if(ports_, [id](const auto& p) { return p.second.listener == id; });
         } else {
             const auto client = port.role == Role::client ? id : port.peer;
+            if (port.role == Role::client) {
+                for (auto p = pending_.begin(); p != pending_.end();) {
+                    if (p->client_port == id && p->async_reply && p->delivered &&
+                        closed_replies_.size() < max_entries) {
+                        closed_replies_.push_back({p->id, p->wait.listener, p->limit});
+                        p = pending_.erase(p);
+                    } else {
+                        ++p;
+                    }
+                }
+            }
             abort_if(Code::closed, [client](const InFlight& p) {
                 return p.client_port == client || p.async_client == client;
             },

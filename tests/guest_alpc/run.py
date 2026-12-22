@@ -14,8 +14,9 @@ kernel = Path(sys.argv[1]).resolve()
 mode = sys.argv[2] if len(sys.argv) > 2 else "raw"
 completions = {"ntdll-iocp": [], "ntdll-iocp-ex": ["-DEXTENDED"],
     "ntdll-iocp-late": ["-DLATE"], "ntdll-iocp-queue": ["-DMANUAL"]}
+wait_completion = mode == "ntdll-alpc-wait"
 rpc = mode == "ntdll-rpc"
-assert rpc or mode in ("raw", "control", "ntdll", "ntdll-control") or mode in completions
+assert rpc or wait_completion or mode in ("raw", "control", "ntdll", "ntdll-control") or mode in completions
 native = platform.machine() == "aarch64"
 run = [] if native else [shutil.which("qemu-aarch64-static") or "qemu-aarch64"]
 run.append(kernel)
@@ -62,6 +63,10 @@ with tempfile.TemporaryDirectory(prefix="wd-alpc-") as tmp:
         flags.extend(completions[mode])
         names = re.findall(r"^NT\((\w+),", source.read_text(), re.MULTILINE)
         names += ["TpWaitForAlpcCompletion", "TpReleaseAlpcCompletion"]
+        import_library("ntdll", names)
+    if wait_completion:
+        source = source.with_name("wait_completion.c")
+        names = re.findall(r"^NT\((\w+),", source.read_text(), re.MULTILINE)
         import_library("ntdll", names)
     if rpc:
         source = source.with_name("rpc.c")

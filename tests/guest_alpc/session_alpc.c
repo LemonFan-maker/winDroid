@@ -320,6 +320,31 @@ void Entry(void) {
     CHECK(m.id && m.id != request_id, 29);
     CHECK(!close1(peer) && !close1(listener), 30);
     CHECK(!create(&listener, &oa, 0) && listener && !close1(listener), 31);
+    {
+        static const Name late_port = NAME(L"\\RPC Control\\WinDroidLate");
+        Attr late_oa = {sizeof(Attr), 0, &late_port, 0x40, 0, 0};
+        H late_listener = 0;
+        CHECK(!create(&late_listener, &late_oa, (H)&settings) && late_listener, 140);
+        signal_sem(arrived_sem);
+        Msg cm = {.guard = 0xabcdef01};
+        H clen = 44;
+        MessageAttr cattrs = {.allocated = 0xe0000000, .valid = 0x40000000, .guard = 0x76543210};
+        CHECK(!exchange(late_listener, 0, 0, 0, &cm, &clen, (H)&cattrs, &timeout), 141);
+        CHECK((cm.type & 255) == 10 && cm.value == 0x51525354 && cm.id, 142);
+        CHECK(cattrs.valid == 0x20000000 && cattrs.id == cm.id && cattrs.sequence, 143);
+        H late_peer = 0;
+        CHECK(!accept1(&late_peer, late_listener, 0, 0, (H)&settings, 0x1234, &cm, (H)&cattrs, 1)
+            && late_peer, 144);
+        Msg req = {.guard = 0xabcdef01};
+        H rlen = 44;
+        CHECK(!exchange(late_listener, 0, 0, 0, &req, &rlen, 0, &timeout), 145);
+        CHECK((req.type & 255) == 1 && req.value == 0x61626364 && req.id, 146);
+        CHECK(!wait1(gate_sem, 0, &timeout), 147);
+        req.value ^= 0x01010101;
+        CHECK(!exchange(late_listener, 1, &req, 0, 0, 0, 0, 0), 148);
+        CHECK(!close1(late_peer) && !close1(late_listener), 149);
+        signal_sem(arrived_sem);
+    }
     SAY("PASS listener, retry, accept, replay, disconnect, reuse");
 #else
     SAY("PASS server semaphore control");
@@ -476,6 +501,27 @@ void Entry(void) {
     Msg last = {.length = 4, .total = 44, .value = 0xdeadcafe, .guard = 0xabcdef01};
     CHECK(exchange(copy, 0x20000, &last, 0, &last, &len, 0, &timeout) == 0xc0000037u, 41);
     CHECK(last.guard == 0xabcdef01 && !close1(copy), 42);
+    {
+        static const Name late_port = NAME(L"\\RPC Control\\WinDroidLate");
+        Attr server = {sizeof(Attr), 0, &late_port, 0, 0, 0};
+        Attr local = {.size = sizeof(Attr)};
+        PortAttr client_attr = settings;
+        client_attr.flags |= 0x10000;
+        client_attr.level = 2;
+        client_attr.effective = 0;
+        MessageAttr cattrs = {.allocated = 0xe0000000, .guard = 0x76543210};
+        Msg cm = {.length = 4, .total = 44, .value = 0x51525354, .guard = 0xabcdef01};
+        H clen = 44;
+        H late_client = 0;
+        CHECK(!wait1(arrived_sem, 0, &timeout), 144);
+        CHECK(!connect_ex(&late_client, &server, &local, &client_attr, 0x20000, sd, &cm, &clen, 0,
+            &cattrs, &timeout) && late_client, 140);
+        Msg req = {.length = 4, .total = 44, .value = 0x61626364, .guard = 0xabcdef01};
+        CHECK(!exchange(late_client, 0, &req, 0, 0, 0, 0, 0) && req.id, 141);
+        CHECK(!close1(late_client), 142);
+        signal_sem(gate_sem);
+        CHECK(!wait1(arrived_sem, 0, &timeout), 143);
+    }
     SAY("PASS deferred connect, SyncWait, shared section, duplicate, in-place reply, disconnect");
 #else
     SAY("PASS client thread and semaphore control");

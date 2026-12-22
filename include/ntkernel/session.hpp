@@ -22,6 +22,8 @@ namespace ntkernel {
 struct TrapFrame;
 struct NtObject;
 void dispatch_session_waits();
+void alpc_detach_wait_packet(uint64_t endpoint, uint64_t association,
+    const std::shared_ptr<NtObject>& wait_packet);
 NTSTATUS alpc_deferred_send(HANDLE port, ULONG flags, const void* message);
 enum class WindowAction : int32_t { Activate, Minimize, Maximize, Restore, Resize, Close, Normal };
 
@@ -217,9 +219,12 @@ public:
     NTSTATUS alpc_associate(uint64_t endpoint, uint64_t generation,
         std::shared_ptr<NtObject> queue, uint64_t key);
     NTSTATUS alpc_associate_wait(uint64_t endpoint, uint64_t generation,
-        std::shared_ptr<NtObject> queue, uint64_t key, uint64_t apc,
+        std::shared_ptr<NtObject> queue, std::shared_ptr<NtObject> wait_packet,
+        uint64_t wait_association, uint64_t key, uint64_t apc,
         NTSTATUS status, uint64_t info);
-    void alpc_cancel_wait(uint64_t endpoint);
+    void alpc_cancel_wait(uint64_t endpoint, uint64_t wait_association,
+        const NtObject* wait_packet);
+    void alpc_cancel_queue(const NtObject* queue);
     NTSTATUS remote_vm_alloc(uint32_t target_pid, uint64_t& base, size_t& size,
         ULONG alloc_type, ULONG protect);
     NTSTATUS remote_vm_free(uint32_t target_pid, uint64_t& base, size_t& size, ULONG free_type);
@@ -291,15 +296,18 @@ private:
     struct AlpcBinding {
         std::shared_ptr<NtObject> queue;
         uint64_t key;
-        uint32_t last = 0;
         uint64_t apc = 0;
         NTSTATUS status = 0;
         uint64_t info = 0;
         bool one_shot = false;
+        std::shared_ptr<NtObject> wait_packet;
+        uint64_t wait_association = 0;
     };
-    std::unordered_map<uint64_t, AlpcBinding> alpc_bindings_;
-    std::unordered_set<uint64_t> alpc_server_associated_;
-    std::unordered_map<uint64_t, uint32_t> alpc_last_;
+    struct AlpcEndpoint {
+        std::vector<AlpcBinding> bindings;
+        uint32_t last = 0;
+    };
+    std::unordered_map<uint64_t, AlpcEndpoint> alpc_bindings_;
     std::deque<uint64_t> alpc_ready_;
     std::unordered_set<uint64_t> wait_tokens_;
     std::vector<std::pair<uint64_t, bool>> wait_ready_;
