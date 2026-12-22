@@ -178,6 +178,7 @@ uint64_t ProbeEntry(void* peb_arg) {
     CHECK(check_value(relative, 3, 0, 0));
     UnicodeString deleted = unicode(L"TOMBSTONE");
     CHECK(NtDeleteValueKey(relative, &deleted) == 0);
+    CHECK(NtDeleteValueKey(relative, &deleted) == not_found);
     CHECK(missing_value(mounted, L"Tombstone"));
     CHECK(check_value(mounted, 1, L"OverlayOnly", 0x99));
     CHECK(check_value(mounted, 2, 0, 0));

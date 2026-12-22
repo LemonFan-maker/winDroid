@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -8,6 +9,8 @@
 #include <vector>
 
 namespace ntkernel {
+struct NtObject;
+
 struct RegistryValue {
     std::string name;
     uint32_t type = 0;
@@ -53,10 +56,18 @@ enum class HiveLoadStatus {
     Collision,
 };
 
+enum class KeyRenameStatus {
+    Ok,
+    NotFound,
+    Collision,
+    Unsupported,
+};
+
 struct OverlayKeyNode {
     bool exists = false;
     bool deleted = false;
     bool has_key_class = false;
+    uint32_t key_flags = 0;
     std::string display_name;
     std::u16string key_class;
     std::vector<std::string> child_order;
@@ -83,6 +94,7 @@ public:
         uint32_t hive_id, uint32_t key_cell) const;
     std::u16string key_class(const std::string& normalized_path,
         uint32_t hive_id, uint32_t key_cell) const;
+    uint32_t key_flags(const std::string& normalized_path) const;
 
     bool open_key(uint32_t parent_hive_id,
         uint32_t parent_cell,
@@ -106,9 +118,17 @@ public:
         uint32_t& out_hive_id,
         uint32_t& out_cell,
         uint32_t& out_disposition,
-        const std::u16string& key_class = {});
+        const std::u16string& key_class = {},
+        uint32_t key_flags = 0);
 
     bool delete_key(const std::string& full_path);
+
+    KeyRenameStatus rename_key(const std::string& full_path,
+        const std::string& new_name,
+        std::string& out_new_path);
+
+    void track_key_object(const std::shared_ptr<NtObject>& obj);
+    bool tracks_key_object(const NtObject& obj) const;
 
     bool set_value(const std::string& full_path,
         const std::string& value_name,
@@ -169,5 +189,6 @@ private:
     bool seeded_ = false;
     std::vector<MountedHive> hives_;
     mutable std::unordered_map<std::string, OverlayKeyNode> overlay_;
+    std::vector<std::weak_ptr<NtObject>> tracked_key_objects_;
 };
 }

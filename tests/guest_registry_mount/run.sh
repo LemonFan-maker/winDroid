@@ -24,6 +24,11 @@ clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
     -O2 -c "$src/guest.c" -o guest.obj
 lld-link /entry:ProbeEntry /subsystem:native /machine:arm64 /nodefaultlib \
     /out:guest.exe guest.obj
+clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
+    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Werror -Wno-unused-parameter \
+    -O2 -c "$src/abi.c" -o abi.obj
+lld-link /entry:ProbeEntry /subsystem:native /machine:arm64 /nodefaultlib \
+    /out:abi.exe abi.obj
 runner=()
 if [[ "$(uname -m)" != aarch64 ]]; then
     runner=("$(command -v qemu-aarch64-static || command -v qemu-aarch64)")
@@ -47,6 +52,18 @@ run() {
 failed=0
 run parent-first --hive "$parent" --hive "$nested" || failed=1
 run nested-first --hive "$nested" --hive "$parent" || failed=1
+(
+    ulimit -f 512
+    timeout --kill-after=1s 10s "${runner[@]}" "$kernel" --root drive --trap=patch \
+        abi.exe >abi.out 2>abi.log
+) || {
+    cat abi.out abi.log >&2
+    failed=1
+}
+if [[ "$failed" -eq 0 ]]; then
+    printf 'abi: '
+    grep -F '[PASS] NT registry ABI contracts' abi.out || failed=1
+fi
 if [[ -n "$winroot" && -s "$winroot/Windows/System32/ntdll.dll" ]]; then
     mkdir -p drive/Windows/System32
     ln -s "$winroot/Windows/System32/ntdll.dll" drive/Windows/System32/ntdll.dll
@@ -54,7 +71,8 @@ if [[ -n "$winroot" && -s "$winroot/Windows/System32/ntdll.dll" ]]; then
     cp nested.hive drive/other.hive
     python3 -B -c "open('drive/corrupt.hive','wb').write(b'bad!'*1050)"
     printf '%s\n' "LIBRARY ntdll.dll" EXPORTS NtWriteFile NtClose NtOpenKey \
-        NtQueryValueKey NtLoadKeyEx NtTerminateProcess >ntdll.def
+        NtCreateKey NtQueryKey NtEnumerateKey NtQueryValueKey NtSetValueKey \
+        NtLoadKeyEx NtRenameKey NtTerminateProcess >ntdll.def
     llvm-dlltool -m arm64 -d ntdll.def -l ntdll.lib
     clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
         -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Werror -Wno-unused-parameter \
@@ -72,6 +90,8 @@ if [[ -n "$winroot" && -s "$winroot/Windows/System32/ntdll.dll" ]]; then
     if [[ "$failed" -eq 0 ]]; then
         printf 'load-key: '
         grep -F '[PASS] NtLoadKeyEx app hive load, reuse, and error checks' load_key.out || failed=1
+        printf 'rename-key: '
+        grep -F '[PASS] NtRenameKey validation, access, and subtree checks' load_key.out || failed=1
     fi
 fi
 sha256sum -c hashes

@@ -1,4 +1,5 @@
 #include "ntkernel/cng.hpp"
+#include "ntkernel/object.hpp"
 #include "ntkernel/regf.hpp"
 #include "ntkernel/session.hpp"
 
@@ -424,6 +425,7 @@ void RegistryManager::ensure_seed_unlocked() {
         "\\Registry\\Machine\\Software\\Classes",
         "\\Registry\\Machine\\Security",
         "\\Registry\\Machine\\SAM",
+        "\\Registry\\Machine\\SAM\\SAM",
         "\\Registry\\User",
         "\\Registry\\User\\.Default",
         "\\Registry\\User\\.Default\\Software",
@@ -779,6 +781,14 @@ std::u16string RegistryManager::key_class(const std::string& normalized_path,
     return {};
 }
 
+uint32_t RegistryManager::key_flags(const std::string& normalized_path) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = overlay_.find(normalized_path);
+    if (it != overlay_.end() && it->second.exists && !it->second.deleted)
+        return it->second.key_flags;
+    return 0;
+}
+
 bool RegistryManager::open_key_ex(const std::string& parent_path,
     uint32_t parent_hive_id,
     uint32_t parent_cell,
@@ -828,7 +838,8 @@ bool RegistryManager::create_key_ex(const std::string& parent_path,
     uint32_t& out_hive_id,
     uint32_t& out_cell,
     uint32_t& out_disposition,
-    const std::u16string& key_class) {
+    const std::u16string& key_class,
+    uint32_t key_flags) {
     std::unique_lock<std::mutex> lk(mu_);
     ensure_seed_unlocked();
 
@@ -861,6 +872,7 @@ bool RegistryManager::create_key_ex(const std::string& parent_path,
         auto& node = overlay_[norm];
         node.has_key_class = true;
         node.key_class = key_class;
+        node.key_flags = key_flags;
     }
     out_full_path = norm;
     out_hive_id = in_hive ? hid : 0xFFF0u;
@@ -884,10 +896,14 @@ bool RegistryManager::delete_key(const std::string& full_path) {
     auto& node = overlay_[norm];
     node.exists = false;
     node.deleted = true;
-    node.has_key_class = true;
+    node.has_key_class = false;
     node.key_class.clear();
+    node.display_name.clear();
+    node.key_flags = 0;
     node.values.clear();
     node.value_order.clear();
+    node.child_order.clear();
+    node.child_set.clear();
 
     auto slash = norm.find_last_of('\\');
     if (slash != std::string::npos && slash > 0) {
@@ -909,6 +925,142 @@ bool RegistryManager::delete_key(const std::string& full_path) {
         SessionClient::instance().reg_mutate(2, norm, "", 0, nullptr, 0);
     }
     return true;
+}
+
+KeyRenameStatus RegistryManager::rename_key(const std::string& full_path,
+    const std::string& new_name,
+    std::string& out_new_path) {
+    out_new_path.clear();
+    if (full_path.empty() || new_name.empty()) return KeyRenameStatus::NotFound;
+    std::unique_lock<std::mutex> lk(mu_);
+    ensure_seed_unlocked();
+    std::string norm = normalize_reg_path("", full_path);
+    if (norm.empty()) return KeyRenameStatus::NotFound;
+    const size_t slash = norm.find_last_of('\\');
+    if (slash == std::string::npos || slash == 0) return KeyRenameStatus::Unsupported;
+    const std::string parent = norm.substr(0, slash);
+    const std::string old_leaf = norm.substr(slash + 1);
+    const std::string new_leaf = lower_ascii(new_name);
+    if (new_leaf.empty() || new_leaf.find('\\') != std::string::npos)
+        return KeyRenameStatus::Unsupported;
+    const std::string new_norm = parent + "\\" + new_leaf;
+    if (new_norm == norm) return KeyRenameStatus::Collision;
+
+    uint32_t hid = 0, cell = 0;
+    const bool in_hive = resolve_backing_hive_unlocked(norm, hid, cell);
+    if (in_hive) return KeyRenameStatus::Unsupported;
+    auto old_it = overlay_.find(norm);
+    if (old_it == overlay_.end() || !old_it->second.exists || old_it->second.deleted)
+        return KeyRenameStatus::NotFound;
+
+    uint32_t nhid = 0, ncell = 0;
+    if (resolve_backing_hive_unlocked(new_norm, nhid, ncell))
+        return KeyRenameStatus::Collision;
+    auto new_it = overlay_.find(new_norm);
+    if (new_it != overlay_.end() && new_it->second.exists && !new_it->second.deleted)
+        return KeyRenameStatus::Collision;
+
+    std::vector<std::pair<std::string, OverlayKeyNode>> moved;
+    for (auto it = overlay_.begin(); it != overlay_.end();) {
+        const std::string& key = it->first;
+        bool match = key == norm ||
+            (key.size() > norm.size() && key.compare(0, norm.size(), norm) == 0 &&
+            key[norm.size()] == '\\');
+        if (!match) {
+            ++it;
+            continue;
+        }
+        moved.push_back({key, std::move(it->second)});
+        it = overlay_.erase(it);
+    }
+    std::vector<std::string> old_paths;
+    old_paths.reserve(moved.size());
+    for (auto& entry : moved) {
+        const std::string& old_path = entry.first;
+        old_paths.push_back(old_path);
+        const std::string suffix = old_path.size() == norm.size()
+            ? std::string() : old_path.substr(norm.size());
+        std::string new_path = new_norm + suffix;
+        if (suffix.empty()) entry.second.display_name = new_name;
+        overlay_[new_path] = std::move(entry.second);
+    }
+    for (const auto& old_path : old_paths) {
+        auto& tomb = overlay_[old_path];
+        tomb.exists = false;
+        tomb.deleted = true;
+        tomb.has_key_class = false;
+        tomb.key_class.clear();
+        tomb.display_name.clear();
+        tomb.key_flags = 0;
+        tomb.values.clear();
+        tomb.value_order.clear();
+        tomb.deleted_values.clear();
+        tomb.child_order.clear();
+        tomb.child_set.clear();
+    }
+
+    auto pit = overlay_.find(parent);
+    if (pit == overlay_.end() || !pit->second.exists || pit->second.deleted) {
+        auto& pnode = overlay_[parent];
+        pnode.exists = true;
+        pnode.deleted = false;
+        if (pnode.display_name.empty()) {
+            const size_t pslash = parent.find_last_of('\\');
+            pnode.display_name = parent.substr(pslash == std::string::npos ? 0 : pslash + 1);
+        }
+        pit = overlay_.find(parent);
+    }
+    auto& pnode = pit->second;
+    pnode.child_set.erase(old_leaf);
+    bool replaced = false;
+    for (auto& c : pnode.child_order) {
+        if (lower_ascii(c) != old_leaf) continue;
+        if (!replaced) {
+            c = new_name;
+            replaced = true;
+        } else {
+            c.clear();
+        }
+    }
+    pnode.child_order.erase(
+        std::remove(pnode.child_order.begin(), pnode.child_order.end(), std::string()),
+        pnode.child_order.end());
+    if (!replaced) pnode.child_order.push_back(new_name);
+    pnode.child_set.insert(new_leaf);
+
+    for (auto it = tracked_key_objects_.begin(); it != tracked_key_objects_.end();) {
+        auto obj = it->lock();
+        if (!obj) {
+            it = tracked_key_objects_.erase(it);
+            continue;
+        }
+        ++it;
+        if (obj->type != NtObjectType::Key) continue;
+        const std::string& kp = obj->key_path;
+        if (kp == norm ||
+            (kp.size() > norm.size() && kp.compare(0, norm.size(), norm) == 0 &&
+            kp[norm.size()] == '\\')) {
+            obj->key_path = new_norm + kp.substr(norm.size());
+        }
+    }
+    out_new_path = new_norm;
+    lk.unlock();
+    cng_changed(new_norm);
+    return KeyRenameStatus::Ok;
+}
+
+void RegistryManager::track_key_object(const std::shared_ptr<NtObject>& obj) {
+    if (!obj) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    tracked_key_objects_.push_back(obj);
+}
+
+bool RegistryManager::tracks_key_object(const NtObject& obj) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& weak : tracked_key_objects_) {
+        if (weak.lock().get() == &obj) return true;
+    }
+    return false;
 }
 
 bool RegistryManager::set_value(const std::string& full_path,
@@ -954,6 +1106,7 @@ bool RegistryManager::delete_value(const std::string& full_path,
     std::string vlow = lower_ascii(value_name);
 
     bool had_overlay = false;
+    bool already_deleted = false;
     if (!norm.empty()) {
         auto it = overlay_.find(norm);
         if (it != overlay_.end()) {
@@ -964,6 +1117,8 @@ bool RegistryManager::delete_value(const std::string& full_path,
                     std::remove(it->second.value_order.begin(), it->second.value_order.end(), vlow),
                     it->second.value_order.end());
                 had_overlay = true;
+            } else if (it->second.deleted_values.count(vlow)) {
+                already_deleted = true;
             }
             it->second.deleted_values.insert(vlow);
         } else {
@@ -973,7 +1128,7 @@ bool RegistryManager::delete_value(const std::string& full_path,
     }
 
     bool had_hive = false;
-    if (hive_id != 0 && hive_id < 0xFFF0u) {
+    if (!had_overlay && !already_deleted && hive_id != 0 && hive_id < 0xFFF0u) {
         RegistryValue dummy{};
         for (const auto& mh : hives_) {
             if (mh.id == hive_id && mh.hive.query_value(key_cell, value_name, dummy)) {
