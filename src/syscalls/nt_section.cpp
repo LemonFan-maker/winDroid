@@ -46,26 +46,38 @@ std::string canonical_session_section_name(std::string s) {
     return s;
 }
 
-std::string resolve_section_name(uint64_t oa_va, ULONG* out_attrs = nullptr) {
-    if (oa_va < 0x10000ULL) return {};
-    const auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(oa_va);
-    if (out_attrs) *out_attrs = oa->Attributes;
-    if (oa->ObjectName < 0x10000ULL) return {};
-    const auto* us = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
-    if (us->Length == 0 || us->Buffer < 0x10000ULL) return {};
-    std::string rel = NtVfs::utf16_to_utf8(*us);
+NTSTATUS resolve_section_name(uint64_t oa_va, std::string& out_name,
+    ULONG* out_attrs = nullptr) {
+    out_name.clear();
+    if (oa_va == 0) return STATUS_SUCCESS;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(oa_va),
+        sizeof(OBJECT_ATTRIBUTES))) return STATUS_ACCESS_VIOLATION;
+    OBJECT_ATTRIBUTES oa{};
+    std::memcpy(&oa, reinterpret_cast<const void*>(oa_va), sizeof(oa));
+    if (out_attrs) *out_attrs = oa.Attributes;
+    if (!oa.ObjectName) return STATUS_SUCCESS;
+    const auto* us_ptr = reinterpret_cast<const UNICODE_STRING*>(oa.ObjectName);
+    if (!readable_user_buffer(us_ptr, sizeof(*us_ptr))) return STATUS_ACCESS_VIOLATION;
+    UNICODE_STRING us{};
+    std::memcpy(&us, us_ptr, sizeof(us));
+    if (us.Length == 0 || !us.Buffer) return STATUS_SUCCESS;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(us.Buffer), us.Length))
+        return STATUS_ACCESS_VIOLATION;
+    std::string rel = NtVfs::utf16_to_utf8(us);
     while (!rel.empty() && rel.back() == '\0') rel.pop_back();
-    if (rel.empty()) return {};
-    if (oa->RootDirectory != 0) {
-        auto root = ObjectManager::instance().get(oa->RootDirectory);
+    if (rel.empty()) return STATUS_SUCCESS;
+    if (oa.RootDirectory != 0) {
+        auto root = ObjectManager::instance().get(oa.RootDirectory);
         if (root && !root->name.empty()) {
             std::string full = root->name;
             if (full.back() != '\\' && rel.front() != '\\') full.push_back('\\');
             full += rel;
-            return canonical_session_section_name(std::move(full));
+            out_name = canonical_session_section_name(std::move(full));
+            return STATUS_SUCCESS;
         }
     }
-    return canonical_session_section_name(std::move(rel));
+    out_name = canonical_session_section_name(std::move(rel));
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
@@ -79,9 +91,17 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
     if (!handle_out) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (!writable_user_buffer(handle_out, sizeof(*handle_out)))
+        return STATUS_ACCESS_VIOLATION;
+    if (max_size_ptr && !readable_user_buffer(max_size_ptr, sizeof(*max_size_ptr)))
+        return STATUS_ACCESS_VIOLATION;
+    uint64_t max_size = 0;
+    if (max_size_ptr) std::memcpy(&max_size, max_size_ptr, sizeof(max_size));
 
     ULONG oa_attrs = 0;
-    std::string sec_name = resolve_section_name(oa_va, &oa_attrs);
+    std::string sec_name;
+    NTSTATUS oa_status = resolve_section_name(oa_va, sec_name, &oa_attrs);
+    if (oa_status != STATUS_SUCCESS) return oa_status;
     bool open_if = (oa_attrs & 0x00000080u) != 0;
     if (SyscallTable::instance().trace_enabled() && !sec_name.empty()) {
         std::fprintf(stderr, "    [CreateSection] name='%s' file=0x%llx\n",
@@ -117,7 +137,7 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
             return STATUS_INVALID_FILE_FOR_SECTION;
         }
         const auto fsize = static_cast<uint64_t>(st.st_size);
-        const uint64_t requested = max_size_ptr ? *max_size_ptr : 0;
+        const uint64_t requested = max_size;
         sec->section_size = requested ? requested : fsize;
         if (!sec->section_is_image) {
             if (!sec->section_size) {
@@ -142,7 +162,7 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
             }
         }
     } else {
-        uint64_t size = (max_size_ptr && *max_size_ptr > 0) ? *max_size_ptr : 65536ULL;
+        uint64_t size = max_size > 0 ? max_size : 65536ULL;
         if (!sec_name.empty() && SessionClient::instance().is_connected()) {
             int mfd = static_cast<int>(::syscall(SYS_memfd_create, "windroid_section", 0));
             if (mfd < 0 || ::ftruncate(mfd, static_cast<off_t>(size)) != 0) {
@@ -202,15 +222,28 @@ NTSTATUS sys_NtCreateSection(TrapFrame& tf) {
 NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
     const ULONG access = static_cast<ULONG>(arg_at(tf, 1));
     auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
-    auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(arg_at(tf, 2));
-    if (!handle_out || !oa || !oa->ObjectName) {
+    uint64_t oa_va = arg_at(tf, 2);
+    auto* oa_ptr = reinterpret_cast<const OBJECT_ATTRIBUTES*>(oa_va);
+    if (!handle_out || !oa_ptr) {
         return STATUS_INVALID_PARAMETER;
     }
-    const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
-    std::string name = NtVfs::utf16_to_utf8(*ustr);
+    if (!writable_user_buffer(handle_out, sizeof(*handle_out)))
+        return STATUS_ACCESS_VIOLATION;
+    if (!readable_user_buffer(oa_ptr, sizeof(*oa_ptr)))
+        return STATUS_ACCESS_VIOLATION;
+    OBJECT_ATTRIBUTES oa{};
+    std::memcpy(&oa, oa_ptr, sizeof(oa));
+    if (!oa.ObjectName) return STATUS_INVALID_PARAMETER;
+    const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa.ObjectName);
+    if (!readable_user_buffer(ustr, sizeof(*ustr))) return STATUS_ACCESS_VIOLATION;
+    UNICODE_STRING us{};
+    std::memcpy(&us, ustr, sizeof(us));
+    if (us.Length && !readable_user_buffer(reinterpret_cast<const void*>(us.Buffer), us.Length))
+        return STATUS_ACCESS_VIOLATION;
+    std::string name = NtVfs::utf16_to_utf8(us);
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [OpenSection] name='%s' root=0x%llx\n",
-            name.c_str(), static_cast<unsigned long long>(oa->RootDirectory));
+            name.c_str(), static_cast<unsigned long long>(oa.RootDirectory));
     }
 
     if (name == "\\Windows\\SharedSection" || name == "\\Sessions\\1\\Windows\\SharedSection" ||
@@ -223,7 +256,7 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
         }
         {
             constexpr uint64_t kSrvBase = 0x7F000000ULL;
-            void* sm = ::mmap(nullptr, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            void* sm = host_mmap(nullptr, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
             if (sm != MAP_FAILED) {
                 auto* b = reinterpret_cast<uint8_t*>(sm);
                 std::memset(b, 0, kSharedSize);
@@ -258,7 +291,7 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
                 uint64_t ini_srv = kSrvBase + 0x1400ULL;
                 std::memcpy(b + 0x0100 + 0x170, &ini_srv, 8); // IniFileMapping
                 std::memcpy(b + 0x0100 + 0x9E8, &bssd_srv, 8);
-                ::munmap(sm, kSharedSize);
+                host_munmap(sm, kSharedSize);
             }
         }
         auto sec = std::make_shared<NtObject>();
@@ -271,7 +304,9 @@ NTSTATUS sys_NtOpenSection(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
-    std::string full_name = resolve_section_name(arg_at(tf, 2));
+    std::string full_name;
+    NTSTATUS oa_status = resolve_section_name(oa_va, full_name);
+    if (oa_status != STATUS_SUCCESS) return oa_status;
     if (!full_name.empty()) {
         if (auto existing = ObjectManager::instance().find_named(full_name, NtObjectType::Section)) {
             *handle_out = ObjectManager::instance().insert(existing, access);
@@ -307,6 +342,10 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
     if (!base_ptr || !view_size_ptr) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (!writable_user_buffer(base_ptr, sizeof(*base_ptr)) ||
+        !writable_user_buffer(view_size_ptr, sizeof(*view_size_ptr)) ||
+        (offset_ptr && !readable_user_buffer(offset_ptr, sizeof(*offset_ptr))))
+        return STATUS_ACCESS_VIOLATION;
 
     auto sec = ObjectManager::instance().get(sec_handle);
     if (!sec || sec->type != NtObjectType::Section) {
@@ -373,10 +412,10 @@ NTSTATUS sys_NtMapViewOfSection(TrapFrame& tf) {
     int prot = VirtualMemoryManager::nt_protect_to_posix(win_protect);
     void* mapped = MAP_FAILED;
     if (*base_ptr != 0 && *base_ptr < 0x00007FFFFFFE0000ULL) {
-        mapped = ::mmap(reinterpret_cast<void*>(*base_ptr), len, prot, MAP_SHARED, sec->fd, static_cast<off_t>(off));
+        mapped = host_mmap(reinterpret_cast<void*>(*base_ptr), len, prot, MAP_SHARED, sec->fd, static_cast<off_t>(off));
     }
     if (mapped == MAP_FAILED || reinterpret_cast<uint64_t>(mapped) >= 0x00007FFFFFFE0000ULL) {
-        if (mapped != MAP_FAILED) ::munmap(mapped, len);
+        if (mapped != MAP_FAILED) host_munmap(mapped, len);
         mapped = mmap_win_va(len, prot, MAP_SHARED, sec->fd, static_cast<off_t>(off), 65536);
         if (mapped == MAP_FAILED) {
             mapped = mmap_win_va(len, prot, MAP_PRIVATE, sec->fd, static_cast<off_t>(off), 65536);
@@ -402,6 +441,8 @@ NTSTATUS sys_NtQuerySection(TrapFrame& tf) {
 
     auto sec = ObjectManager::instance().get(sec_h);
     if (!sec || sec->type != NtObjectType::Section) return STATUS_INVALID_HANDLE;
+    if (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len)))
+        return STATUS_ACCESS_VIOLATION;
 
     if (info_cls == 0) {
         struct SECTION_BASIC_INFORMATION {
@@ -410,8 +451,11 @@ NTSTATUS sys_NtQuerySection(TrapFrame& tf) {
             ULONG Padding;
             uint64_t MaximumSize;
         };
+        const bool can_write = buf && buf_len >= sizeof(SECTION_BASIC_INFORMATION);
+        if (can_write && !writable_user_buffer(buf, sizeof(SECTION_BASIC_INFORMATION)))
+            return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = sizeof(SECTION_BASIC_INFORMATION);
-        if (!buf || buf_len < sizeof(SECTION_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!can_write) return STATUS_INFO_LENGTH_MISMATCH;
         SECTION_BASIC_INFORMATION sbi{};
         sbi.AllocationAttributes = sec->section_is_image ? SEC_IMAGE : 0x08000000u;
         sbi.MaximumSize = sec->section_size;
@@ -442,8 +486,11 @@ NTSTATUS sys_NtQuerySection(TrapFrame& tf) {
         };
         static_assert(sizeof(SECTION_IMAGE_INFORMATION) == 0x40);
 
+        const bool can_write = buf && buf_len >= sizeof(SECTION_IMAGE_INFORMATION);
+        if (can_write && !writable_user_buffer(buf, sizeof(SECTION_IMAGE_INFORMATION)))
+            return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = sizeof(SECTION_IMAGE_INFORMATION);
-        if (!buf || buf_len < sizeof(SECTION_IMAGE_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!can_write) return STATUS_INFO_LENGTH_MISMATCH;
         if (!sec->section_is_image || sec->host_path.empty()) return STATUS_SECTION_NOT_IMAGE;
 
         std::ifstream f(sec->host_path, std::ios::binary);

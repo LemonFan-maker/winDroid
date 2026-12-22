@@ -60,13 +60,13 @@ void refresh_kuser_shared_data_time(KUSER_SHARED_DATA* data) {
 }
 
 KUSER_SHARED_DATA* map_kuser_shared_data() {
-    void* addr = mmap(reinterpret_cast<void*>(KUSER_SHARED_DATA_ADDR),
+    void* addr = host_mmap(reinterpret_cast<void*>(KUSER_SHARED_DATA_ADDR),
         sizeof(KUSER_SHARED_DATA),
         PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
         -1, 0);
     if (addr == MAP_FAILED) {
-        addr = mmap(reinterpret_cast<void*>(KUSER_SHARED_DATA_ADDR),
+        addr = host_mmap(reinterpret_cast<void*>(KUSER_SHARED_DATA_ADDR),
             sizeof(KUSER_SHARED_DATA),
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
@@ -173,7 +173,7 @@ bool load_pe64_image(const std::string& file_path,
 
     void* mapped = MAP_FAILED;
     if (pref_base != 0 && pref_base < 0x00006F0000000000ULL && (pref_base & 0xFFFFULL) == 0) {
-        mapped = mmap(reinterpret_cast<void*>(pref_base),
+        mapped = host_mmap(reinterpret_cast<void*>(pref_base),
             image_size,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
@@ -278,7 +278,7 @@ bool load_pe64_image(const std::string& file_path,
         const uint64_t sec_start = actual_base + sec.VirtualAddress;
         const uint64_t page_start = sec_start & ~(static_cast<uint64_t>(page_size) - 1);
         const size_t page_len = align_up((sec_start - page_start) + sec_span, page_size);
-        mprotect(reinterpret_cast<void*>(page_start), page_len, prot);
+        host_mprotect(reinterpret_cast<void*>(page_start), page_len, prot);
 
         if (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) {
             out_image.exec_ranges.emplace_back(sec_start, sec_start + sec_span);
@@ -531,7 +531,7 @@ static PVOID build_comctl32_actctx(const std::string& exe_path) {
         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
     if (mem == MAP_FAILED) return 0;
     std::memcpy(mem, buf.data(), total_sz);
-    mprotect(mem, map_sz, PROT_READ);
+    host_mprotect(mem, map_sz, PROT_READ);
     return reinterpret_cast<PVOID>(mem);
 }
 
@@ -701,7 +701,7 @@ bool setup_guest_process_env(GuestProcessContext& ctx,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, 65536);
                 if (mem == MAP_FAILED) continue;
                 ifs.read(reinterpret_cast<char*>(mem), static_cast<std::streamsize>(sz));
-                mprotect(mem, align_up(sz, 4096), PROT_READ);
+                host_mprotect(mem, align_up(sz, 4096), PROT_READ);
                 return reinterpret_cast<PVOID>(mem);
             }
             return 0;

@@ -1,4 +1,5 @@
 #include "ntkernel/drm_panthor.hpp"
+#include "ntkernel/vm.hpp"
 
 #include <bit>
 #include <cstdio>
@@ -111,7 +112,7 @@ PanthorDrmBackend& PanthorDrmBackend::instance() {
 
 PanthorDrmBackend::~PanthorDrmBackend() {
     if (bo_map_ && bo_map_ != MAP_FAILED && stats_.bo_size > 0) {
-        ::munmap(bo_map_, stats_.bo_size);
+        host_munmap(bo_map_, stats_.bo_size);
         bo_map_ = nullptr;
     }
     if (stats_.dmabuf_fd >= 0) {
@@ -254,7 +255,7 @@ bool PanthorDrmBackend::allocate_scanout_bo(uint32_t width, uint32_t height) {
         return false;
     }
 
-    void* ptr = ::mmap(nullptr, static_cast<size_t>(bo.size),
+    void* ptr = host_mmap(nullptr, static_cast<size_t>(bo.size),
         PROT_READ | PROT_WRITE, MAP_SHARED,
         drm_fd_, static_cast<off_t>(mmo.offset));
     if (ptr == MAP_FAILED) {

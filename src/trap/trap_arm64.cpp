@@ -1,5 +1,6 @@
 #include <ctime>
 #include "ntkernel/trap.hpp"
+#include "ntkernel/vm.hpp"
 #include "ntkernel/syscall.hpp"
 
 #include <algorithm>
@@ -320,7 +321,7 @@ size_t patch_svc_in_range(uint64_t start, size_t len) {
     const size_t aligned_len =
         ((start + len - aligned_start) + page_size - 1) & ~(page_size - 1);
 
-    if (mprotect(reinterpret_cast<void*>(aligned_start),
+    if (host_mprotect(reinterpret_cast<void*>(aligned_start),
         aligned_len,
         PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         return 0;
@@ -348,7 +349,7 @@ size_t patch_svc_in_range(uint64_t start, size_t len) {
             reinterpret_cast<char*>(start + len));
     }
 
-    mprotect(reinterpret_cast<void*>(aligned_start), aligned_len, PROT_READ | PROT_EXEC);
+    host_mprotect(reinterpret_cast<void*>(aligned_start), aligned_len, PROT_READ | PROT_EXEC);
     return patched;
 }
 

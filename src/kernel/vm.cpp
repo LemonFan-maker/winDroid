@@ -28,6 +28,9 @@ inline uint64_t align_down(uint64_t v, size_t a) {
 
 std::mutex write_mutex;
 std::vector<PendingUserWrite*> pending_writes;
+std::mutex g_host_maps_mu;
+std::vector<VmRegion> g_host_maps;
+bool g_host_maps_valid = false;
 std::mutex g_win_va_mu;
 std::atomic<uint64_t> g_win_va_cursor{0x00006F0000000000ULL};
 struct WinVaFreeRange {
@@ -65,8 +68,34 @@ void remember_win_va_range(uint64_t base, size_t size) {
 }
 }
 
+void invalidate_host_mappings() {
+    std::lock_guard<std::mutex> lk(g_host_maps_mu);
+    g_host_maps_valid = false;
+}
+
+void* host_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    std::lock_guard<std::mutex> lk(g_host_maps_mu);
+    void* p = ::mmap(addr, length, prot, flags, fd, offset);
+    if (p != MAP_FAILED) g_host_maps_valid = false;
+    return p;
+}
+
+int host_munmap(void* addr, size_t length) {
+    std::lock_guard<std::mutex> lk(g_host_maps_mu);
+    const int rc = ::munmap(addr, length);
+    if (rc == 0) g_host_maps_valid = false;
+    return rc;
+}
+
+int host_mprotect(void* addr, size_t length, int prot) {
+    std::lock_guard<std::mutex> lk(g_host_maps_mu);
+    const int rc = ::mprotect(addr, length, prot);
+    g_host_maps_valid = false;
+    return rc;
+}
+
 bool unmap_win_va_range(uint64_t base, size_t size) {
-    if (::munmap(reinterpret_cast<void*>(base), size) != 0) return false;
+    if (host_munmap(reinterpret_cast<void*>(base), size) != 0) return false;
     remember_win_va_range(base, size);
     return true;
 }
@@ -132,10 +161,10 @@ void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t
             continue;
         }
 
-        void* p = mmap(reinterpret_cast<void*>(candidate), map_size, prot,
+        void* p = host_mmap(reinterpret_cast<void*>(candidate), map_size, prot,
             flags | MAP_FIXED_NOREPLACE, fd, offset);
         if (p == MAP_FAILED || reinterpret_cast<uint64_t>(p) != candidate) {
-            if (p != MAP_FAILED) munmap(p, map_size);
+            if (p != MAP_FAILED) host_munmap(p, map_size);
             continue;
         }
 
@@ -164,7 +193,7 @@ void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t
         uint64_t candidate = align_down(cur - map_size, gran);
         g_win_va_cursor.store(candidate, std::memory_order_relaxed);
 
-        void* p = mmap(reinterpret_cast<void*>(candidate), map_size, prot, flags, fd, offset);
+        void* p = host_mmap(reinterpret_cast<void*>(candidate), map_size, prot, flags, fd, offset);
         if (p == MAP_FAILED) {
             continue;
         }
@@ -172,11 +201,11 @@ void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t
         if (addr < 0x00007FFFFFFE0000ULL && (addr & (gran - 1)) == 0) {
             return p;
         }
-        munmap(p, map_size);
+        host_munmap(p, map_size);
     }
 
     uint64_t fallback = align_down(g_win_va_cursor.fetch_sub(align_up(map_size + gran, gran)) - map_size, gran);
-    void* p = mmap(reinterpret_cast<void*>(fallback), map_size, prot, flags | MAP_FIXED_NOREPLACE, fd, offset);
+    void* p = host_mmap(reinterpret_cast<void*>(fallback), map_size, prot, flags | MAP_FIXED_NOREPLACE, fd, offset);
     return p;
 }
 
@@ -219,7 +248,7 @@ NTSTATUS VirtualMemoryManager::allocate(uint64_t& base_addr,
         size_t commit_size = align_up((base_addr - aligned_base) + region_size, ps);
         for (auto& r : regions_) {
             if (aligned_base >= r.base && aligned_base + commit_size <= r.base + r.size) {
-                if (mprotect(reinterpret_cast<void*>(aligned_base), commit_size, posix_prot) != 0) {
+                if (host_mprotect(reinterpret_cast<void*>(aligned_base), commit_size, posix_prot) != 0) {
                     return STATUS_NO_MEMORY;
                 }
                 if (posix_prot & PROT_EXEC) {
@@ -232,7 +261,7 @@ NTSTATUS VirtualMemoryManager::allocate(uint64_t& base_addr,
                 return STATUS_SUCCESS;
             }
         }
-        if (mprotect(reinterpret_cast<void*>(aligned_base), commit_size, posix_prot) == 0) {
+        if (host_mprotect(reinterpret_cast<void*>(aligned_base), commit_size, posix_prot) == 0) {
             if (posix_prot & PROT_EXEC) {
                 patch_svc_in_range(aligned_base, commit_size);
             }
@@ -249,7 +278,7 @@ NTSTATUS VirtualMemoryManager::allocate(uint64_t& base_addr,
 
     if (base_addr != 0) {
         uint64_t aligned_hint = align_down(base_addr, kGranularity);
-        mapped = mmap(reinterpret_cast<void*>(aligned_hint),
+        mapped = host_mmap(reinterpret_cast<void*>(aligned_hint),
             reserve_size, posix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
 
@@ -257,7 +286,7 @@ NTSTATUS VirtualMemoryManager::allocate(uint64_t& base_addr,
         reinterpret_cast<uint64_t>(mapped) >= 0x00007FFFFFFE0000ULL ||
         (reinterpret_cast<uint64_t>(mapped) & (kGranularity - 1)) != 0) {
         if (mapped != MAP_FAILED) {
-            munmap(mapped, reserve_size);
+            host_munmap(mapped, reserve_size);
         }
         mapped = mmap_win_va(reserve_size, posix_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, kGranularity);
         if (mapped == MAP_FAILED) {
@@ -308,7 +337,7 @@ NTSTATUS VirtualMemoryManager::free(uint64_t& base_addr,
         uint64_t aligned_base = align_down(base_addr, ps);
         size_t aligned_size = region_size ? align_up(region_size, ps) : it->size;
         auto guard = PendingUserWrite::revoke(aligned_base, aligned_size);
-        mprotect(reinterpret_cast<void*>(aligned_base), aligned_size, PROT_NONE);
+        host_mprotect(reinterpret_cast<void*>(aligned_base), aligned_size, PROT_NONE);
         madvise(reinterpret_cast<void*>(aligned_base), aligned_size, MADV_DONTNEED);
         base_addr = aligned_base;
         region_size = aligned_size;
@@ -342,7 +371,7 @@ NTSTATUS VirtualMemoryManager::protect(uint64_t& base_addr,
 
     std::unique_lock<std::mutex> guard;
     if (!(posix_prot & PROT_WRITE)) guard = PendingUserWrite::revoke(aligned_base, aligned_size);
-    if (mprotect(reinterpret_cast<void*>(aligned_base), aligned_size, posix_prot) != 0) {
+    if (host_mprotect(reinterpret_cast<void*>(aligned_base), aligned_size, posix_prot) != 0) {
         return STATUS_ACCESS_VIOLATION;
     }
 
@@ -377,14 +406,27 @@ bool parse_mapping(const char* line, size_t size, VmRegion& region) {
 }
 
 bool scan_host_mappings(uint64_t address, size_t length, int access, VmRegion* out) {
-    FILE* maps = std::fopen("/proc/self/maps", "r");
-    if (!maps) return false;
-    char* line = nullptr;
-    size_t capacity = 0;
+    std::lock_guard<std::mutex> lk(g_host_maps_mu);
+    if (!g_host_maps_valid) {
+        g_host_maps.clear();
+        FILE* maps = std::fopen("/proc/self/maps", "r");
+        if (!maps) return false;
+        char* line = nullptr;
+        size_t capacity = 0;
+        for (ssize_t size; (size = getline(&line, &capacity, maps)) > 0;) {
+            VmRegion region{};
+            if (parse_mapping(line, static_cast<size_t>(size), region)) {
+                g_host_maps.push_back(region);
+            }
+        }
+        const bool bad = std::ferror(maps) != 0;
+        std::free(line);
+        std::fclose(maps);
+        if (bad) return false;
+        g_host_maps_valid = true;
+    }
     bool found = false;
-    for (ssize_t size; (size = getline(&line, &capacity, maps)) > 0;) {
-        VmRegion region{};
-        if (!parse_mapping(line, static_cast<size_t>(size), region)) continue;
+    for (const auto& region : g_host_maps) {
         if (address < region.base) break;
         if (address - region.base >= region.size) continue;
         if (out) {
@@ -401,8 +443,6 @@ bool scan_host_mappings(uint64_t address, size_t length, int access, VmRegion* o
         }
         address += span;
     }
-    std::free(line);
-    std::fclose(maps);
     return found;
 }
 

@@ -19,6 +19,10 @@ struct VmRegion {
 
 void* mmap_win_va(size_t size, int prot, int flags, int fd, off_t offset, size_t alignment = 65536);
 bool unmap_win_va_range(uint64_t base, size_t size);
+void invalidate_host_mappings();
+void* host_mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset);
+int host_munmap(void* addr, size_t length);
+int host_mprotect(void* addr, size_t length, int prot);
 
 bool readable_user_buffer(const void* buffer, size_t length);
 bool writable_user_buffer(const void* buffer, size_t length);
