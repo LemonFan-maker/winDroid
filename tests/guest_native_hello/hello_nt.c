@@ -79,6 +79,7 @@ DEFINE_NT_SYSCALL(NtQueryInformationProcess_raw, 0x0019)
 DEFINE_NT_SYSCALL(NtSetInformationProcess_raw, 0x001C)
 DEFINE_NT_SYSCALL(NtFreeVirtualMemory_raw, 0x001E)
 DEFINE_NT_SYSCALL(NtQueryInformationToken_raw, 0x0021)
+DEFINE_NT_SYSCALL(NtQueryVirtualMemory_raw, 0x0023)
 DEFINE_NT_SYSCALL(NtSetInformationFile_raw, 0x0027)
 DEFINE_NT_SYSCALL(NtMapViewOfSection_raw, 0x0028)
 DEFINE_NT_SYSCALL(NtUnmapViewOfSection_raw, 0x002A)
@@ -90,16 +91,20 @@ DEFINE_NT_SYSCALL(NtOpenFile_raw, 0x0033)
 DEFINE_NT_SYSCALL(NtDelayExecution_raw, 0x0034)
 DEFINE_NT_SYSCALL(NtQuerySystemInformation_raw, 0x0036)
 DEFINE_NT_SYSCALL(NtFsControlFile_raw, 0x0039)
+DEFINE_NT_SYSCALL(NtWriteVirtualMemory_raw, 0x003A)
 DEFINE_NT_SYSCALL(NtDuplicateObject_raw, 0x003C)
+DEFINE_NT_SYSCALL(NtReadVirtualMemory_raw, 0x003F)
 DEFINE_NT_SYSCALL(NtOpenEvent_raw, 0x0040)
 DEFINE_NT_SYSCALL(NtContinue_raw, 0x0043)
 DEFINE_NT_SYSCALL(NtCreateEvent_raw, 0x0048)
 DEFINE_NT_SYSCALL(NtCreateSection_raw, 0x004A)
+DEFINE_NT_SYSCALL(NtProtectVirtualMemory_raw, 0x0050)
 DEFINE_NT_SYSCALL(NtTerminateThread_raw, 0x0053)
 DEFINE_NT_SYSCALL(NtCreateFile_raw, 0x0055)
 DEFINE_NT_SYSCALL(NtQuerySystemTime_raw, 0x005A)
 DEFINE_NT_SYSCALL(NtWaitForMultipleObjects_raw, 0x005B)
 DEFINE_NT_SYSCALL(NtAllocateReserveObject_raw, 0x0074)
+DEFINE_NT_SYSCALL(NtAllocateVirtualMemoryEx_raw, 0x0078)
 DEFINE_NT_SYSCALL(NtAlpcConnectPortEx_raw, 0x007C)
 DEFINE_NT_SYSCALL(NtAlpcCreatePort_raw, 0x007D)
 DEFINE_NT_SYSCALL(NtAlpcConnectPort_raw, 0x007E)
@@ -111,8 +116,11 @@ DEFINE_NT_SYSCALL(NtCreateSemaphore_raw, 0x00C2)
 DEFINE_NT_SYSCALL(NtCreateWorkerFactory_raw, 0x00D5)
 DEFINE_NT_SYSCALL(NtQuerySystemInformationEx_raw, 0x016E)
 DEFINE_NT_SYSCALL(NtReleaseWorkerFactoryWorker_raw, 0x017E)
+DEFINE_NT_SYSCALL(NtSetInformationKey_raw, 0x01AA)
 DEFINE_NT_SYSCALL(NtSetInformationVirtualMemory_raw, 0x01B0)
+DEFINE_NT_SYSCALL(NtSetInformationWorkerFactory_raw, 0x01B1)
 DEFINE_NT_SYSCALL(NtSetIoCompletion_raw, 0x01B3)
+DEFINE_NT_SYSCALL(NtQueryInformationWorkerFactory_raw, 0x015B)
 DEFINE_NT_SYSCALL(NtShutdownWorkerFactory_raw, 0x01C7)
 DEFINE_NT_SYSCALL(NtWaitForWorkViaWorkerFactory_raw, 0x01E6)
 
@@ -145,6 +153,52 @@ typedef struct {
     ULONG TlsIndex;
     THREAD_TLS_INFO ThreadData[2];
 } PROCESS_TLS_INFO_2;
+
+typedef struct {
+    uint64_t address;
+    uint64_t bytes;
+} VM_RANGE_ENTRY;
+
+typedef struct {
+    uint64_t lowest;
+    uint64_t highest;
+    uint64_t alignment;
+} VM_ADDRESS_REQUIREMENTS;
+
+typedef struct {
+    uint64_t type;
+    uint64_t value;
+} VM_EXTENDED_PARAMETER;
+
+typedef struct {
+    void* base_address;
+    void* allocation_base;
+    ULONG allocation_protect;
+    USHORT partition_id;
+    USHORT padding0;
+    SIZE_T region_size;
+    ULONG state;
+    ULONG protect;
+    ULONG type;
+    ULONG padding1;
+} VM_MBI;
+
+typedef struct {
+    void* allocation_base;
+    ULONG allocation_protect;
+    ULONG region_type;
+    SIZE_T region_size;
+    SIZE_T commit_size;
+    uint64_t partition_id;
+    uint64_t node_preference;
+} VM_REGION_INFO;
+
+typedef struct {
+    void* image_base;
+    SIZE_T size_of_image;
+    ULONG image_flags;
+    ULONG padding;
+} VM_IMAGE_INFO;
 
 static void wf_worker_entry(uint64_t param) {
     uint8_t* teb = 0;
@@ -423,6 +477,978 @@ static void after_nt_continue(uint64_t magic64) {
 static NTSTATUS wait_pair(HANDLE* events, ULONG mode, int64_t timeout) {
     return NtWaitForMultipleObjects_raw(2, (uint64_t)events, mode, 0,
         (uint64_t)&timeout, 0, 0, 0, 0, 0, 0);
+}
+
+static void vm_abi_fill(void* buf, uint64_t len, uint8_t value) {
+    uint8_t* p = (uint8_t*)buf;
+    for (uint64_t i = 0; i < len; ++i) p[i] = value;
+}
+
+static int vm_abi_all(const void* buf, uint64_t len, uint8_t value) {
+    const uint8_t* p = (const uint8_t*)buf;
+    for (uint64_t i = 0; i < len; ++i) {
+        if (p[i] != value) return 0;
+    }
+    return 1;
+}
+
+static uint64_t vm_abi_make_guard(HANDLE out) {
+    uint64_t base = 0;
+    SIZE_T size = 0x2000;
+    if (NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0 || !base || size < 0x2000)
+        fail_and_exit(out, "VM ABI guard allocation failed", 160);
+    uint64_t pbase = base + 0x1000;
+    SIZE_T psize = 0x1000;
+    ULONG old = 0;
+    if (NtProtectVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pbase, (uint64_t)&psize,
+            1, (uint64_t)&old, 0, 0, 0, 0, 0, 0) != 0 ||
+        pbase != base + 0x1000 || psize != 0x1000 || old != 4)
+        fail_and_exit(out, "VM ABI guard protection failed", 160);
+    return base;
+}
+
+static void vm_abi_release(HANDLE out, uint64_t base, int code, const char* what) {
+    uint64_t b = base;
+    SIZE_T s = 0;
+    if (NtFreeVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&b, (uint64_t)&s,
+            0x8000, 0, 0, 0, 0, 0, 0, 0) != 0 || b != base || !s)
+        fail_and_exit(out, what, code);
+}
+
+static void test_vm_abi_contract(HANDLE out) {
+    HANDLE ev = 0;
+    if (NtCreateEvent_raw((uint64_t)&ev, 0x1f0003, 0, 1, 0, 0, 0, 0, 0, 0, 0) != 0 || !ev)
+        fail_and_exit(out, "VM ABI event setup failed", 160);
+    uint64_t guard_base = vm_abi_make_guard(out);
+    uint8_t* guard = (uint8_t*)(guard_base + 0x1000);
+
+    uint64_t qbase = 0;
+    SIZE_T qsize = 0x1234;
+    if (NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&qbase, 0,
+            (uint64_t)&qsize, 0x3000, 4, 0, 0, 0, 0, 0) != 0 || !qbase || qsize < 0x1234)
+        fail_and_exit(out, "VM ABI query allocation failed", 160);
+
+    uint64_t base = 0;
+    SIZE_T size = 0x1000;
+    ULONG old = 0xdeadbeefu;
+    if ((uint32_t)NtAllocateVirtualMemory_raw(0, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        base != 0 || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory null handle mismatch", 161);
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)ev, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        base != 0 || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory event handle mismatch", 161);
+    base = 0;
+    size = 0;
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc000000du ||
+        base != 0 || size != 0)
+        fail_and_exit(out, "NtAllocateVirtualMemory zero size mismatch", 161);
+    base = 0;
+    size = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 3, 0, 0, 0, 0, 0) != 0xc0000045u ||
+        base != 0 || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory protect validation mismatch", 161);
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x20003000u, 4, 0, 0, 0, 0, 0) != 0xc00000bbu ||
+        base != 0 || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory unsupported flags mismatch", 161);
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x40001000u, 4, 0, 0, 0, 0, 0) != 0xc000000du ||
+        base != 0 || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory placeholder mismatch", 161);
+    size = 0xfffffffffffff001ULL;
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc0000017u ||
+        base != 0 || size != 0xfffffffffffff001ULL)
+        fail_and_exit(out, "NtAllocateVirtualMemory size overflow mismatch", 161);
+    base = 0;
+    size = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base,
+            22, (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc000000du ||
+        base != 0 || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory ZeroBits validation mismatch", 161);
+    base = 1;
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc000000du ||
+        base != 1 || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory low base mismatch", 161);
+    base = 0x00007FFFFFFF0000ULL;
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc000000du ||
+        base != 0x00007FFFFFFF0000ULL || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory high base mismatch", 161);
+    base = 0x00007FFFFFFEFFF0ULL;
+    if ((uint32_t)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&base, 0,
+            (uint64_t)&size, 0x3000, 4, 0, 0, 0, 0, 0) != 0xc000000du ||
+        base != 0x00007FFFFFFEFFF0ULL || size != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemory base span mismatch", 161);
+
+    uint64_t pb = qbase;
+    SIZE_T ps = qsize;
+    old = 0xdeadbeefu;
+    if ((uint32_t)NtProtectVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pb,
+            (uint64_t)&ps, 4, 0, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        pb != qbase || ps != qsize || old != 0xdeadbeefu)
+        fail_and_exit(out, "NtProtectVirtualMemory null old mismatch", 162);
+    static const ULONG bad_prots[] = {0, 3, 0x1000};
+    for (uint32_t i = 0; i < 3; ++i) {
+        pb = qbase;
+        ps = 0x1000;
+        old = 0xdeadbeefu;
+        if ((uint32_t)NtProtectVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pb,
+                (uint64_t)&ps, bad_prots[i], (uint64_t)&old, 0, 0, 0, 0, 0, 0) !=
+                0xc0000045u || pb != qbase || ps != 0x1000 || old != 0xdeadbeefu)
+            fail_and_exit(out, "NtProtectVirtualMemory invalid protection mismatch", 162);
+    }
+    pb = qbase;
+    ps = 0x1000;
+    old = 0xdeadbeefu;
+    if ((uint32_t)NtProtectVirtualMemory_raw(0, (uint64_t)&pb, (uint64_t)&ps,
+            4, (uint64_t)&old, 0, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        pb != qbase || ps != 0x1000 || old != 0xdeadbeefu)
+        fail_and_exit(out, "NtProtectVirtualMemory null handle mismatch", 162);
+    if ((uint32_t)NtProtectVirtualMemory_raw((uint64_t)ev, (uint64_t)&pb,
+            (uint64_t)&ps, 4, (uint64_t)&old, 0, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        pb != qbase || ps != 0x1000 || old != 0xdeadbeefu)
+        fail_and_exit(out, "NtProtectVirtualMemory event handle mismatch", 162);
+    pb = qbase;
+    ps = 0x1000;
+    old = 0xdeadbeefu;
+    if ((uint32_t)NtProtectVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pb,
+            (uint64_t)&ps, 4, (uint64_t)(guard - 2), 0, 0, 0, 0, 0, 0) !=
+            0xc0000005u || pb != qbase || ps != 0x1000 || old != 0xdeadbeefu)
+        fail_and_exit(out, "NtProtectVirtualMemory guard old mismatch", 162);
+    pb = qbase;
+    ps = 0x1000;
+    old = 0;
+    if (NtProtectVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pb, (uint64_t)&ps,
+            1, (uint64_t)&old, 0, 0, 0, 0, 0, 0) != 0 ||
+        pb != qbase || ps != 0x1000 || old != 4)
+        fail_and_exit(out, "NtProtectVirtualMemory RW->RO mismatch", 162);
+    pb = qbase;
+    ps = 0x1000;
+    old = 0;
+    if (NtProtectVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pb, (uint64_t)&ps,
+            4, (uint64_t)&old, 0, 0, 0, 0, 0, 0) != 0 ||
+        pb != qbase || ps != 0x1000 || old != 1)
+        fail_and_exit(out, "NtProtectVirtualMemory RO->RW mismatch", 162);
+
+    uint8_t mbi_raw[56] __attribute__((aligned(16)));
+    SIZE_T ret = 0;
+    VM_MBI* mbi = (VM_MBI*)mbi_raw;
+    vm_abi_fill(mbi_raw, sizeof(mbi_raw), 0xa5);
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0, (uint64_t)mbi_raw,
+            48, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != 48 ||
+        mbi->base_address != (void*)qbase || mbi->allocation_base != (void*)qbase ||
+        mbi->allocation_protect != 4 || mbi->region_size < 0x1000 ||
+        mbi->state != 0x3000 || mbi->protect != 4 || mbi->type != 0x20000 ||
+        mbi_raw[48] != 0xa5 || mbi_raw[55] != 0xa5)
+        fail_and_exit(out, "NtQueryVirtualMemory class0 basic mismatch", 165);
+    ret = 0x11111111u;
+    vm_abi_fill(mbi_raw, sizeof(mbi_raw), 0xa5);
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0, 0, 0,
+            (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000004u || ret != 48 ||
+        !vm_abi_all(mbi_raw, sizeof(mbi_raw), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class0 null mismatch", 165);
+    ret = 0x22222222u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0,
+            (uint64_t)mbi_raw, 47, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000004u || ret != 48 ||
+        !vm_abi_all(mbi_raw, sizeof(mbi_raw), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class0 short mismatch", 165);
+    ret = 0x33333333u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0, 0, 48,
+            (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000004u || ret != 48)
+        fail_and_exit(out, "NtQueryVirtualMemory class0 null full mismatch", 165);
+    vm_abi_fill(guard - 16, 16, 0x5a);
+    ret = 0x44444444u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0,
+            (uint64_t)(guard - 8), 48, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        ret != 0x44444444u || !vm_abi_all(guard - 16, 16, 0x5a))
+        fail_and_exit(out, "NtQueryVirtualMemory class0 guard buffer mismatch", 165);
+    vm_abi_fill(mbi_raw, sizeof(mbi_raw), 0xa5);
+    ret = 0x55555555u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0,
+            (uint64_t)mbi_raw, 48, (uint64_t)(guard - 2), 0, 0, 0, 0, 0) != 0xc0000005u ||
+        !vm_abi_all(mbi_raw, sizeof(mbi_raw), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class0 guard return mismatch", 165);
+    ret = 0x66666666u;
+    vm_abi_fill(mbi_raw, sizeof(mbi_raw), 0xa5);
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, 0x00007FFFFFFF0000ULL, 0,
+            (uint64_t)mbi_raw, 48, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc000000du ||
+        ret != 0x66666666u || !vm_abi_all(mbi_raw, sizeof(mbi_raw), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class0 high address mismatch", 165);
+    ret = 0x77777777u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, 0, 0,
+            (uint64_t)mbi_raw, 48, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc000000du ||
+        ret != 0x77777777u || !vm_abi_all(mbi_raw, sizeof(mbi_raw), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class0 null address mismatch", 165);
+    if ((uint32_t)NtQueryVirtualMemory_raw(0, qbase, 0, (uint64_t)mbi_raw, 48,
+            (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000008u)
+        fail_and_exit(out, "NtQueryVirtualMemory null handle mismatch", 165);
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)ev, qbase, 0,
+            (uint64_t)mbi_raw, 48, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000008u)
+        fail_and_exit(out, "NtQueryVirtualMemory event handle mismatch", 165);
+    uint8_t extra[16] __attribute__((aligned(16)));
+    vm_abi_fill(extra, sizeof(extra), 0xa5);
+    ret = 0;
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0xe, (uint64_t)extra,
+            12, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != 12 ||
+        !vm_abi_all(extra, 12, 0) || extra[12] != 0xa5 || extra[15] != 0xa5)
+        fail_and_exit(out, "NtQueryVirtualMemory classE mismatch", 165);
+    ret = 0x88888888u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0xe,
+            (uint64_t)(guard - 4), 12, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        ret != 0x88888888u)
+        fail_and_exit(out, "NtQueryVirtualMemory classE guard mismatch", 165);
+    ret = 0x99999999u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 0x7fffffff,
+            (uint64_t)mbi_raw, 48, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000003u ||
+        ret != 0x99999999u)
+        fail_and_exit(out, "NtQueryVirtualMemory unknown class mismatch", 165);
+
+    VM_REGION_INFO mri;
+    vm_abi_fill(&mri, sizeof(mri), 0xa5);
+    ret = 0;
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 3, (uint64_t)&mri,
+            sizeof(mri), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != 48 ||
+        mri.allocation_base != (void*)qbase || mri.allocation_protect != 4 ||
+        mri.region_type != 1 || mri.region_size < 0x1000 ||
+        mri.commit_size != mri.region_size || mri.partition_id != 0 ||
+        mri.node_preference != 0)
+        fail_and_exit(out, "NtQueryVirtualMemory class3 private mismatch", 166);
+    uint8_t mri_part[48] __attribute__((aligned(16)));
+    vm_abi_fill(mri_part, sizeof(mri_part), 0xa5);
+    ret = 0;
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 3, (uint64_t)mri_part,
+            24, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != 48 ||
+        !vm_abi_all(mri_part + 24, 24, 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class3 partial mismatch", 166);
+    VM_REGION_INFO* partial = (VM_REGION_INFO*)mri_part;
+    if (partial->allocation_base != (void*)qbase || partial->allocation_protect != 4 ||
+        partial->region_type != 1 || partial->region_size < 0x1000)
+        fail_and_exit(out, "NtQueryVirtualMemory class3 partial fields mismatch", 166);
+    vm_abi_fill(mri_part, sizeof(mri_part), 0xa5);
+    ret = 0x12121212u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 3,
+            (uint64_t)mri_part, 16, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        ret != 0x12121212u || !vm_abi_all(mri_part, 48, 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class3 short mismatch", 166);
+    ret = 0x13131313u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 3, 0, 24,
+            (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u || ret != 0x13131313u)
+        fail_and_exit(out, "NtQueryVirtualMemory class3 null buffer mismatch", 166);
+    vm_abi_fill(guard - 16, 16, 0x3c);
+    ret = 0x14141414u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 3,
+            (uint64_t)(guard - 8), 24, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        ret != 0x14141414u || !vm_abi_all(guard - 16, 16, 0x3c))
+        fail_and_exit(out, "NtQueryVirtualMemory class3 guard mismatch", 166);
+
+    VM_IMAGE_INFO mii;
+    vm_abi_fill(&mii, sizeof(mii), 0xa5);
+    ret = 0x15151515u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 6, (uint64_t)&mii,
+            sizeof(mii) - 1, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        ret != 0x15151515u || !vm_abi_all(&mii, sizeof(mii), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class6 short mismatch", 167);
+    ret = 0x16161616u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 6, 0, sizeof(mii),
+            (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u || ret != 0x16161616u)
+        fail_and_exit(out, "NtQueryVirtualMemory class6 null buffer mismatch", 167);
+    vm_abi_fill(guard - 16, 16, 0x2d);
+    ret = 0x17171717u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 6,
+            (uint64_t)(guard - 8), sizeof(mii), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        ret != 0x17171717u || !vm_abi_all(guard - 16, 16, 0x2d))
+        fail_and_exit(out, "NtQueryVirtualMemory class6 guard mismatch", 167);
+    vm_abi_fill(&mii, sizeof(mii), 0xa5);
+    ret = 0x18181818u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 6, (uint64_t)&mii,
+            sizeof(mii), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000141u ||
+        ret != 0x18181818u || !vm_abi_all(&mii, sizeof(mii), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class6 non-image mismatch", 167);
+    vm_abi_fill(&mri, sizeof(mri), 0xa5);
+    ret = 0x19191919u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, qbase, 2,
+            (uint64_t)&mri, sizeof(mri), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000098u ||
+        ret != 0x19191919u || !vm_abi_all(&mri, sizeof(mri), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class2 private mismatch", 168);
+
+    uint32_t src_val = 0x11223344u;
+    uint32_t dst_val = 0;
+    SIZE_T got = 0xdead;
+    if ((uint32_t)NtReadVirtualMemory_raw(0, (uint64_t)&src_val, (uint64_t)&dst_val,
+            sizeof(src_val), (uint64_t)&got, 0, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        got != 0xdead || dst_val != 0)
+        fail_and_exit(out, "NtReadVirtualMemory null handle mismatch", 163);
+    if ((uint32_t)NtReadVirtualMemory_raw((uint64_t)ev, (uint64_t)&src_val,
+            (uint64_t)&dst_val, sizeof(src_val), (uint64_t)&got,
+            0, 0, 0, 0, 0, 0) != 0xc0000008u || got != 0xdead || dst_val != 0)
+        fail_and_exit(out, "NtReadVirtualMemory event handle mismatch", 163);
+    if (NtReadVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&src_val,
+            (uint64_t)&dst_val, sizeof(src_val), (uint64_t)&got,
+            0, 0, 0, 0, 0, 0) != 0 || got != sizeof(src_val) || dst_val != src_val)
+        fail_and_exit(out, "NtReadVirtualMemory copy mismatch", 163);
+    got = 0xbeef; dst_val = 0;
+    if ((uint32_t)NtReadVirtualMemory_raw((uint64_t)-1LL, (uint64_t)(guard - 2),
+            (uint64_t)&dst_val, sizeof(dst_val), (uint64_t)&got,
+            0, 0, 0, 0, 0, 0) != 0xc0000005u || got != 0xbeef || dst_val != 0)
+        fail_and_exit(out, "NtReadVirtualMemory guard source mismatch", 163);
+    got = 0xbeef;
+    if ((uint32_t)NtReadVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&src_val,
+            (uint64_t)(guard - 2), sizeof(dst_val), (uint64_t)&got,
+            0, 0, 0, 0, 0, 0) != 0xc0000005u || got != 0xbeef)
+        fail_and_exit(out, "NtReadVirtualMemory guard dest mismatch", 163);
+    got = 0xbeef;
+    if ((uint32_t)NtReadVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&src_val, 0,
+            sizeof(dst_val), (uint64_t)&got, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        got != 0xbeef)
+        fail_and_exit(out, "NtReadVirtualMemory null buffer mismatch", 163);
+    got = 0xbeef; dst_val = 0;
+    if ((uint32_t)NtReadVirtualMemory_raw((uint64_t)-1LL, 0, (uint64_t)&dst_val,
+            sizeof(dst_val), (uint64_t)&got, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        got != 0xbeef || dst_val != 0)
+        fail_and_exit(out, "NtReadVirtualMemory null source mismatch", 163);
+
+    SIZE_T wrote = 0xdead;
+    dst_val = 0;
+    if (NtWriteVirtualMemory_raw(0, (uint64_t)&dst_val, (uint64_t)&src_val,
+            sizeof(src_val), (uint64_t)&wrote, 0, 0, 0, 0, 0, 0) != 0 ||
+        wrote != sizeof(src_val) || dst_val != src_val)
+        fail_and_exit(out, "NtWriteVirtualMemory null handle mismatch", 163);
+    if ((uint32_t)NtWriteVirtualMemory_raw((uint64_t)ev, (uint64_t)&dst_val,
+            (uint64_t)&src_val, sizeof(src_val), (uint64_t)&wrote,
+            0, 0, 0, 0, 0, 0) != 0xc0000008u)
+        fail_and_exit(out, "NtWriteVirtualMemory event handle mismatch", 163);
+    vm_abi_fill(guard - 8, 8, 0x5a);
+    wrote = 0xbeef; dst_val = 0;
+    if ((uint32_t)NtWriteVirtualMemory_raw((uint64_t)-1LL, (uint64_t)(guard - 2),
+            (uint64_t)&src_val, sizeof(src_val), (uint64_t)&wrote,
+            0, 0, 0, 0, 0, 0) != 0xc0000005u || wrote != 0xbeef || dst_val != 0 ||
+        !vm_abi_all(guard - 8, 8, 0x5a))
+        fail_and_exit(out, "NtWriteVirtualMemory guard dest mismatch", 163);
+    wrote = 0xbeef;
+    if ((uint32_t)NtWriteVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&dst_val,
+            (uint64_t)(guard - 2), sizeof(src_val), (uint64_t)&wrote,
+            0, 0, 0, 0, 0, 0) != 0xc0000005u || wrote != 0xbeef || dst_val != 0 ||
+        !vm_abi_all(guard - 8, 8, 0x5a))
+        fail_and_exit(out, "NtWriteVirtualMemory guard source mismatch", 163);
+    wrote = 0xbeef;
+    if ((uint32_t)NtWriteVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&dst_val, 0,
+            sizeof(src_val), (uint64_t)&wrote, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        wrote != 0xbeef)
+        fail_and_exit(out, "NtWriteVirtualMemory null buffer mismatch", 163);
+    wrote = 0xbeef; dst_val = 0;
+    if ((uint32_t)NtWriteVirtualMemory_raw((uint64_t)-1LL, 0, (uint64_t)&src_val,
+            sizeof(src_val), (uint64_t)&wrote, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        wrote != 0xbeef || dst_val != 0)
+        fail_and_exit(out, "NtWriteVirtualMemory null dest mismatch", 163);
+
+    uint64_t fb = (uint64_t)&src_val;
+    SIZE_T fs = sizeof(src_val);
+    IO_STATUS_BLOCK fios = {0x12345678, 0x87654321};
+    if ((uint32_t)NtFlushVirtualMemory_raw(0, (uint64_t)&fb, (uint64_t)&fs,
+            (uint64_t)&fios, 0, 0, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        fb != (uint64_t)&src_val || fs != sizeof(src_val) ||
+        fios.Status != 0x12345678 || fios.Information != 0x87654321)
+        fail_and_exit(out, "NtFlushVirtualMemory null handle mismatch", 164);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)ev, (uint64_t)&fb,
+            (uint64_t)&fs, (uint64_t)&fios, 0, 0, 0, 0, 0, 0, 0) != 0xc0000008u)
+        fail_and_exit(out, "NtFlushVirtualMemory event handle mismatch", 164);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)-1LL, 0, (uint64_t)&fs,
+            (uint64_t)&fios, 0, 0, 0, 0, 0, 0, 0) != 0xc0000005u)
+        fail_and_exit(out, "NtFlushVirtualMemory null base mismatch", 164);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&fb, 0,
+            (uint64_t)&fios, 0, 0, 0, 0, 0, 0, 0) != 0xc0000005u)
+        fail_and_exit(out, "NtFlushVirtualMemory null size mismatch", 164);
+    vm_abi_fill(guard - 16, 16, 0x6b);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)-1LL, (uint64_t)(guard - 4),
+            (uint64_t)&fs, (uint64_t)&fios, 0, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        !vm_abi_all(guard - 16, 16, 0x6b))
+        fail_and_exit(out, "NtFlushVirtualMemory guard base mismatch", 164);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&fb,
+            (uint64_t)(guard - 4), (uint64_t)&fios, 0, 0, 0, 0, 0, 0, 0) !=
+            0xc0000005u || !vm_abi_all(guard - 16, 16, 0x6b))
+        fail_and_exit(out, "NtFlushVirtualMemory guard size mismatch", 164);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&fb,
+            (uint64_t)&fs, (uint64_t)(guard - 8), 0, 0, 0, 0, 0, 0, 0) !=
+            0xc0000005u || !vm_abi_all(guard - 16, 16, 0x6b))
+        fail_and_exit(out, "NtFlushVirtualMemory guard iosb mismatch", 164);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&fb,
+            (uint64_t)&fs, (uint64_t)&fios, 0, 0, 0, 0, 0, 0, 0) != 0xc0000019u ||
+        fb != (uint64_t)&src_val || fs != sizeof(src_val) ||
+        fios.Status != 0x12345678 || fios.Information != 0x87654321)
+        fail_and_exit(out, "NtFlushVirtualMemory failure clobber mismatch", 164);
+    if ((uint32_t)NtFlushVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&fb,
+            (uint64_t)&fs, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000019u ||
+        fb != (uint64_t)&src_val || fs != sizeof(src_val))
+        fail_and_exit(out, "NtFlushVirtualMemory null iosb failure mismatch", 164);
+
+    uint64_t free_base = qbase;
+    SIZE_T free_size = 0;
+    if ((uint32_t)NtFreeVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&free_base,
+            (uint64_t)&free_size, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        free_base != qbase || free_size != 0)
+        fail_and_exit(out, "NtFreeVirtualMemory invalid type mismatch", 161);
+    free_base = qbase;
+    free_size = 0;
+    if ((uint32_t)NtFreeVirtualMemory_raw((uint64_t)ev, (uint64_t)&free_base,
+            (uint64_t)&free_size, 0x8000, 0, 0, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        free_base != qbase || free_size != 0)
+        fail_and_exit(out, "NtFreeVirtualMemory event handle mismatch", 161);
+    free_base = qbase;
+    free_size = 0;
+    if (NtFreeVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&free_base,
+            (uint64_t)&free_size, 0x8000, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        free_base != qbase || free_size < 0x1234)
+        fail_and_exit(out, "NtFreeVirtualMemory release mismatch", 161);
+    uint64_t freed_base = qbase;
+
+    vm_abi_fill(mbi_raw, sizeof(mbi_raw), 0xa5);
+    ret = 0;
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, freed_base, 0, (uint64_t)mbi_raw,
+            48, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != 48 ||
+        mbi->base_address != (void*)(freed_base & ~0xFFFULL) ||
+        mbi->region_size != 0x1000 || mbi->state != 0x10000 ||
+        mbi->protect != 1 || mbi->type != 0)
+        fail_and_exit(out, "NtQueryVirtualMemory class0 free block mismatch", 165);
+    vm_abi_fill(&mri, sizeof(mri), 0xa5);
+    ret = 0x20202020u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, freed_base, 3,
+            (uint64_t)&mri, sizeof(mri), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000141u ||
+        ret != 0x20202020u || !vm_abi_all(&mri, sizeof(mri), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class3 freed mismatch", 166);
+    vm_abi_fill(&mii, sizeof(mii), 0xa5);
+    ret = 0x21212121u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, freed_base, 6,
+            (uint64_t)&mii, sizeof(mii), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000141u ||
+        ret != 0x21212121u || !vm_abi_all(&mii, sizeof(mii), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class6 freed mismatch", 167);
+    vm_abi_fill(mri_part, sizeof(mri_part), 0xa5);
+    ret = 0x22222222u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, freed_base, 2,
+            (uint64_t)mri_part, sizeof(mri_part), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000098u ||
+        ret != 0x22222222u || !vm_abi_all(mri_part, sizeof(mri_part), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class2 freed mismatch", 168);
+
+    static const uint16_t dll_path[] = {
+        '\\','?','?','\\','C',':','\\','t','e','s','t','_','d','l','l','.','d','l','l', 0
+    };
+    UNICODE_STRING dll_name = {19 * 2, 20 * 2, 0, (uint16_t*)dll_path};
+    OBJECT_ATTRIBUTES dll_oa = {sizeof(OBJECT_ATTRIBUTES), 0, 0, &dll_name, 0x40, 0, 0, 0};
+    HANDLE img_file = 0;
+    HANDLE img_sec = 0;
+    IO_STATUS_BLOCK img_iosb = {0};
+    if (NtOpenFile_raw((uint64_t)&img_file, 0x80000000u, (uint64_t)&dll_oa,
+            (uint64_t)&img_iosb, 0, 0, 0, 0, 0, 0, 0) != 0 || !img_file)
+        fail_and_exit(out, "VM ABI image file open failed", 160);
+    if (NtCreateSection_raw((uint64_t)&img_sec, 0x000F001Fu, 0, 0, 0x10,
+            0x01000000u, img_file, 0, 0, 0, 0) != 0 || !img_sec)
+        fail_and_exit(out, "VM ABI image section create failed", 160);
+    uint64_t img_base = 0;
+    SIZE_T img_size = 0;
+    if (NtMapViewOfSection_raw(img_sec, (uint64_t)-1LL, (uint64_t)&img_base, 0, 0, 0,
+            (uint64_t)&img_size, 2, 0, 0x20, 0) != 0 || !img_base || !img_size)
+        fail_and_exit(out, "VM ABI image view map failed", 160);
+
+    static const char expected_path[] = "\\Device\\HarddiskVolume1\\test_dll.dll";
+    uint64_t chars = str_len(expected_path);
+    uint64_t need = sizeof(UNICODE_STRING) + (chars + 1) * 2;
+    uint8_t namebuf[256] __attribute__((aligned(16)));
+    vm_abi_fill(namebuf, sizeof(namebuf), 0xa5);
+    ret = 0;
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, img_base, 2, (uint64_t)namebuf,
+            sizeof(namebuf), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != need ||
+        namebuf[need] != 0xa5)
+        fail_and_exit(out, "NtQueryVirtualMemory class2 length mismatch", 168);
+    UNICODE_STRING* uname = (UNICODE_STRING*)namebuf;
+    if (uname->Length != chars * 2 || uname->MaximumLength != (chars + 1) * 2 ||
+        (uint64_t)uname->Buffer != (uint64_t)(namebuf + sizeof(UNICODE_STRING)))
+        fail_and_exit(out, "NtQueryVirtualMemory class2 header mismatch", 168);
+    for (uint64_t i = 0; i < chars; ++i) {
+        if (uname->Buffer[i] != (uint16_t)(uint8_t)expected_path[i])
+            fail_and_exit(out, "NtQueryVirtualMemory class2 path mismatch", 168);
+    }
+    if (uname->Buffer[chars] != 0)
+        fail_and_exit(out, "NtQueryVirtualMemory class2 terminator mismatch", 168);
+    vm_abi_fill(namebuf, sizeof(namebuf), 0xa5);
+    ret = 0x31313131u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, img_base, 2, 0, 0,
+            (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u || ret != 0x31313131u ||
+        !vm_abi_all(namebuf, sizeof(namebuf), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class2 null buffer mismatch", 168);
+    ret = 0x32323232u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, img_base, 2,
+            (uint64_t)namebuf, 15, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        ret != 0x32323232u || !vm_abi_all(namebuf, sizeof(namebuf), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class2 header short mismatch", 168);
+    ret = 0x33333333u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, img_base, 2,
+            (uint64_t)namebuf, 16, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0x80000005u ||
+        ret != need || !vm_abi_all(namebuf, sizeof(namebuf), 0xa5))
+        fail_and_exit(out, "NtQueryVirtualMemory class2 overflow mismatch", 168);
+    vm_abi_fill(guard - 16, 16, 0x4d);
+    ret = 0x34343434u;
+    if ((uint32_t)NtQueryVirtualMemory_raw((uint64_t)-1LL, img_base, 2,
+            (uint64_t)(guard - 8), need, (uint64_t)&ret, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        ret != 0x34343434u || !vm_abi_all(guard - 16, 16, 0x4d))
+        fail_and_exit(out, "NtQueryVirtualMemory class2 guard mismatch", 168);
+
+    vm_abi_fill(&mii, sizeof(mii), 0xa5);
+    ret = 0;
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, img_base, 6, (uint64_t)&mii,
+            sizeof(mii), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != 24 ||
+        mii.image_base != (void*)img_base || mii.size_of_image != img_size ||
+        mii.image_flags != 0)
+        fail_and_exit(out, "NtQueryVirtualMemory class6 image mismatch", 167);
+    vm_abi_fill(&mri, sizeof(mri), 0xa5);
+    ret = 0;
+    if (NtQueryVirtualMemory_raw((uint64_t)-1LL, img_base, 3, (uint64_t)&mri,
+            sizeof(mri), (uint64_t)&ret, 0, 0, 0, 0, 0) != 0 || ret != 48 ||
+        mri.allocation_base != (void*)img_base || mri.allocation_protect != 0x20 ||
+        mri.region_type != 4 || mri.region_size != img_size ||
+        mri.commit_size != img_size || mri.partition_id != 0 ||
+        mri.node_preference != 0)
+        fail_and_exit(out, "NtQueryVirtualMemory class3 image mismatch", 166);
+    NtUnmapViewOfSection_raw((uint64_t)-1LL, img_base, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtClose_raw(img_sec, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    NtClose_raw(img_file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    print_stdout(out, "[PASS] NtQueryVirtualMemory classes, handles and guards verified\n");
+
+    uint64_t eb = 0;
+    SIZE_T es = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)ev, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc0000008u ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx event handle mismatch", 170);
+    eb = 0;
+    es = 0x1234;
+    if (NtAllocateVirtualMemoryEx_raw(0, (uint64_t)&eb, (uint64_t)&es,
+            0x3000, 4, 0, 0, 0, 0, 0, 0) != 0 || !eb ||
+        (eb & 0xffffu) != 0 || es < 0x1234)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx null handle mismatch", 170);
+    vm_abi_release(out, eb, 170, "NtAllocateVirtualMemoryEx null handle free failed");
+    es = 0x1234;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, 0, (uint64_t)&es,
+            0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du || es != 0x1234)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx null base pointer mismatch", 170);
+    eb = 0;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb, 0,
+            0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du || eb != 0)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx null size pointer mismatch", 170);
+    vm_abi_fill(guard - 16, 16, 0x7d);
+    eb = 0;
+    es = 0x1234;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL,
+            (uint64_t)(guard - 4), (uint64_t)&es, 0x3000, 4, 0, 0,
+            0, 0, 0, 0) != 0xc0000005u || es != 0x1234 ||
+        !vm_abi_all(guard - 16, 16, 0x7d))
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx guard base mismatch", 170);
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)(guard - 4), 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        eb != 0 || !vm_abi_all(guard - 16, 16, 0x7d))
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx guard size mismatch", 170);
+    eb = 0;
+    es = 0;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx zero size mismatch", 170);
+    es = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 3, 0, 0, 0, 0, 0, 0) != 0xc0000045u ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx protect mismatch", 170);
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx type zero mismatch", 170);
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x20003000u, 4, 0, 0, 0, 0, 0, 0) != 0xc00000bbu ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx unsupported flags mismatch", 170);
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x40001000u, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx placeholder mismatch", 170);
+    es = 0xfffffffffffff001ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0xfffffffffffff001ULL)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx size overflow mismatch", 170);
+    eb = 1;
+    es = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 1 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx low base mismatch", 170);
+    eb = 0x00007FFFFFFF0000ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0x00007FFFFFFF0000ULL || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx high base mismatch", 170);
+    eb = 0x00007FFFFFFEFFF0ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0x00007FFFFFFEFFF0ULL || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx base span mismatch", 170);
+
+    VM_ADDRESS_REQUIREMENTS ar = {0, 0, 0};
+    VM_EXTENDED_PARAMETER ep = {1, (uint64_t)&ar};
+    eb = 0;
+    es = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 0, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx null ext mismatch", 171);
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, 1, 1, 0, 0, 0, 0) != 0xc0000005u ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx bad ext pointer mismatch", 171);
+    vm_abi_fill(guard - 16, 16, 0x1e);
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)(guard - 8), 1,
+            0, 0, 0, 0) != 0xc0000005u || eb != 0 || es != 0x1000 ||
+        !vm_abi_all(guard - 16, 16, 0x1e))
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx guard ext mismatch", 171);
+    ep.type = 0;
+    ep.value = 0;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx ext type zero mismatch", 171);
+    ep.type = 7;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx ext type max mismatch", 171);
+    ep.type = 0x100;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx ext type high mismatch", 171);
+    VM_EXTENDED_PARAMETER dup[2];
+    dup[0].type = 5;
+    dup[0].value = 0;
+    dup[1] = dup[0];
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)dup, 2,
+            0, 0, 0, 0) != 0xc000000du || eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx duplicate ext mismatch", 171);
+    VM_EXTENDED_PARAMETER many[7];
+    for (int i = 0; i < 7; ++i) {
+        many[i].type = 0;
+        many[i].value = 0;
+    }
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)many, 7,
+            0, 0, 0, 0) != 0xc000000du || eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx too many ext mismatch", 171);
+    ep.type = 1;
+    ep.value = 1;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc0000005u ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx bad AR pointer mismatch", 171);
+    ep.type = 2;
+    ep.value = 1;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc00000bbu ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx NumaNode unsupported mismatch", 171);
+    ep.value = 0x100000000ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx NumaNode invalid mismatch", 171);
+    ep.type = 3;
+    ep.value = 0x1234;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc00000bbu ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx partition unsupported mismatch", 171);
+    ep.type = 4;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc00000bbu ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx physical unsupported mismatch", 171);
+    ep.type = 5;
+    ep.value = 1;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc00000bbu ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx attribute unsupported mismatch", 171);
+    ep.value = 0x100;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx attribute invalid mismatch", 171);
+    ep.type = 6;
+    ep.value = 1;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc00000bbu ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx machine unsupported mismatch", 171);
+    ep.value = 0x10000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx machine invalid mismatch", 171);
+    VM_EXTENDED_PARAMETER noops[3];
+    noops[0].type = 2; noops[0].value = 0;
+    noops[1].type = 5; noops[1].value = 0;
+    noops[2].type = 6; noops[2].value = 0;
+    eb = 0;
+    es = 0x1000;
+    if (NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)noops, 3, 0, 0, 0, 0) != 0 || !eb)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx zero ext params mismatch", 171);
+    vm_abi_release(out, eb, 171, "NtAllocateVirtualMemoryEx zero ext free failed");
+
+    ep.type = 1;
+    ep.value = (uint64_t)&ar;
+    static const uint64_t bad_aligns[] = {0x8000ULL, 0x30000ULL};
+    for (uint32_t i = 0; i < 2; ++i) {
+        ar.lowest = 0;
+        ar.highest = 0;
+        ar.alignment = bad_aligns[i];
+        eb = 0;
+        es = 0x1000;
+        if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+                (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) !=
+                0xc000000du || eb != 0 || es != 0x1000)
+            fail_and_exit(out, "NtAllocateVirtualMemoryEx alignment invalid mismatch", 172);
+    }
+    static const uint64_t good_aligns[] = {0x20000ULL, 0x40000ULL};
+    for (uint32_t i = 0; i < 2; ++i) {
+        ar.lowest = 0;
+        ar.highest = 0;
+        ar.alignment = good_aligns[i];
+        eb = 0;
+        es = 0x1000;
+        if (NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+                (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0 ||
+            !eb || (eb & (good_aligns[i] - 1)) != 0)
+            fail_and_exit(out, "NtAllocateVirtualMemoryEx alignment placement mismatch", 172);
+        vm_abi_release(out, eb, 172, "NtAllocateVirtualMemoryEx alignment free failed");
+    }
+    ar.lowest = 0;
+    ar.highest = 0;
+    ar.alignment = 0x8000000000000000ULL;
+    eb = 0;
+    es = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc0000017u ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx huge alignment mismatch", 172);
+    ar.alignment = 0;
+    ar.lowest = 1;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx low alignment invalid mismatch", 172);
+    ar.lowest = 0x00007FFFFFFF0000ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx low high address mismatch", 172);
+    ar.lowest = 0;
+    ar.highest = 0x20001000ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx high alignment invalid mismatch", 172);
+    ar.highest = 0x8000000000000000ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx high overflow mismatch", 172);
+    ar.lowest = 0x20000000ULL;
+    ar.highest = 0x1fffffffULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx range order mismatch", 172);
+    ar.lowest = 0;
+    ar.highest = 0xFFFFULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc0000017u ||
+        eb != 0 || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx no fit mismatch", 172);
+    ar.highest = 0x20000fffULL;
+    eb = 0;
+    es = 0x1000;
+    if (NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0 ||
+        eb < 0x10000ULL || (eb & 0xffffu) != 0 || eb + es > 0x20001000ULL)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx high fit mismatch", 172);
+    vm_abi_release(out, eb, 172, "NtAllocateVirtualMemoryEx high fit free failed");
+    ar.alignment = 0x20000000ULL;
+    ar.highest = 0x20000fffULL;
+    eb = 0;
+    es = 0x2000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc0000017u ||
+        eb != 0 || es != 0x2000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx aligned no fit mismatch", 172);
+    ar.alignment = 0;
+    ar.lowest = 0x20000000ULL;
+    ar.highest = 0x2000ffffULL;
+    eb = 0;
+    es = 0x1000;
+    if (NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0 ||
+        eb < 0x20000000ULL || (eb & 0xffffu) != 0 || eb + es > 0x20010000ULL)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx low high placement mismatch", 172);
+    vm_abi_release(out, eb, 172, "NtAllocateVirtualMemoryEx low high free failed");
+    ar.lowest = 0;
+    ar.highest = 0;
+    ar.alignment = 0;
+    eb = 0;
+    es = 0x1000;
+    if (NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0 || !eb)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx zero AR mismatch", 172);
+    vm_abi_release(out, eb, 172, "NtAllocateVirtualMemoryEx zero AR free failed");
+    ar.highest = 0;
+    ar.lowest = 0;
+    ar.alignment = 0x20000ULL;
+    eb = 0x40000000ULL;
+    es = 0x1000;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0x40000000ULL || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx base plus AR mismatch", 172);
+    ar.alignment = 0;
+    ar.lowest = 0x10000000ULL;
+    if ((uint32_t)NtAllocateVirtualMemoryEx_raw((uint64_t)-1LL, (uint64_t)&eb,
+            (uint64_t)&es, 0x3000, 4, (uint64_t)&ep, 1, 0, 0, 0, 0) != 0xc000000du ||
+        eb != 0x40000000ULL || es != 0x1000)
+        fail_and_exit(out, "NtAllocateVirtualMemoryEx base plus low mismatch", 172);
+    print_stdout(out, "[PASS] NtAllocateVirtualMemoryEx parameters and ranges verified\n");
+
+    ULONG flags = 0;
+    VM_RANGE_ENTRY range;
+    range.address = (uint64_t)&flags;
+    range.bytes = sizeof(flags);
+    if (NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1, (uint64_t)&range,
+            (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0)
+        fail_and_exit(out, "NtSetInformationVirtualMemory basic failed", 173);
+    if ((uint32_t)NtSetInformationVirtualMemory_raw(0, 0, 1, (uint64_t)&range,
+            (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0xc0000008u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw(0xdeadbeefu, 0, 1, (uint64_t)&range,
+            (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0xc0000008u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)ev, 0, 1,
+            (uint64_t)&range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) !=
+            0xc0000024u)
+        fail_and_exit(out, "NtSetInformationVirtualMemory handle mismatch", 173);
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 8, 1,
+            (uint64_t)&range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) !=
+            0xc0000003u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0x7fffffff, 1,
+            (uint64_t)&range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) !=
+            0xc0000003u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 8, 0, 0, 0, 0,
+            0, 0, 0, 0, 0) != 0xc0000003u)
+        fail_and_exit(out, "NtSetInformationVirtualMemory class mismatch", 173);
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 0,
+            (uint64_t)&range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) !=
+            0xc000000du ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0,
+            0x1000000000000000ULL, (uint64_t)&range, (uint64_t)&flags,
+            sizeof(flags), 0, 0, 0, 0, 0) != 0xc000000du)
+        fail_and_exit(out, "NtSetInformationVirtualMemory count mismatch", 173);
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1, 0,
+            (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0xc0000005u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1, 1,
+            (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0xc0000005u)
+        fail_and_exit(out, "NtSetInformationVirtualMemory entry pointer mismatch", 173);
+    VM_RANGE_ENTRY bad_range = range;
+    bad_range.bytes = 0;
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&bad_range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) !=
+            0xc000000du)
+        fail_and_exit(out, "NtSetInformationVirtualMemory zero bytes mismatch", 173);
+    bad_range.address = 1;
+    bad_range.bytes = 1;
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&bad_range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0 ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 1, 1,
+            (uint64_t)&bad_range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) !=
+            0xc000000du)
+        fail_and_exit(out, "NtSetInformationVirtualMemory low address mismatch", 173);
+    bad_range.address = 0x00007FFFFFFEFFF8ULL;
+    bad_range.bytes = 16;
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&bad_range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0)
+        fail_and_exit(out, "NtSetInformationVirtualMemory span overflow mismatch", 173);
+    bad_range.address = 0xffffffffffff0000ULL;
+    bad_range.bytes = 1;
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&bad_range, (uint64_t)&flags, sizeof(flags), 0, 0, 0, 0, 0) != 0)
+        fail_and_exit(out, "NtSetInformationVirtualMemory high address mismatch", 173);
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&range, (uint64_t)&flags, 3, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&range, (uint64_t)&flags, 8, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&range, 0, 4, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&range, 1, 4, 0, 0, 0, 0, 0) != 0xc0000005u)
+        fail_and_exit(out, "NtSetInformationVirtualMemory class0 info mismatch", 173);
+    ULONG nz_flags = 1;
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&range, (uint64_t)&nz_flags, sizeof(nz_flags),
+            0, 0, 0, 0, 0) != 0)
+        fail_and_exit(out, "NtSetInformationVirtualMemory non-zero flags mismatch", 173);
+    uint8_t info[40] = {0};
+    for (uint32_t cls = 1; cls < 8; ++cls) {
+        uint32_t len = cls == 2 ? 40u : 4u;
+        if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, cls, 1,
+                (uint64_t)&range, (uint64_t)info, len, 0, 0, 0, 0, 0) != 0xc0000002u)
+            fail_and_exit(out, "NtSetInformationVirtualMemory unimplemented class mismatch", 173);
+    }
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 1, 1,
+            (uint64_t)&range, (uint64_t)info, 3, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 2, 1,
+            (uint64_t)&range, (uint64_t)info, 39, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 1, 1,
+            (uint64_t)&range, 0, 4, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 2, 1,
+            (uint64_t)&range, 0, 40, 0, 0, 0, 0, 0) != 0xc0000005u)
+        fail_and_exit(out, "NtSetInformationVirtualMemory class info length mismatch", 173);
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)(guard - 8), (uint64_t)&flags, sizeof(flags),
+            0, 0, 0, 0, 0) != 0xc0000005u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 2,
+            (uint64_t)(guard - 24), (uint64_t)&flags, sizeof(flags),
+            0, 0, 0, 0, 0) != 0xc0000005u)
+        fail_and_exit(out, "NtSetInformationVirtualMemory guard entries mismatch", 173);
+    VM_RANGE_ENTRY* fit_entry = (VM_RANGE_ENTRY*)(guard - sizeof(VM_RANGE_ENTRY));
+    fit_entry->address = range.address;
+    fit_entry->bytes = range.bytes;
+    if (NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)fit_entry, (uint64_t)&flags, sizeof(flags),
+            0, 0, 0, 0, 0) != 0)
+        fail_and_exit(out, "NtSetInformationVirtualMemory fit entries mismatch", 173);
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&range, (uint64_t)(guard - 2), sizeof(flags),
+            0, 0, 0, 0, 0) != 0xc0000005u)
+        fail_and_exit(out, "NtSetInformationVirtualMemory guard info mismatch", 173);
+    ULONG* fit_flags = (ULONG*)(guard - sizeof(ULONG));
+    *fit_flags = 0;
+    if (NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&range, (uint64_t)fit_flags, sizeof(flags),
+            0, 0, 0, 0, 0) != 0)
+        fail_and_exit(out, "NtSetInformationVirtualMemory fit info mismatch", 173);
+    print_stdout(out, "[PASS] NtSetInformationVirtualMemory validation verified\n");
+
+    NtClose_raw(ev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    vm_abi_release(out, guard_base, 160, "VM ABI guard release failed");
 }
 
 static void test_event_waits(HANDLE out) {
@@ -728,6 +1754,13 @@ void NtProcessStartup(void* peb_arg) {
         flush_base != mapped_base || flush_size != mapped_size) {
         fail_and_exit(h_out, "File view flush failed", 87);
     }
+    uint64_t flush_base_null = mapped_base;
+    SIZE_T flush_size_null = 0;
+    if (NtFlushVirtualMemory_raw((uint64_t)-1, (uint64_t)&flush_base_null,
+            (uint64_t)&flush_size_null, 0, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        flush_base_null != mapped_base || flush_size_null != mapped_size) {
+        fail_and_exit(h_out, "File view flush without iosb failed", 174);
+    }
     NtUnmapViewOfSection_raw((uint64_t)-1, mapped_base, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     if ((ULONG)NtFlushVirtualMemory_raw((uint64_t)-1, (uint64_t)&flush_base, (uint64_t)&flush_size,
             (uint64_t)&iosb, 0, 0, 0, 0, 0, 0, 0) != 0xc0000019u) {
@@ -766,8 +1799,21 @@ void NtProcessStartup(void* peb_arg) {
     if (tc_mult != 0x0FA00000u || tc_ms > intr_ms || intr_ms - tc_ms > 20ULL) {
         fail_and_exit(h_out, "KUSER_SHARED_DATA TickCount scale mismatch!", 69);
     }
-    if (NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0) {
-        fail_and_exit(h_out, "NtSetInformationVirtualMemory failed!", 68);
+    uint32_t prefetch_flags = 0;
+    struct { uint64_t address; uint64_t bytes; } prefetch_range = {
+        (uint64_t)&prefetch_flags, sizeof(prefetch_flags)};
+    if (NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 0, 1,
+            (uint64_t)&prefetch_range, (uint64_t)&prefetch_flags,
+            sizeof(prefetch_flags), 0, 0, 0, 0, 0) != 0) {
+        fail_and_exit(h_out, "NtSetInformationVirtualMemory prefetch failed", 68);
+    }
+    if ((uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 8, 1,
+            (uint64_t)&prefetch_range, (uint64_t)&prefetch_flags,
+            sizeof(prefetch_flags), 0, 0, 0, 0, 0) != 0xc0000003u ||
+        (uint32_t)NtSetInformationVirtualMemory_raw((uint64_t)-1LL, 1, 1,
+            (uint64_t)&prefetch_range, (uint64_t)&prefetch_flags,
+            sizeof(prefetch_flags), 0, 0, 0, 0, 0) != 0xc0000002u) {
+        fail_and_exit(h_out, "NtSetInformationVirtualMemory class validation failed", 152);
     }
     print_stdout(h_out, "[PASS] NtQuerySystemTime & NtQueryPerformanceCounter & KUSER_SHARED_DATA verified\n");
 
@@ -862,6 +1908,85 @@ void NtProcessStartup(void* peb_arg) {
     if (!g_wf_done || g_wf_err) {
         fail_and_exit(h_out, "WorkerFactory IOCP / TLS / Shutdown check failed!", 55);
     }
+    uint32_t wf_val = 3;
+    uint8_t wf_info[0x80];
+    ULONG wf_len = 0;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 4, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory class 4 failed", 143);
+    }
+    wf_val = 5;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 5, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory class 5 failed", 144);
+    }
+    wf_val = 1;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 6, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory class 6 failed", 145);
+    }
+    if (NtQueryInformationWorkerFactory_raw(h_wf, 7, (uint64_t)wf_info, sizeof(wf_info),
+            (uint64_t)&wf_len, 0, 0, 0, 0, 0, 0) != 0 || wf_len != sizeof(wf_info) ||
+        wf_info[0x10] != 1 || *(uint32_t*)(wf_info + 0x20) != 3 ||
+        *(uint32_t*)(wf_info + 0x24) != 5) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory values were not applied", 146);
+    }
+    wf_val = 2;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 9, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory callback type 2 failed", 149);
+    }
+    wf_val = 0;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 9, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0 ||
+        NtSetInformationWorkerFactory_raw(h_wf, 9, (uint64_t)&wf_val, 2,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        NtSetInformationWorkerFactory_raw(h_wf, 9, 0, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000005u) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory callback type validation failed", 150);
+    }
+    wf_val = 3;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 9, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000002u) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory callback type 3 status mismatch", 151);
+    }
+    wf_val = 17;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 3, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0 ||
+        NtSetInformationWorkerFactory_raw(h_wf, 13, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0 ||
+        NtSetInformationWorkerFactory_raw(h_wf, 14, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0 ||
+        NtSetInformationWorkerFactory_raw(h_wf, 3, (uint64_t)&wf_val, 2,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        NtSetInformationWorkerFactory_raw(h_wf, 13, 0, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        NtSetInformationWorkerFactory_raw(h_wf, 14, (uint64_t)&wf_val, 8,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000004u) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory class 3/13/14 failed", 152);
+    }
+    uint64_t wf_idle = 1000000;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 2, (uint64_t)&wf_idle, 8,
+            0, 0, 0, 0, 0, 0, 0) != 0 ||
+        NtSetInformationWorkerFactory_raw(h_wf, 2, (uint64_t)&wf_idle, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        NtSetInformationWorkerFactory_raw(h_wf, 2, 0, 8,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000005u) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory idle timeout failed", 153);
+    }
+    wf_val = 0;
+    if (NtSetInformationWorkerFactory_raw(h_wf, 6, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0 ||
+        NtSetInformationWorkerFactory_raw(h_wf, 4, (uint64_t)&wf_val, 2,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        NtSetInformationWorkerFactory_raw(h_wf, 4, 0, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        NtSetInformationWorkerFactory_raw(h_wf, 0x7ffe, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000003u ||
+        NtSetInformationWorkerFactory_raw((uint64_t)-1LL, 4, (uint64_t)&wf_val, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000008u) {
+        fail_and_exit(h_out, "NtSetInformationWorkerFactory status mismatch", 147);
+    }
     NtClose_raw(h_wf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     NtClose_raw(h_iocp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     print_stdout(h_out, "[PASS] WorkerFactory + multi-thread ProcessTlsInformation verified\n");
@@ -909,6 +2034,24 @@ void NtProcessStartup(void* peb_arg) {
         (uint64_t)kv_buf, sizeof(kv_buf), (uint64_t)&kv_len,
         0, 0, 0, 0, 0) != 0) {
         fail_and_exit(h_out, "NtQueryValueKey failed!", 18);
+    }
+    uint64_t key_time = 0;
+    uint32_t key_flags = 0;
+    if (NtSetInformationKey_raw(h_key, 0, (uint64_t)&key_time, 8,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000002u ||
+        NtSetInformationKey_raw(h_key, 1, (uint64_t)&key_flags, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000002u ||
+        NtSetInformationKey_raw(h_key, 0, (uint64_t)&key_time, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000004u ||
+        NtSetInformationKey_raw(h_key, 1, 0, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000005u ||
+        NtSetInformationKey_raw(h_key, 6, (uint64_t)&key_flags, 4,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000003u ||
+        NtSetInformationKey_raw(h_key, 0x7ffe, (uint64_t)&key_time, 8,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000003u ||
+        NtSetInformationKey_raw((uint64_t)-1LL, 0, (uint64_t)&key_time, 8,
+            0, 0, 0, 0, 0, 0, 0) != 0xc0000008u) {
+        fail_and_exit(h_out, "NtSetInformationKey status mismatch", 148);
     }
     NtClose_raw(h_key, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     uint32_t reg_type = *(uint32_t*)(kv_buf + 4);
@@ -1102,6 +2245,8 @@ void NtProcessStartup(void* peb_arg) {
     }
     NtClose_raw(h_srv_port, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     print_stdout(h_out, "[PASS] KernelObjects, NtQueryObject, ReserveObject, TokenStats, FeatureCfg, CoreMsg ALPC verified\n");
+
+    test_vm_abi_contract(h_out);
 
     static ARM64_CONTEXT next_ctx;
     uint64_t cur_sp = 0;
