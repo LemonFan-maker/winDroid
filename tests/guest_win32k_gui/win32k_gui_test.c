@@ -65,6 +65,9 @@ typedef struct {
     DEFINE_NT_STUB(name, ssn)
 
 DEFINE_NT_SYSCALL(NtWaitForSingleObject_raw, 0x0004)
+DEFINE_NT_SYSCALL(NtAllocateVirtualMemory_raw, 0x0018)
+DEFINE_NT_SYSCALL(NtFreeVirtualMemory_raw, 0x001E)
+DEFINE_NT_SYSCALL(NtProtectVirtualMemory_raw, 0x0050)
 DEFINE_NT_SYSCALL(NtWriteFile_raw, 0x0008)
 DEFINE_NT_SYSCALL(NtRemoveIoCompletion_raw, 0x0009)
 DEFINE_NT_SYSCALL(NtClose_raw, 0x000F)
@@ -93,6 +96,7 @@ DEFINE_NT_SYSCALL(NtUserSetTimer_raw, 0x1016)
 DEFINE_NT_SYSCALL(NtUserKillTimer_raw, 0x1019)
 DEFINE_NT_SYSCALL(NtUserDispatchMessage_raw, 0x1031)
 DEFINE_NT_SYSCALL(NtUserRegisterClassExWOW_raw, 0x10A2)
+DEFINE_NT_SYSCALL(NtUserGetClassInfoEx_raw, 0x10AB)
 DEFINE_NT_SYSCALL(NtUserScheduleDispatchNotification_raw, 0x1523)
 DEFINE_NT_SYSCALL(NtUserShowCaret_raw, 0x1022)
 DEFINE_NT_SYSCALL(NtUserCreateCaret_raw, 0x102D)
@@ -121,6 +125,7 @@ DEFINE_NT_SYSCALL(NtUserPostQuitMessage_raw, 0x111C)
 DEFINE_NT_SYSCALL(NtUserPostMessage_raw, 0x100D)
 DEFINE_NT_SYSCALL(NtUserDefSetText_raw, 0x1119)
 DEFINE_NT_SYSCALL(NtUserGetClientRect_raw, 0x111E)
+DEFINE_NT_SYSCALL(NtUserGetDC_raw, 0x1110)
 DEFINE_NT_SYSCALL(NtUserFillRect_raw, 0x1120)
 DEFINE_NT_SYSCALL(NtUserCreateMenu_raw, 0x13CD)
 DEFINE_NT_SYSCALL(NtUserEnableWindow_raw, 0x140A)
@@ -157,6 +162,7 @@ DEFINE_NT_SYSCALL(NtGdiGetDIBitsInternal_raw, 0x107D)
 DEFINE_NT_SYSCALL(NtGdiInit_raw, 0x1200)
 DEFINE_NT_SYSCALL(NtGdiCreateCompatibleDC_raw, 0x1203)
 DEFINE_NT_SYSCALL(NtGdiCreateSolidBrush_raw, 0x120B)
+DEFINE_NT_SYSCALL(NtGdiGetStockObject_raw, 0x120A)
 DEFINE_NT_SYSCALL(NtGdiCreateCompatibleBmp_raw, 0x120D)
 DEFINE_NT_SYSCALL(NtGdiCreateDIBSection_raw, 0x120F)
 DEFINE_NT_SYSCALL(NtGdiSelectBitmap_raw, 0x1210)
@@ -185,6 +191,69 @@ static void fail_test(HANDLE h_out, const char* msg, uint64_t code) {
     write_msg(h_out, "\n");
     NtTerminateProcess_raw((uint64_t)-1LL, code, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     for (;;) {}
+}
+
+static void check_pointer_guards(HANDLE h_out, HANDLE hdc) {
+    uint64_t pages = 0, bytes = 0x2000;
+    if ((NTSTATUS)NtAllocateVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pages, 0,
+            (uint64_t)&bytes, 0x3000, 4, 0, 0, 0, 0, 0, 0) != 0 ||
+        !pages || bytes < 0x2000) {
+        fail_test(h_out, "Guard page allocation failed", 86);
+    }
+    uint64_t guard = pages + 0x1000;
+    uint64_t guard_size = 0x1000;
+    uint32_t old_prot = 0;
+    if ((NTSTATUS)NtProtectVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&guard,
+            (uint64_t)&guard_size, 1, (uint64_t)&old_prot, 0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "Guard page protection failed", 86);
+    }
+    uint8_t* conn_tail = (uint8_t*)(guard - 0x28);
+    for (int i = 0; i < 0x28; ++i) conn_tail[i] = 0xa5;
+    if ((NTSTATUS)NtUserProcessConnect_raw((uint64_t)-1LL, (uint64_t)conn_tail,
+            0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "NtUserProcessConnect exact tail failed", 86);
+    }
+    uint8_t* conn_cross = (uint8_t*)(guard - 0x20);
+    if ((uint32_t)(NTSTATUS)NtUserProcessConnect_raw((uint64_t)-1LL,
+            (uint64_t)conn_cross, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000005u) {
+        fail_test(h_out, "NtUserProcessConnect guard crossing accepted", 86);
+    }
+    uint8_t* gm_cross = (uint8_t*)(guard - 16);
+    for (int i = 0; i < 16; ++i) gm_cross[i] = 0xa5;
+    if ((NTSTATUS)NtGdiGetGlyphOutline_raw(hdc, 'A', 0, (uint64_t)gm_cross,
+            0, 0, 0, 0, 0, 0, 0, 0) != (NTSTATUS)-1) {
+        fail_test(h_out, "NtGdiGetGlyphOutline guard crossing accepted", 86);
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (gm_cross[i] != 0xa5) {
+            fail_test(h_out, "NtGdiGetGlyphOutline modified before guard", 86);
+        }
+    }
+    uint64_t free_size = 0;
+    if ((NTSTATUS)NtFreeVirtualMemory_raw((uint64_t)-1LL, (uint64_t)&pages,
+            (uint64_t)&free_size, 0x8000, 0, 0, 0, 0, 0, 0, 0, 0) != 0) {
+        fail_test(h_out, "Guard page release failed", 86);
+    }
+}
+
+static void paint_canvas(HANDLE h_out, const char* msg, uint64_t code,
+    HANDLE hwnd, uint32_t color, int32_t w, int32_t h) {
+    uint8_t ps[72];
+    uint64_t dc = NtUserBeginPaint_raw(hwnd, (uint64_t)ps,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!dc) fail_test(h_out, msg, code);
+    uint64_t br = NtGdiCreateSolidBrush_raw(color, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!br) fail_test(h_out, msg, code);
+    struct {
+        int32_t x;
+        int32_t y;
+        int32_t cx;
+        int32_t cy;
+        uint64_t hbr;
+    } poly = {0, 0, w, h, br};
+    NtGdiPolyPatBlt_raw(dc, 0x00F00021u, (uint64_t)&poly, 1,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    NtUserEndPaint_raw(hwnd, (uint64_t)ps, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
 static uint32_t peek(uint64_t* msg, uint64_t hwnd, uint32_t lo, uint32_t hi, uint32_t flags) {
@@ -795,6 +864,178 @@ static void check_wndproc_probe(HANDLE out, const uint8_t* conn) {
     write_msg(out, "[PASS] Direct guest WndProc arguments and returns preserved\n");
 }
 
+static int utf16_matches(const uint16_t* value, const uint16_t* expected, unsigned len) {
+    if (!value) return 0;
+    for (unsigned i = 0; i < len; ++i) {
+        if (value[i] != expected[i]) return 0;
+    }
+    return value[len] == 0;
+}
+
+static void check_get_class_info_ex(HANDLE out, uint8_t* teb) {
+    static const uint16_t cls_name[] = {
+        'G','I','P','r','o','b','e','C','l','a','s','s',0
+    };
+    static const uint16_t menu_name[] = {
+        'G','I','P','r','o','b','e','M','e','n','u',0
+    };
+    static const uint16_t missing_name[] = {
+        'G','I','M','i','s','s','i','n','g',0
+    };
+    uint64_t wc[10] = {0};
+    wc[0] = (0x0003ull << 32) | 80ull;
+    wc[1] = (uint64_t)probe_window_proc;
+    wc[2] = (0x1111ull << 32) | 0x2222ull;
+    wc[3] = 0x123456789abcull;
+    wc[4] = 0x111;
+    wc[5] = 0x222;
+    wc[6] = 0x333;
+    wc[7] = (uint64_t)menu_name;
+    wc[8] = (uint64_t)cls_name;
+    wc[9] = 0x444;
+    uint64_t atom = NtUserRegisterClassExWOW_raw((uint64_t)wc, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    if (!atom) fail_test(out, "GetClassInfoEx setup RegisterClassExWOW failed", 180);
+    UNICODE_STRING us = {
+        (USHORT)((sizeof(cls_name) - 2)), (USHORT)sizeof(cls_name),
+        0, (uint64_t)cls_name
+    };
+    uint64_t info[10];
+    for (int i = 0; i < 10; ++i) info[i] = 0xA5A5A5A5A5A5A5A5ull;
+    uint64_t menu_out = 0x5555555555555555ull;
+    volatile uint32_t* last_error = (volatile uint32_t*)(teb + 0x68);
+    *last_error = 0x1234u;
+    uint64_t got = NtUserGetClassInfoEx_raw(0x123456789abcull, (uint64_t)&us,
+        (uint64_t)info, (uint64_t)&menu_out, 0, 0, 0, 0, 0, 0, 0, 0);
+    const uint8_t* raw = (const uint8_t*)info;
+    if (got != atom ||
+        *(const uint32_t*)(raw + 0) != 80u ||
+        *(const uint32_t*)(raw + 4) != 0x0003u ||
+        *(const uint64_t*)(raw + 8) != (uint64_t)probe_window_proc ||
+        *(const int32_t*)(raw + 16) != 0x2222 ||
+        *(const int32_t*)(raw + 20) != 0x1111 ||
+        *(const uint64_t*)(raw + 24) != 0x123456789abcull ||
+        *(const uint64_t*)(raw + 32) != 0x111ull ||
+        *(const uint64_t*)(raw + 40) != 0x222ull ||
+        *(const uint64_t*)(raw + 48) != 0x333ull ||
+        *(const uint64_t*)(raw + 56) != menu_out ||
+        *(const uint64_t*)(raw + 64) == 0 ||
+        *(const uint64_t*)(raw + 72) != 0x444ull ||
+        !utf16_matches((const uint16_t*)*(const uint64_t*)(raw + 64),
+            cls_name, (unsigned)(sizeof(cls_name) / 2 - 1)) ||
+        !utf16_matches((const uint16_t*)*(const uint64_t*)(raw + 56),
+            menu_name, (unsigned)(sizeof(menu_name) / 2 - 1))) {
+        fail_test(out, "GetClassInfoEx hit output fields mismatch", 181);
+    }
+    for (int i = 0; i < 10; ++i) info[i] = 0xA5A5A5A5A5A5A5A5ull;
+    menu_out = 0x5555555555555555ull;
+    *last_error = 0x1234u;
+    got = NtUserGetClassInfoEx_raw(0, (uint64_t)&us, (uint64_t)info,
+        (uint64_t)&menu_out, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (got != atom || *(const uint64_t*)(raw + 24) != 0 ||
+        *(const uint64_t*)(raw + 56) != menu_out ||
+        !utf16_matches((const uint16_t*)menu_out, menu_name,
+            (unsigned)(sizeof(menu_name) / 2 - 1))) {
+        fail_test(out, "GetClassInfoEx NULL instance echo mismatch", 182);
+    }
+    UNICODE_STRING us_missing = {
+        (USHORT)(sizeof(missing_name) - 2), (USHORT)sizeof(missing_name),
+        0, (uint64_t)missing_name
+    };
+    for (int i = 0; i < 10; ++i) info[i] = 0xA5A5A5A5A5A5A5A5ull;
+    menu_out = 0x5555555555555555ull;
+    *last_error = 0x1234u;
+    got = NtUserGetClassInfoEx_raw(0x123456789abcull, (uint64_t)&us_missing,
+        (uint64_t)info, (uint64_t)&menu_out, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (got != 0 || *last_error != 1410u || menu_out != 0x5555555555555555ull ||
+        info[0] != 0xA5A5A5A5A5A5A5A5ull) {
+        fail_test(out, "GetClassInfoEx miss LastError/output mismatch", 183);
+    }
+    *last_error = 0;
+    got = NtUserGetClassInfoEx_raw(0x123456789abcull, (uint64_t)&us,
+        (uint64_t)1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (got != 0 || *last_error != 998u) {
+        fail_test(out, "GetClassInfoEx invalid WNDCLASSEX buffer check failed", 184);
+    }
+    *last_error = 0;
+    got = NtUserGetClassInfoEx_raw(0x123456789abcull, 0, (uint64_t)info, 0,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    if (got != 0 || *last_error != 87u) {
+        fail_test(out, "GetClassInfoEx NULL class name error check failed", 185);
+    }
+    write_msg(out, "[PASS] GetClassInfoEx null LastError and class/menu outputs\n");
+}
+
+static void read_window_canvas(HANDLE out, HANDLE wnd_dc, uint32_t* px) {
+    HANDLE mem_dc = NtGdiCreateCompatibleDC_raw(wnd_dc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    uint8_t bmi[40] = {0};
+    *(uint32_t*)(bmi + 0) = 40;
+    *(int32_t*)(bmi + 4) = 8;
+    *(int32_t*)(bmi + 8) = -8;
+    *(uint16_t*)(bmi + 12) = 1;
+    *(uint16_t*)(bmi + 14) = 32;
+    uint64_t bits = 0;
+    HANDLE dib = NtGdiCreateDIBSection_raw(wnd_dc, 0, 0, (uint64_t)bmi, 0, 0, 0, 0,
+        (uint64_t)&bits, 0, 0, 0);
+    if (!mem_dc || !dib || !bits) fail_test(out, "Erase probe DIB setup failed", 189);
+    NtGdiSelectBitmap_raw(mem_dc, dib, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!NtGdiBitBlt_raw(mem_dc, 0, 0, 8, 8, wnd_dc, 0, 0, 0x00CC0020u,
+            0, 0, 0)) fail_test(out, "Erase probe BitBlt failed", 190);
+    for (int i = 0; i < 64; ++i) px[i] = 0;
+    if (NtGdiGetDIBitsInternal_raw(mem_dc, dib, 0, 8, (uint64_t)px, (uint64_t)bmi,
+            0, 64 * sizeof(uint32_t), 40, 0, 0, 0) != 8)
+        fail_test(out, "Erase probe GetDIBits failed", 191);
+}
+
+static void check_wm_erase_background(HANDLE out) {
+    static const uint16_t null_name[] = {'N','u','l','l','B','r','u','s','h','P','r','o','b','e',0};
+    static const uint16_t white_name[] = {'W','h','i','t','e','B','r','u','s','h','P','r','o','b','e',0};
+    const uint16_t* names[2] = {null_name, white_name};
+    uint64_t brushes[2] = {
+        NtGdiGetStockObject_raw(5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        NtGdiGetStockObject_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    };
+    uint32_t expect[2] = {0x00FF00FFu, 0x00FFFFFFu};
+    if (!brushes[0] || !brushes[1])
+        fail_test(out, "Erase probe stock brush lookup failed", 186);
+    for (int i = 0; i < 2; ++i) {
+        uint64_t wc[10] = {0};
+        wc[0] = 80;
+        wc[1] = (uint64_t)probe_window_proc;
+        wc[6] = brushes[i];
+        wc[8] = (uint64_t)names[i];
+        uint64_t atom = NtUserRegisterClassExWOW_raw((uint64_t)wc, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0);
+        if (!atom) fail_test(out, "Erase probe class registration failed", 187);
+        HANDLE win = NtUserCreateWindowEx_raw(0, atom, 0, 0,
+            0, 20, 20, 8, 8, 0, 0, 0);
+        HANDLE dc = win ? NtUserGetDC_raw(win, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) : 0;
+        if (!win || !dc) fail_test(out, "Erase probe window/DC creation failed", 188);
+        uint64_t brush = NtGdiCreateSolidBrush_raw(0x00FF00FFu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        struct {
+            int32_t x;
+            int32_t y;
+            int32_t cx;
+            int32_t cy;
+            HANDLE hbr;
+        } poly = {0, 0, 8, 8, brush};
+        NtGdiPolyPatBlt_raw(dc, 0x00F00021u, (uint64_t)&poly, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+        uint32_t px[64] = {0};
+        read_window_canvas(out, dc, px);
+        if ((px[0] & 0x00FFFFFFu) != 0x00FF00FFu)
+            fail_test(out, "Erase probe initial paint failed", 192);
+        uint64_t erased = NtUserMessageCall_raw(win, 0x0014u, dc, 0, 0, 0x029eu,
+            0, 0, 0, 0, 0, 0);
+        if (erased != 1) fail_test(out, "Erase probe WM_ERASEBKGND failed", 193);
+        read_window_canvas(out, dc, px);
+        for (int j = 0; j < 64; ++j) {
+            if ((px[j] & 0x00FFFFFFu) != expect[i])
+                fail_test(out, "WM_ERASEBKGND brush behavior mismatch", 194);
+        }
+    }
+    write_msg(out, "[PASS] WM_ERASEBKGND honors NULL_BRUSH and opaque class brushes\n");
+}
+
 static const uint64_t probe_list = 0xffff100000000002ULL;
 
 typedef struct {
@@ -1279,9 +1520,35 @@ void GuiTestEntry(void* peb_arg) {
         *(uint32_t*)(gm + 0) == 0 || *(uint32_t*)(gm + 4) == 0) {
         fail_test(h_out, "NtGdiGetGlyphOutline metrics mismatch", 54);
     }
+    check_pointer_guards(h_out, hdc);
 
     NtUserEndPaint_raw(hwnd, (uint64_t)ps, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    const char static_cls[] = "Static";
+    LARGE_STRING ls_scls = { 6, 0x80000000u | 7, (uint64_t)static_cls };
+    uint64_t over = NtUserCreateWindowEx_raw(
+        0, (uint64_t)&ls_scls, 0, 0,
+        0x10000000u, 800, 480, 200, 200,
+        0, 0, 0);
+    if (!over) fail_test(h_out, "Overhang top window creation failed", 80);
+    uint64_t over_a = NtUserCreateWindowEx_raw(
+        0, (uint64_t)&ls_scls, 0, 0,
+        0x50000000u, 120, 40, 40, 40,
+        over, 0x101, 0);
+    if (!over_a) fail_test(h_out, "Overhang intermediate window creation failed", 81);
+    uint64_t over_b = NtUserCreateWindowEx_raw(
+        0, (uint64_t)&ls_scls, 0, 0,
+        0x50000000u, 60, 60, 80, 140,
+        over_a, 0x102, 0);
+    if (!over_b) fail_test(h_out, "Overhang descendant window creation failed", 82);
+    NtUserShowWindow_raw(over, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    paint_canvas(h_out, "Overhang top paint failed", 83, over, 0x00402010u, 200, 200);
+    paint_canvas(h_out, "Overhang intermediate paint failed", 84, over_a, 0x000000E0u, 40, 40);
+    paint_canvas(h_out, "Overhang descendant paint failed", 85, over_b, 0x0000E000u, 80, 140);
+
     check_wndproc_probe(h_out, user_conn);
+    check_get_class_info_ex(h_out, (uint8_t*)teb);
+    check_wm_erase_background(h_out);
     check_folder_imagelist_probe(h_out, user_conn);
 
     write_msg(h_out, "[PASS] Milestone-2, 3A, and 3B Win32k/GDI/Thread/Registry raw primitives verified\n");

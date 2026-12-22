@@ -612,7 +612,7 @@ void Win32kState::fill_shared_info(void* shared_info_buf, size_t len) {
     std::memcpy(out + 0x08, &handle_table_addr_, 8);
     std::memcpy(out + 0x10, &he_entry_size, 8);
     std::memcpy(out + 0x18, &disp_info_addr_, 8);
-    std::memcpy(out + 0x20, &zero, 8);
+    if (len >= 0x28) std::memcpy(out + 0x20, &zero, 8);
     if (len >= 0x228) {
         uint32_t max_msgs = 0x3FFu;
         uint64_t def_bits_va = disp_info_addr_ + 0x2000;
@@ -769,7 +769,7 @@ bool Win32kState::destroy_menu(uint64_t hmenu) {
     auto it = menus_.find(hmenu);
     if (it == menus_.end()) return false;
     if (it->second.items_va && it->second.items_cap) {
-        ::munmap(reinterpret_cast<void*>(it->second.items_va), it->second.items_cap);
+        host_munmap(reinterpret_cast<void*>(it->second.items_va), it->second.items_cap);
     }
     menus_.erase(it);
     return true;
@@ -790,7 +790,7 @@ void Win32kState::sync_menu_struct(uint64_t hmenu) {
     const size_t needed = count ? ((count * item_stride + str_bytes + 4095) & ~size_t(4095)) : 0;
     if (needed > menu.items_cap) {
         if (menu.items_va && menu.items_cap) {
-            ::munmap(reinterpret_cast<void*>(menu.items_va), menu.items_cap);
+            host_munmap(reinterpret_cast<void*>(menu.items_va), menu.items_cap);
             menu.items_va = 0;
             menu.items_cap = 0;
         }
@@ -1999,6 +1999,27 @@ void Win32kState::discard_paint_dcs(uint32_t tid, uint64_t hwnd) {
     }
 }
 
+uint64_t Win32kState::clone_bitmap(uint64_t h) {
+    auto src = get_bitmap(h);
+    if (!src || src->type != 5 || src->width <= 0 || src->height <= 0) return 0;
+    src->sync_from_dib();
+    const size_t expected = static_cast<size_t>(src->width) * static_cast<size_t>(src->height);
+    if (src->pixels.size() != expected) return 0;
+    GdiObject copy{};
+    copy.type = 5;
+    copy.width = src->width;
+    copy.height = src->height;
+    copy.dib_bpp = src->dib_bpp;
+    copy.dib_top_down = src->dib_top_down;
+    copy.rgb_dib = src->rgb_dib;
+    copy.dib_x_ppm = src->dib_x_ppm;
+    copy.dib_y_ppm = src->dib_y_ppm;
+    copy.dib_colors = src->dib_colors;
+    copy.dib_important = src->dib_important;
+    copy.pixels = src->pixels;
+    return create_gdi_object(copy);
+}
+
 std::shared_ptr<GdiObject> Win32kState::get_bitmap(uint64_t h) {
     {
         std::lock_guard lock(state_mu_);
@@ -2032,7 +2053,7 @@ std::shared_ptr<GdiObject> Win32kState::get_bitmap(uint64_t h) {
             void* base = mmap_win_va(fsize, PROT_READ, MAP_SHARED, fd, 0, 65536);
             if (base != MAP_FAILED) {
                 mapping = std::shared_ptr<void>(base, [len = static_cast<size_t>(fsize)](void* p) {
-                    ::munmap(p, len);
+                    host_munmap(p, len);
                 });
                 mapped_sections[fd_key] = {mapping, fsize};
             }
@@ -2094,7 +2115,20 @@ bool Win32kState::delete_bitmap(uint64_t h) {
     std::lock_guard lock(state_mu_);
     auto it = bitmaps_.find(h);
     if (it == bitmaps_.end()) return false;
-    if (!it->second->session_dib) return true;
+    if (!it->second->session_dib) {
+        for (int i = 0; i < 32; ++i) {
+            if (stock_objects_[i] && stock_objects_[i] == h) return true;
+        }
+        for (const auto& [key, obj] : gdi_objects_) {
+            if (obj.type == 1 && obj.sel_bmp == h) return false;
+        }
+        if (gdi_shared_table_addr_) {
+            auto entry = gdi_shared_table_addr_ + (h & 0xffffu) * 24;
+            std::memset(reinterpret_cast<void*>(entry), 0, 24);
+        }
+        bitmaps_.erase(it);
+        return true;
+    }
     if (h & bitmap_stock) return false;
     for (const auto& [key, obj] : gdi_objects_) {
         if (obj.type == 1 && obj.sel_bmp == h) return false;
@@ -2104,6 +2138,32 @@ bool Win32kState::delete_bitmap(uint64_t h) {
         std::memset(reinterpret_cast<void*>(entry), 0, 24);
     }
     bitmaps_.erase(it);
+    return true;
+}
+
+bool Win32kState::delete_gdi_object(uint64_t h) {
+    std::lock_guard lock(state_mu_);
+    uint64_t resolved = h;
+    if ((h & 0x80000000ULL) != 0 && (h & 0x7FFFFFFFULL) < 32)
+        resolved = get_stock_object(static_cast<int>(h & 0x1FULL));
+    for (int i = 0; i < 32; ++i) {
+        if (stock_objects_[i] && (stock_objects_[i] == h || stock_objects_[i] == resolved))
+            return true;
+    }
+    auto it = gdi_objects_.find(resolved);
+    if (it == gdi_objects_.end() || it->second.retired) return false;
+    if (it->second.type != 0x0A && it->second.type != 0x10 && it->second.type != 0x30)
+        return false;
+    for (const auto& [key, obj] : gdi_objects_) {
+        if (obj.type == 1 && !obj.retired &&
+            (obj.sel_font == resolved || obj.sel_brush == resolved || obj.sel_pen == resolved))
+            return false;
+    }
+    if (gdi_shared_table_addr_ && (resolved & 0xffffu) < 65536) {
+        auto entry = gdi_shared_table_addr_ + (resolved & 0xffffu) * 24;
+        std::memset(reinterpret_cast<void*>(entry), 0, 24);
+    }
+    gdi_objects_.erase(it);
     return true;
 }
 
@@ -2309,7 +2369,8 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
                         int bh = std::min(ch_h, std::max(0, client_y + client_h - cy));
                         draw_rect_border(fb, fw, fh, cx, cy, bw, bh, 0xFFA0A0A0u);
                     }
-                    self(self, ch->hwnd, cx, cy, nl, nt, nr, nb, depth + 1);
+                    // descendants keep top-level client clip so overhanging children can paint
+                    self(self, ch->hwnd, cx, cy, cl, ct, cr, cb, depth + 1);
                     continue;
                 }
 
@@ -2476,7 +2537,7 @@ void Win32kState::composite_top_window(uint32_t* fb, int fw, int fh, const Win32
                             ch->title, 12, 0xFF000000u);
                     }
                 }
-                self(self, ch->hwnd, cx, cy, nl, nt, nr, nb, depth + 1);
+                self(self, ch->hwnd, cx, cy, cl, ct, cr, cb, depth + 1);
             }
         };
         draw_children(draw_children, win.hwnd, client_x, client_y,
@@ -2548,6 +2609,114 @@ void Win32kState::sync_session_surfaces() {
     }
 }
 
+void Win32kState::present_dxgk_fill(uint32_t argb, int32_t x, int32_t y, int32_t w, int32_t h) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    ensure_initialized();
+    const int fw = static_cast<int>(fb_width_);
+    const int fh = static_cast<int>(fb_height_);
+    const size_t count = static_cast<size_t>(fw) * fh;
+    if (dxgk_layer_.size() != count)
+        dxgk_layer_.assign(count, 0xFF1E1E1Eu);
+    dxgk_layer_valid_ = true;
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(fw, x + w);
+    const int y1 = std::min(fh, y + h);
+    const uint32_t solid = 0xFF000000u | (argb & 0x00FFFFFFu);
+    for (int yy = y0; yy < y1; ++yy) {
+        uint32_t* row = dxgk_layer_.data() + static_cast<size_t>(yy) * fw;
+        for (int xx = x0; xx < x1; ++xx) row[xx] = solid;
+    }
+}
+
+void Win32kState::present_dxgk_bgra(const uint32_t* pixels, uint32_t src_height,
+    uint32_t src_pitch_px, int32_t src_x, int32_t src_y, int32_t src_w,
+    int32_t src_h, int32_t dst_x, int32_t dst_y, uint32_t dst_w, uint32_t dst_h) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    ensure_initialized();
+    if (!pixels || src_height == 0 || src_pitch_px == 0 || src_w <= 0 || src_h <= 0 ||
+        dst_w == 0 || dst_h == 0)
+        return;
+    if (src_x < 0 || src_y < 0 || src_x + src_w > static_cast<int>(src_pitch_px) ||
+        src_y + src_h > static_cast<int>(src_height))
+        return;
+    const int fw = static_cast<int>(fb_width_);
+    const int fh = static_cast<int>(fb_height_);
+    const size_t count = static_cast<size_t>(fw) * fh;
+    if (dxgk_layer_.size() != count)
+        dxgk_layer_.assign(count, 0xFF1E1E1Eu);
+    dxgk_layer_valid_ = true;
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+        const int y = dst_y + static_cast<int>(dy);
+        if (y < 0 || y >= fh) continue;
+        const int sy = src_y + static_cast<int>((static_cast<uint64_t>(dy) * src_h) / dst_h);
+        if (sy < 0 || sy >= static_cast<int>(src_height)) continue;
+        const uint32_t* srow = pixels + static_cast<size_t>(sy) * src_pitch_px;
+        uint32_t* drow = dxgk_layer_.data() + static_cast<size_t>(y) * fw;
+        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+            const int x = dst_x + static_cast<int>(dx);
+            if (x < 0 || x >= fw) continue;
+            const int sx = src_x + static_cast<int>((static_cast<uint64_t>(dx) * src_w) / dst_w);
+            if (sx < 0 || sx >= static_cast<int>(src_pitch_px)) continue;
+            drow[x] = 0xFF000000u | (srow[sx] & 0x00FFFFFFu);
+        }
+    }
+}
+
+bool Win32kState::window_exists(uint64_t hwnd) const {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = windows_.find(hwnd);
+    return it != windows_.end() && !it->second.destroyed;
+}
+
+bool Win32kState::present_dxgk_window_fill(uint64_t hwnd, uint32_t argb) {
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || it->second.destroyed) return false;
+    Win32Window& win = it->second;
+    if (win.w <= 0 || win.h <= 0 || win.w > 4096 || win.h > 4096) return false;
+    win.ensure_canvas();
+    if (win.client_canvas.size() != static_cast<size_t>(win.w) * win.h) return false;
+    const uint32_t solid = 0xFF000000u | (argb & 0x00FFFFFFu);
+    std::fill(win.client_canvas.begin(), win.client_canvas.end(), solid);
+    return true;
+}
+
+bool Win32kState::present_dxgk_window_bgra(uint64_t hwnd, const uint32_t* pixels,
+    uint32_t src_height, uint32_t src_pitch_px, int32_t src_x, int32_t src_y,
+    int32_t src_w, int32_t src_h) {
+    if (!pixels || src_height == 0 || src_pitch_px == 0 || src_w <= 0 || src_h <= 0)
+        return false;
+    if (src_x < 0 || src_y < 0 ||
+        static_cast<int64_t>(src_x) + src_w > static_cast<int64_t>(src_pitch_px) ||
+        static_cast<int64_t>(src_y) + src_h > static_cast<int64_t>(src_height))
+        return false;
+    std::lock_guard<std::recursive_mutex> lk(state_mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || it->second.destroyed) return false;
+    Win32Window& win = it->second;
+    if (win.w <= 0 || win.h <= 0 || win.w > 4096 || win.h > 4096) return false;
+    win.ensure_canvas();
+    const size_t count = static_cast<size_t>(win.w) * win.h;
+    if (win.client_canvas.size() != count) return false;
+    std::vector<uint32_t> next(count, 0xFF000000u);
+    for (int dy = 0; dy < win.h; ++dy) {
+        const int sy = src_y + static_cast<int>(
+            (static_cast<uint64_t>(dy) * src_h) / static_cast<uint64_t>(win.h));
+        if (sy < 0 || sy >= static_cast<int>(src_height)) continue;
+        const uint32_t* srow = pixels + static_cast<size_t>(sy) * src_pitch_px;
+        uint32_t* drow = next.data() + static_cast<size_t>(dy) * win.w;
+        for (int dx = 0; dx < win.w; ++dx) {
+            const int sx = src_x + static_cast<int>(
+                (static_cast<uint64_t>(dx) * src_w) / static_cast<uint64_t>(win.w));
+            if (sx < 0 || sx >= static_cast<int>(src_pitch_px)) continue;
+            drow[dx] = 0xFF000000u | (srow[sx] & 0x00FFFFFFu);
+        }
+    }
+    win.client_canvas.swap(next);
+    return true;
+}
+
 void Win32kState::composite_desktop() {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     ensure_initialized();
@@ -2560,6 +2729,8 @@ void Win32kState::composite_desktop() {
     } else {
         std::fill(fb_.begin(), fb_.end(), 0xFF1E1E1Eu);
     }
+    if (dxgk_layer_valid_ && dxgk_layer_.size() == fb_.size())
+        std::memcpy(fb_.data(), dxgk_layer_.data(), fb_.size() * sizeof(uint32_t));
     uint32_t* fb = fb_.data();
 
     for (uint64_t hwnd : visible_top_windows_by_band()) {
@@ -2682,7 +2853,7 @@ bool Win32kState::present_fbdev(const std::string& dev_path) {
     }
 
     size_t map_len = finfo.smem_len;
-    void* mem = ::mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* mem = host_mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mem == MAP_FAILED) {
         ::close(fd);
         return false;
@@ -2718,7 +2889,7 @@ bool Win32kState::present_fbdev(const std::string& dev_path) {
         }
     }
 
-    ::munmap(mem, map_len);
+    host_munmap(mem, map_len);
     ::close(fd);
     return true;
 }
@@ -2748,17 +2919,17 @@ void Win32kState::flush_configured_outputs() {
     }
 }
 
-void Win32kState::present_frame() {
+void Win32kState::present_frame(bool force) {
     std::lock_guard<std::recursive_mutex> lk(state_mu_);
     if (!initialized_) return;
     if (SessionClient::instance().is_connected()) {
         sync_session_surfaces();
     }
-    if (!has_visible_windows()) return;
+    if (!has_visible_windows() && !dxgk_layer_valid_) return;
     if (dump_ppm_path_.empty() && dump_bmp_path_.empty() && fbdev_path_.empty()) return;
     static uint64_t last_flush_ms = 0;
     uint64_t now = win32k_now_ms();
-    if (visible_frame_flushed_ && now - last_flush_ms < 250) return;
+    if (!force && visible_frame_flushed_ && now - last_flush_ms < 250) return;
     last_flush_ms = now;
     flush_configured_outputs();
     visible_frame_flushed_ = true;
@@ -2769,7 +2940,7 @@ void Win32kState::present_outputs() {
     if (outputs_presented_ || !initialized_) return;
     if (dump_ppm_path_.empty() && dump_bmp_path_.empty() && fbdev_path_.empty()) return;
     outputs_presented_ = true;
-    if (visible_frame_flushed_ && !has_visible_windows()) {
+    if (visible_frame_flushed_ && !has_visible_windows() && !dxgk_layer_valid_) {
         return;
     }
     flush_configured_outputs();

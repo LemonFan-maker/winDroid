@@ -416,9 +416,11 @@ public:
     uint64_t window_from_dc(uint64_t hdc);
     GdiObject* get_gdi_object(uint64_t h);
     std::shared_ptr<GdiObject> get_bitmap(uint64_t h);
+    uint64_t clone_bitmap(uint64_t h);
     uint64_t select_bitmap(uint64_t dc, uint64_t h);
     uint64_t bitmap_attributes(uint64_t h, uint32_t flags, bool set);
     bool delete_bitmap(uint64_t h);
+    bool delete_gdi_object(uint64_t h);
     bool retire_region(uint64_t h);
     uint64_t get_stock_object(int index);
     uint64_t get_sys_color_brush(int index);
@@ -441,12 +443,21 @@ public:
 
     void composite_desktop();
     void sync_session_surfaces();
+    void present_dxgk_fill(uint32_t argb, int32_t x, int32_t y, int32_t w, int32_t h);
+    void present_dxgk_bgra(const uint32_t* pixels, uint32_t src_height,
+        uint32_t src_pitch_px, int32_t src_x, int32_t src_y, int32_t src_w,
+        int32_t src_h, int32_t dst_x, int32_t dst_y, uint32_t dst_w, uint32_t dst_h);
+    bool window_exists(uint64_t hwnd) const;
+    bool present_dxgk_window_fill(uint64_t hwnd, uint32_t argb);
+    bool present_dxgk_window_bgra(uint64_t hwnd, const uint32_t* pixels,
+        uint32_t src_height, uint32_t src_pitch_px, int32_t src_x, int32_t src_y,
+        int32_t src_w, int32_t src_h);
 
     bool dump_ppm(const std::string& path);
     bool dump_bmp(const std::string& path);
     bool present_fbdev(const std::string& dev_path);
 
-    void present_frame();
+    void present_frame(bool force = false);
     void present_outputs();
 
     uint64_t server_info_addr() const { return server_info_addr_; }
@@ -537,6 +548,8 @@ private:
     uint32_t fb_width_ = 1280;
     uint32_t fb_height_ = 720;
     std::vector<uint32_t> fb_;
+    std::vector<uint32_t> dxgk_layer_;
+    bool dxgk_layer_valid_ = false;
 };
 
 void flush_dc_batch(TrapFrame& tf, uint64_t hdc);

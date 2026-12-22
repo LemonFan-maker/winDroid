@@ -7,14 +7,22 @@
 #include "ntkernel/win32k.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
+#include <sys/syscall.h>
 #include <sys/uio.h>
+#include <thread>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <unordered_map>
+#include <vector>
 
 namespace ntkernel {
 namespace {
@@ -121,13 +129,20 @@ NTSTATUS sys_NtGdiCreateCompatibleDC(TrapFrame& tf) {
 
 NTSTATUS sys_NtGdiDeleteObjectApp(TrapFrame& tf) {
     auto h = arg_at(tf, 0);
-    if (((h >> 16) & 0x7f) == 1) {
+    uint8_t type = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+    if (type == 1) {
         flush_dc_batch(tf, h);
         return Win32kState::instance().delete_dc(h);
     }
-    if (((h >> 16) & 0x7f) == 4) return Win32kState::instance().retire_region(h);
-    if (((h >> 16) & 0x7f) == 5) return Win32kState::instance().delete_bitmap(h);
-    return 1;
+    if (type == 4) return Win32kState::instance().retire_region(h);
+    if (type == 5) return Win32kState::instance().delete_bitmap(h);
+    if (type == 0x0A || type == 0x10 || type == 0x30)
+        return Win32kState::instance().delete_gdi_object(h);
+    if (h) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiDeleteObjectApp invalid handle 0x%llx\n",
+            static_cast<unsigned long long>(h));
+    }
+    return 0;
 }
 
 NTSTATUS sys_NtGdiCreateSolidBrush(TrapFrame& tf) {
@@ -198,8 +213,9 @@ NTSTATUS sys_NtGdiCreateBitmap(TrapFrame& tf) {
     if (bpp == 32) {
         bmp.dib_bpp = 32;
         if (init) {
-            const auto* src = reinterpret_cast<const uint32_t*>(init);
             size_t count = static_cast<size_t>(cx) * cy;
+            if (!dib_readable(arg_at(tf, 4), count * 4)) return 0;
+            const auto* src = reinterpret_cast<const uint32_t*>(init);
             bool has_alpha = false;
             for (size_t i = 0; i < count; ++i) {
                 if ((src[i] >> 24) != 0) { has_alpha = true; break; }
@@ -238,7 +254,7 @@ uint64_t map_dib_section(GdiObject& bmp, HANDLE handle, uint32_t offset, size_t 
         copy ? MAP_PRIVATE : MAP_SHARED, section->fd, offset - delta, 65536);
     if (base == MAP_FAILED) return 0;
     bmp.dib_mapping = std::shared_ptr<void>(base, [length = delta + bytes](void* p) {
-        munmap(p, length);
+        host_munmap(p, length);
     });
     return reinterpret_cast<uint64_t>(base) + delta;
 }
@@ -265,6 +281,7 @@ NTSTATUS create_dib_section(TrapFrame& tf, bool session) {
     }
     const auto* pbmi = reinterpret_cast<const uint8_t*>(arg_at(tf, 3));
     auto* ppv_bits = session ? nullptr : reinterpret_cast<uint64_t*>(arg_at(tf, 8));
+    if (ppv_bits && !writable_user_buffer(ppv_bits, sizeof(*ppv_bits))) return 0;
     const uint32_t cb = static_cast<uint32_t>(arg_at(tf, 5));
     const bool full = cb >= sizeof(DibHeader);
     if (section && (!full || arg_at(tf, 4)
@@ -389,7 +406,13 @@ NTSTATUS sys_NtGdiSelectBitmap(TrapFrame& tf) {
 NTSTATUS sys_NtGdiSelectBrush(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t hbr = arg_at(tf, 1);
-    if (!dc) return 0;
+    if (!dc || dc->type != 1) return 0;
+    auto* obj = Win32kState::instance().get_gdi_object(hbr);
+    if (!obj || obj->type != 0x10) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiSelectBrush invalid handle 0x%llx\n",
+            static_cast<unsigned long long>(hbr));
+        return 0;
+    }
     dc->sync_from_dc_attr();
     uint64_t prev = dc->sel_brush ? dc->sel_brush : Win32kState::instance().get_stock_object(0);
     dc->sel_brush = hbr;
@@ -402,7 +425,13 @@ NTSTATUS sys_NtGdiSelectBrush(TrapFrame& tf) {
 NTSTATUS sys_NtGdiSelectPen(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t hpen = arg_at(tf, 1);
-    if (!dc) return 0;
+    if (!dc || dc->type != 1) return 0;
+    auto* obj = Win32kState::instance().get_gdi_object(hpen);
+    if (!obj || obj->type != 0x30) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiSelectPen invalid handle 0x%llx\n",
+            static_cast<unsigned long long>(hpen));
+        return 0;
+    }
     dc->sync_from_dc_attr();
     uint64_t prev = dc->sel_pen ? dc->sel_pen : Win32kState::instance().get_stock_object(7);
     dc->sel_pen = hpen;
@@ -415,7 +444,13 @@ NTSTATUS sys_NtGdiSelectPen(TrapFrame& tf) {
 NTSTATUS sys_NtGdiSelectFont(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t hf = arg_at(tf, 1);
-    if (!dc) return 0;
+    if (!dc || dc->type != 1) return 0;
+    auto* obj = Win32kState::instance().get_gdi_object(hf);
+    if (!obj || obj->type != 0x0A) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiSelectFont invalid handle 0x%llx\n",
+            static_cast<unsigned long long>(hf));
+        return 0;
+    }
     dc->sync_from_dc_attr();
     uint64_t prev = dc->sel_font ? dc->sel_font : Win32kState::instance().get_stock_object(17);
     dc->sel_font = hf;
@@ -428,7 +463,7 @@ NTSTATUS sys_NtGdiSelectFont(TrapFrame& tf) {
 NTSTATUS sys_NtGdiSetTextColor(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint32_t cr = static_cast<uint32_t>(arg_at(tf, 1));
-    if (!dc) return 0;
+    if (!dc || dc->type != 1) return static_cast<NTSTATUS>(0xFFFFFFFFu);
     dc->sync_from_dc_attr();
     uint32_t prev_argb = dc->text_color;
     dc->text_color = colorref_to_argb(cr);
@@ -439,7 +474,7 @@ NTSTATUS sys_NtGdiSetTextColor(TrapFrame& tf) {
 NTSTATUS sys_NtGdiSetBkColor(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint32_t cr = static_cast<uint32_t>(arg_at(tf, 1));
-    if (!dc) return 0;
+    if (!dc || dc->type != 1) return static_cast<NTSTATUS>(0xFFFFFFFFu);
     dc->sync_from_dc_attr();
     uint32_t prev_argb = dc->bk_color;
     dc->bk_color = colorref_to_argb(cr);
@@ -450,7 +485,11 @@ NTSTATUS sys_NtGdiSetBkColor(TrapFrame& tf) {
 NTSTATUS sys_NtGdiSetBkMode(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     int32_t mode = static_cast<int32_t>(arg_at(tf, 1));
-    if (!dc) return 0;
+    if (!dc || dc->type != 1) return 0;
+    if (mode != 1 && mode != 2) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiSetBkMode invalid mode %d\n", mode);
+        return 0;
+    }
     dc->sync_from_dc_attr();
     int32_t prev = dc->bk_mode;
     dc->bk_mode = mode;
@@ -1055,20 +1094,24 @@ bool text_out(GdiObject* dc, int pos_x, int pos_y, uint32_t opts, const int32_t*
 }
 
 NTSTATUS sys_NtGdiExtTextOutW(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
-    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     int x = static_cast<int>(arg_at(tf, 1));
     int y = static_cast<int>(arg_at(tf, 2));
     uint32_t opts = static_cast<uint32_t>(arg_at(tf, 3));
     const auto* rc = reinterpret_cast<const int32_t*>(arg_at(tf, 4));
     uint64_t pwsz = arg_at(tf, 5);
     int cwc = static_cast<int>(arg_at(tf, 6));
-
+    if ((opts & 6u) && rc && !readable_user_buffer(rc, 16)) return 0;
+    if (pwsz > 0x10000ULL && cwc > 0 && cwc <= 4096 &&
+        !readable_user_buffer(reinterpret_cast<const void*>(pwsz),
+            static_cast<size_t>(cwc) * 2)) return 0;
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     return text_out(dc, x, y, opts, rc, pwsz, cwc, nullptr);
 }
 
 NTSTATUS sys_NtGdiHfontCreate(TrapFrame& tf) {
     const auto* lf = reinterpret_cast<const uint8_t*>(arg_at(tf, 0));
+    if (lf && !readable_user_buffer(lf, 92)) return 0;
     GdiObject font{};
     font.type = 0x0A;
     font.font_height = 14;
@@ -1095,6 +1138,7 @@ NTSTATUS sys_NtGdiHfontCreate(TrapFrame& tf) {
 NTSTATUS sys_NtGdiGetEntry(TrapFrame& tf) {
     uint64_t h = arg_at(tf, 0);
     auto* entry = reinterpret_cast<uint8_t*>(arg_at(tf, 1));
+    if (entry && !writable_user_buffer(entry, 24)) return 0;
     if (entry) {
         uint64_t tbl = Win32kState::instance().gdi_shared_table_addr();
         uint32_t slot = static_cast<uint32_t>(h & 0xFFFFu);
@@ -1115,11 +1159,16 @@ NTSTATUS sys_NtGdiGetEntry(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetTextMetricsW(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
-    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 1));
     ULONG cj = static_cast<ULONG>(arg_at(tf, 2));
-    if (!buf || cj < 60) return 0;
+    if (!buf || cj < 60 || !writable_user_buffer(buf, cj)) return 0;
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetTextMetricsW invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return 0;
+    }
     std::memset(buf, 0, cj);
     int fh = 14, weight = 400;
     resolve_dc_font(dc, fh, weight);
@@ -1157,18 +1206,21 @@ NTSTATUS sys_NtGdiGetTextMetricsW(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetTextExtent(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
-    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t pwsz = arg_at(tf, 1);
     int32_t cwc = static_cast<int32_t>(arg_at(tf, 2));
     auto* psize = reinterpret_cast<int32_t*>(arg_at(tf, 3));
-    if (!psize) return 0;
+    if (!psize || !writable_user_buffer(psize, 8)) return 0;
+    const bool read_text = pwsz > 0x10000ULL && cwc > 0 && cwc <= 4096;
+    if (read_text && !readable_user_buffer(reinterpret_cast<const void*>(pwsz),
+        static_cast<size_t>(cwc) * 2)) return 0;
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     int fh = 14, weight = 400;
     bool symbol = false;
     resolve_dc_font(dc, fh, weight, &symbol);
     if (cwc <= 0) {
         psize[0] = 0;
-    } else if (pwsz > 0x10000ULL && cwc <= 4096) {
+    } else if (read_text) {
         psize[0] = measure_utf16_extents(reinterpret_cast<const uint16_t*>(pwsz),
             static_cast<size_t>(cwc), fh, weight >= 600, 0, nullptr, nullptr, symbol);
     } else {
@@ -1179,21 +1231,28 @@ NTSTATUS sys_NtGdiGetTextExtent(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetTextExtentExW(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
-    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t pwsz = arg_at(tf, 1);
     ULONG cwc = static_cast<ULONG>(arg_at(tf, 2));
     ULONG dx_max = static_cast<ULONG>(arg_at(tf, 3));
     auto* pc_ch = reinterpret_cast<uint32_t*>(arg_at(tf, 4));
     auto* pdx_out = reinterpret_cast<uint32_t*>(arg_at(tf, 5));
     auto* psize = reinterpret_cast<int32_t*>(arg_at(tf, 6));
+    const bool measure = pwsz > 0x10000ULL && cwc > 0 && cwc <= 4096;
+    if (pc_ch && !writable_user_buffer(pc_ch, 4)) return 0;
+    if (psize && !writable_user_buffer(psize, 8)) return 0;
+    if (pdx_out && cwc > 0 && cwc <= 4096 &&
+        !writable_user_buffer(pdx_out, static_cast<size_t>(cwc) * 4)) return 0;
+    if (measure && !readable_user_buffer(reinterpret_cast<const void*>(pwsz),
+        static_cast<size_t>(cwc) * 2)) return 0;
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     int fh = 14, weight = 400;
     bool symbol = false;
     resolve_dc_font(dc, fh, weight, &symbol);
     int total_w = 0;
     if (cwc == 0) {
         if (pc_ch) *pc_ch = 0;
-    } else if (pwsz > 0x10000ULL && cwc <= 4096) {
+    } else if (measure) {
         total_w = measure_utf16_extents(reinterpret_cast<const uint16_t*>(pwsz),
             static_cast<size_t>(cwc), fh, weight >= 600, dx_max, pc_ch, pdx_out, symbol);
     } else {
@@ -1246,12 +1305,13 @@ uint32_t resolve_brush_handle_argb(GdiObject* dc, uint64_t hbr) {
 }
 
 NTSTATUS sys_NtGdiPolyPatBlt(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
-    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint32_t rop = static_cast<uint32_t>(arg_at(tf, 1));
     const auto* poly = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
     uint32_t count = static_cast<uint32_t>(arg_at(tf, 3));
-    if (!poly || count == 0 || count > 4096) return 1;
+    if (!poly || count == 0 || count > 4096 ||
+        !readable_user_buffer(poly, static_cast<size_t>(count) * 24)) return 1;
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
 
     SurfaceTarget dst{};
     if (!resolve_dc_surface(dc, dst)) return 1;
@@ -1479,22 +1539,35 @@ NTSTATUS sys_NtGdiPolyPolyDraw(TrapFrame& tf) {
 NTSTATUS sys_NtGdiGetRealizationInfo(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint64_t out_va = arg_at(tf, 1);
-    if (out_va > 0x10000ULL) {
-        auto* out = reinterpret_cast<uint32_t*>(out_va);
-        uint32_t sz = out[0];
-        if (sz >= 16) {
-            out[1] = 3; // RI_TECH_SCALABLE | RI_TECH_BITMAP
-            out[2] = 1;
-            out[3] = (dc && dc->sel_font) ? static_cast<uint32_t>(dc->sel_font & 0xFFFFu) : 1u;
-            if (sz >= 24) {
-                out[4] = 1;
-                out[5] = 0;
-            }
-        } else {
-            out[0] = 1;
-            out[1] = 1;
-            out[2] = 0;
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetRealizationInfo invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return 0;
+    }
+    if (out_va <= 0x10000ULL) {
+        if (out_va) {
+            std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetRealizationInfo invalid pointer 0x%llx\n",
+                static_cast<unsigned long long>(out_va));
         }
+        return 0;
+    }
+    auto* out = reinterpret_cast<uint32_t*>(out_va);
+    if (!readable_user_buffer(out, 4)) return 0;
+    uint32_t sz = out[0];
+    const size_t write_span = sz >= 24 ? 24 : (sz >= 16 ? 16 : 12);
+    if (!writable_user_buffer(out, write_span)) return 0;
+    if (sz >= 16) {
+        out[1] = 3; // RI_TECH_SCALABLE | RI_TECH_BITMAP
+        out[2] = 1;
+        out[3] = dc->sel_font ? static_cast<uint32_t>(dc->sel_font & 0xFFFFu) : 1u;
+        if (sz >= 24) {
+            out[4] = 1;
+            out[5] = 0;
+        }
+    } else {
+        out[0] = 1;
+        out[1] = 1;
+        out[2] = 0;
     }
     return 1;
 }
@@ -1503,8 +1576,22 @@ NTSTATUS sys_NtGdiGetDCforBitmap(TrapFrame& /*tf*/) { return 0; }
 NTSTATUS sys_NtGdiGetDCDpiScaleValue(TrapFrame& /*tf*/) { return 1; }
 
 NTSTATUS sys_NtGdiGetTextCharsetInfo(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetTextCharsetInfo invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return 1;
+    }
     uint64_t sig_va = arg_at(tf, 1);
-    if (sig_va > 0x10000ULL) std::memset(reinterpret_cast<void*>(sig_va), 0, 24);
+    if (sig_va) {
+        if (sig_va <= 0x10000ULL) {
+            std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetTextCharsetInfo invalid pointer 0x%llx\n",
+                static_cast<unsigned long long>(sig_va));
+            return 1;
+        }
+        if (!writable_user_buffer(reinterpret_cast<void*>(sig_va), 24)) return 1;
+        std::memset(reinterpret_cast<void*>(sig_va), 0, 24);
+    }
     return 134;
 }
 
@@ -1533,15 +1620,16 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
     uint8_t type = obj ? obj->type : static_cast<uint8_t>((hobj >> 16) & 0x7Fu);
 
     if (type == 0x0A) {
+        if (!obj || obj->type != 0x0A) return 0;
         if (!pv) return 92;
         if (cb < 92 || !writable_user_buffer(pv, 92)) return 0;
         std::memset(pv, 0, 92);
-        int32_t h = obj ? -std::max(10, obj->font_height) : -12;
-        int32_t w = obj ? obj->font_weight : 400;
+        int32_t h = -std::max(10, obj->font_height);
+        int32_t w = obj->font_weight;
         std::memcpy(pv + 0, &h, 4);
         std::memcpy(pv + 16, &w, 4);
         pv[23] = 1;
-        std::string name = (obj && !obj->font_name.empty()) ? obj->font_name : "Segoe UI";
+        std::string name = !obj->font_name.empty() ? obj->font_name : "Segoe UI";
         for (size_t i = 0; i < name.size() && i < 31; ++i) {
             uint16_t ch = static_cast<uint8_t>(name[i]);
             std::memcpy(pv + 28 + i * 2, &ch, 2);
@@ -1574,22 +1662,22 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
         return size;
     }
     if (type == 0x10) {
+        if (!obj || obj->type != 0x10) return 0;
         if (!pv) return 16;
         if (cb < 16 || !writable_user_buffer(pv, 16)) return 0;
         std::memset(pv, 0, 16);
-        if (obj) {
-            uint32_t cr = ((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu);
-            std::memcpy(pv + 4, &cr, 4);
-        }
+        uint32_t cr = ((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu);
+        std::memcpy(pv + 4, &cr, 4);
         return 16;
     }
     if (type == 0x30) {
+        if (!obj || obj->type != 0x30) return 0;
         if (!pv) return 16;
         if (cb < 16 || !writable_user_buffer(pv, 16)) return 0;
         std::memset(pv, 0, 16);
-        uint32_t style = (obj && (obj->color >> 24) == 0) ? 5u : 0u;
-        uint32_t width = (obj && obj->width > 0) ? static_cast<uint32_t>(obj->width) : 1u;
-        uint32_t cr = obj ? (((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu)) : 0u;
+        uint32_t style = ((obj->color >> 24) == 0) ? 5u : 0u;
+        uint32_t width = obj->width > 0 ? static_cast<uint32_t>(obj->width) : 1u;
+        uint32_t cr = ((obj->color & 0xFFu) << 16) | (obj->color & 0xFF00u) | ((obj->color >> 16) & 0xFFu);
         std::memcpy(pv + 0, &style, 4);
         std::memcpy(pv + 4, &width, 4);
         std::memcpy(pv + 12, &cr, 4);
@@ -1599,12 +1687,26 @@ NTSTATUS sys_NtGdiExtGetObjectW(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetTextFaceW(TrapFrame& tf) {
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetTextFaceW invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return 0;
+    }
     uint32_t count = static_cast<uint32_t>(arg_at(tf, 1));
     uint64_t buf_va = arg_at(tf, 2);
     const char16_t face[] = u"Segoe UI";
     uint32_t need = 9;
+    if (buf_va && buf_va <= 0x10000ULL) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetTextFaceW invalid pointer 0x%llx\n",
+            static_cast<unsigned long long>(buf_va));
+        return 0;
+    }
     if (buf_va > 0x10000ULL && count > 0) {
         uint32_t n = std::min(count - 1, need - 1);
+        if (!writable_user_buffer(reinterpret_cast<void*>(buf_va),
+            (static_cast<size_t>(n) + 1) * 2)) return 0;
         std::memcpy(reinterpret_cast<void*>(buf_va), face, n * 2);
         uint16_t nul = 0;
         std::memcpy(reinterpret_cast<uint8_t*>(buf_va) + n * 2, &nul, 2);
@@ -1629,6 +1731,8 @@ NTSTATUS sys_NtGdiGetOutlineTextMetricsInternalW(TrapFrame& tf) {
     uint64_t off_full = off_style + sizeof(style);
     uint32_t total = static_cast<uint32_t>(off_full + sizeof(full));
     if (!buf || cb == 0) return total;
+    uint32_t copy_len = std::min<uint32_t>(cb, total);
+    if (!writable_user_buffer(buf, copy_len)) return 0;
 
     int fh = 14, weight = 400;
     resolve_dc_font(dc, fh, weight);
@@ -1683,13 +1787,18 @@ NTSTATUS sys_NtGdiGetOutlineTextMetricsInternalW(TrapFrame& tf) {
     std::memcpy(tmp.data() + off_face, face, sizeof(face));
     std::memcpy(tmp.data() + off_style, style, sizeof(style));
     std::memcpy(tmp.data() + off_full, full, sizeof(full));
-    uint32_t copy_len = std::min<uint32_t>(cb, total);
     std::memcpy(buf, tmp.data(), copy_len);
     return copy_len;
 }
 NTSTATUS sys_NtGdiGetCharWidthInfo(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetCharWidthInfo invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return 0;
+    }
     auto* info = reinterpret_cast<int32_t*>(arg_at(tf, 1));
-    if (!info) return 0;
+    if (!info || !writable_user_buffer(info, 12)) return 0;
     info[0] = 0;
     info[1] = 0;
     info[2] = 0;
@@ -1697,13 +1806,15 @@ NTSTATUS sys_NtGdiGetCharWidthInfo(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetCharABCWidthsW(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
     uint32_t first = static_cast<uint32_t>(arg_at(tf, 1));
     uint32_t count = static_cast<uint32_t>(arg_at(tf, 2));
     const auto* chars = reinterpret_cast<const uint16_t*>(arg_at(tf, 3));
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 4));
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 5));
     if (!buf || count == 0 || count > 65536) return 0;
+    if (chars && !readable_user_buffer(chars, static_cast<size_t>(count) * 2)) return 0;
+    if (!writable_user_buffer(buf, static_cast<size_t>(count) * 12)) return 0;
+    flush_batch(tf, arg_at(tf, 0));
     bool is_int = (flags & 1u) != 0;
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     int px_h = 14, weight = 400;
@@ -1864,11 +1975,20 @@ NTSTATUS sys_NtGdiCreateRectRgn(TrapFrame& tf) {
 
 NTSTATUS sys_NtGdiGetDCDword(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetDCDword invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return 0;
+    }
     uint32_t attr = static_cast<uint32_t>(arg_at(tf, 1));
     auto* out = reinterpret_cast<uint32_t*>(arg_at(tf, 2));
-    if (out) {
-        if (attr == 1 && dc) *out = static_cast<uint32_t>(dc->bk_mode);
-        else *out = 0;
+    if (!out || !writable_user_buffer(out, 4)) return 0;
+    dc->sync_from_dc_attr();
+    if (attr == 1) {
+        *out = static_cast<uint32_t>(dc->bk_mode);
+    } else {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetDCDword unsupported attr %u\n", attr);
+        *out = 0;
     }
     return 1;
 }
@@ -2458,6 +2578,7 @@ NTSTATUS sys_NtGdiSetDIBitsToDeviceInternal(TrapFrame& tf) {
     if (bw <= 0 || bh <= 0 || bw > 4096 || bh > 4096) return 0;
 
     size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+    if (!dib_readable(bits_va, stride * static_cast<size_t>(bh))) return 0;
     for (int py = 0; py < cy; ++py) {
         int ty = y_dst + py;
         int sy = y_src + py;
@@ -2500,6 +2621,7 @@ NTSTATUS sys_NtGdiCreateDIBitmapInternal(TrapFrame& tf) {
     bmp.pixels.assign(static_cast<size_t>(w) * h, 0x00000000u);
 
     if ((finit & 4u) && bits_va > 0x10000ULL && bmi_va > 0x10000ULL) {
+        if (!dib_readable(bmi_va, 40)) return 0;
         const auto* bmi = reinterpret_cast<const uint8_t*>(bmi_va);
         const auto* bits = reinterpret_cast<const uint8_t*>(bits_va);
         uint32_t hdr_sz = 0, compression = 0, size_image = 0, colors = 0;
@@ -2536,6 +2658,8 @@ NTSTATUS sys_NtGdiCreateDIBitmapInternal(TrapFrame& tf) {
                     decode_rle8(bits, size_image, bw, bh, decoded);
                 src_bits = decoded.data();
                 stride = static_cast<size_t>(bw);
+            } else if (!dib_readable(bits_va, stride * static_cast<size_t>(bh))) {
+                return 0;
             }
             int cw = std::min(w, bw), ch = std::min(h, bh);
             bool has_alpha = false;
@@ -2588,6 +2712,7 @@ NTSTATUS sys_NtGdiSetBoundsRect(TrapFrame& tf) {
     const auto* rc = reinterpret_cast<const int32_t*>(arg_at(tf, 1));
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 2));
     if (!dc || ((flags & 4u) && (flags & 8u))) return 0;
+    if ((flags & 2u) && rc && !readable_user_buffer(rc, 16)) return 0;
 
     bool empty = (dc->bounds[0] >= dc->bounds[2] || dc->bounds[1] >= dc->bounds[3]);
     uint32_t prev = (dc->bounds_enabled ? 4u : 8u) | (empty ? 1u : 3u);
@@ -2613,7 +2738,7 @@ NTSTATUS sys_NtGdiGetBoundsRect(TrapFrame& tf) {
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 2));
-    if (!dc || !rc) return 0;
+    if (!dc || !rc || !writable_user_buffer(rc, 16)) return 0;
 
     bool empty = (dc->bounds[0] >= dc->bounds[2] || dc->bounds[1] >= dc->bounds[3]);
     uint32_t ret = empty ? 1u : 3u;
@@ -2634,12 +2759,19 @@ NTSTATUS sys_NtGdiGetDIBitsInternal(TrapFrame& tf) {
     uint32_t num_lines = static_cast<uint32_t>(arg_at(tf, 3));
     uint64_t bits_va = arg_at(tf, 4);
     uint64_t bmi_va = arg_at(tf, 5);
-    if (!bmp || bmp->type != 5 || bmi_va <= 0x10000ULL) return 0;
+    if (!bmp || bmp->type != 5 || bmi_va == 0 || bmi_va <= 0x10000ULL) return 0;
+    if (bits_va != 0 && bits_va <= 0x10000ULL) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetDIBitsInternal invalid bits pointer 0x%llx\n",
+            static_cast<unsigned long long>(bits_va));
+        return 0;
+    }
 
     auto* bmi = reinterpret_cast<uint8_t*>(bmi_va);
+    if (!readable_user_buffer(bmi, 4)) return 0;
     uint32_t hdr_sz = 0;
     std::memcpy(&hdr_sz, bmi, 4);
     if (hdr_sz < 40) return 0;
+    if (!readable_user_buffer(bmi, 40)) return 0;
 
     int32_t bw = bmp->width;
     int32_t bh = bmp->height;
@@ -2647,7 +2779,8 @@ NTSTATUS sys_NtGdiGetDIBitsInternal(TrapFrame& tf) {
 
     uint16_t req_bpp = 0;
     std::memcpy(&req_bpp, bmi + 14, 2);
-    if (bits_va <= 0x10000ULL && req_bpp == 0) {
+    if (bits_va == 0 && req_bpp == 0) {
+        if (!writable_user_buffer(bmi, 24)) return 0;
         uint16_t planes = 1;
         uint16_t bpp = bmp->dib_bpp ? bmp->dib_bpp : 32;
         uint32_t comp = 0;
@@ -2661,20 +2794,37 @@ NTSTATUS sys_NtGdiGetDIBitsInternal(TrapFrame& tf) {
         std::memcpy(bmi + 20, &img_sz, 4);
         return 1;
     }
+    if (req_bpp != 0 && req_bpp != 1 && req_bpp != 24 && req_bpp != 32) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetDIBitsInternal unsupported bpp %u\n", req_bpp);
+        return 0;
+    }
 
     int32_t req_h = 0;
     std::memcpy(&req_h, bmi + 8, 4);
     bool top_down = (req_h < 0);
     uint16_t bpp = req_bpp ? req_bpp : (bmp->dib_bpp ? bmp->dib_bpp : 32);
+    if (bpp != 1 && bpp != 24 && bpp != 32) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetDIBitsInternal unsupported bitmap bpp %u\n", bpp);
+        return 0;
+    }
+    if (bits_va != 0 && start_scan >= static_cast<uint32_t>(bh)) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetDIBitsInternal invalid start scan %u\n", start_scan);
+        return 0;
+    }
     size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
     uint32_t img_sz = static_cast<uint32_t>(stride * static_cast<size_t>(bh));
+    uint32_t count = 0;
+    if (bits_va != 0) {
+        uint32_t avail = static_cast<uint32_t>(bh) - start_scan;
+        count = std::min(num_lines, avail);
+    }
+    if (!writable_user_buffer(bmi, 24)) return 0;
+    if (count && !writable_user_buffer(reinterpret_cast<void*>(bits_va),
+        static_cast<size_t>(count) * stride)) return 0;
     std::memcpy(bmi + 20, &img_sz, 4);
-    if (bits_va <= 0x10000ULL) return 1;
+    if (bits_va == 0) return 1;
 
     bmp->sync_from_dib();
-    if (start_scan >= static_cast<uint32_t>(bh)) return 0;
-    uint32_t avail = static_cast<uint32_t>(bh) - start_scan;
-    uint32_t count = std::min(num_lines, avail);
     auto* out = reinterpret_cast<uint8_t*>(bits_va);
     for (uint32_t i = 0; i < count; ++i) {
         int sy = top_down ? static_cast<int>(start_scan + i) : (bh - 1 - static_cast<int>(start_scan + i));
@@ -2732,6 +2882,7 @@ NTSTATUS sys_NtGdiStretchDIBitsInternal(TrapFrame& tf) {
     x_dst += dc->vp_org_x - dc->win_org_x;
     y_dst += dc->vp_org_y - dc->win_org_y;
     size_t stride = ((static_cast<size_t>(bw) * bpp + 31u) / 32u) * 4u;
+    if (!dib_readable(bits_va, stride * static_cast<size_t>(bh))) return 0;
     for (int py = 0; py < ah_dst; ++py) {
         int ty = y_dst + py;
         int sy = y_src + (py * ah_src) / ah_dst;
@@ -2761,13 +2912,24 @@ NTSTATUS sys_NtGdiStretchDIBitsInternal(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetGlyphOutline(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
-    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     uint32_t ch = static_cast<uint32_t>(arg_at(tf, 1)) & 0xFFFFu;
     uint32_t fmt = static_cast<uint32_t>(arg_at(tf, 2));
     auto* gm = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
     uint32_t cb = static_cast<uint32_t>(arg_at(tf, 4));
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 5));
+    uint32_t base_fmt = fmt & 0x0Fu;
+    if ((fmt & ~(0x0Fu | 0x100u)) != 0 || base_fmt == 2 || base_fmt == 3 || base_fmt > 6) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetGlyphOutline unsupported format 0x%x\n", fmt);
+        return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    }
+    if (gm && !writable_user_buffer(gm, 20)) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    flush_batch(tf, arg_at(tf, 0));
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetGlyphOutline invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    }
 
     int fh = 16;
     if (dc && dc->sel_font) {
@@ -2782,6 +2944,10 @@ NTSTATUS sys_NtGdiGetGlyphOutline(TrapFrame& tf) {
     int32_t oy = -g.y_offset;
     int16_t inc_x = static_cast<int16_t>(g.advance > 0 ? g.advance : bbx);
     int16_t inc_y = 0;
+    uint32_t stride = (base_fmt == 1) ? (((bbx + 31u) / 32u) * 4u) : ((bbx + 3u) & ~3u);
+    uint32_t need = stride * bby;
+    if (base_fmt != 0 && buf && cb > 0 && cb >= need &&
+        !writable_user_buffer(buf, need)) return static_cast<NTSTATUS>(0xFFFFFFFFu);
     if (gm) {
         std::memcpy(gm + 0, &bbx, 4);
         std::memcpy(gm + 4, &bby, 4);
@@ -2790,10 +2956,7 @@ NTSTATUS sys_NtGdiGetGlyphOutline(TrapFrame& tf) {
         std::memcpy(gm + 16, &inc_x, 2);
         std::memcpy(gm + 18, &inc_y, 2);
     }
-    uint32_t base_fmt = fmt & 0x0Fu;
     if (base_fmt == 0) return 0; // GGO_METRICS
-    uint32_t stride = (base_fmt == 1) ? (((bbx + 31u) / 32u) * 4u) : ((bbx + 3u) & ~3u);
-    uint32_t need = stride * bby;
     if (!buf || cb == 0) return static_cast<NTSTATUS>(need);
     if (cb < need) return static_cast<NTSTATUS>(0xFFFFFFFFu);
     std::memset(buf, 0, need);
@@ -2813,7 +2976,7 @@ NTSTATUS sys_NtGdiGetGlyphOutline(TrapFrame& tf) {
 
 NTSTATUS sys_NtGdiGetCurrentDpiInfo(TrapFrame& tf) {
     auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 1));
-    if (!out) return 0;
+    if (!out || !writable_user_buffer(out, 0x60)) return 0;
     std::memset(out, 0, 0x60);
     uint32_t scale = 100;
     uint32_t dpi = 96;
@@ -2835,6 +2998,7 @@ NTSTATUS sys_NtGdiDoPalette(TrapFrame& tf) {
     uint32_t func = static_cast<uint32_t>(arg_at(tf, 4));
     if (!entries || count == 0) return 0;
     if (func == 2 || func == 3 || func == 4) {
+        if (!writable_user_buffer(entries, static_cast<size_t>(count) * 4)) return 0;
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t idx = (start + i) & 0xFFu;
             uint32_t r = ((idx >> 5) & 7u) * 36u;
@@ -2870,13 +3034,15 @@ NTSTATUS sys_NtGdiGetPixel(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetCharWidthW(TrapFrame& tf) {
-    flush_batch(tf, arg_at(tf, 0));
     uint32_t wc_first = static_cast<uint32_t>(arg_at(tf, 1)) & 0xFFFFu;
     uint32_t count = static_cast<uint32_t>(arg_at(tf, 2));
     const auto* pwc = reinterpret_cast<const uint16_t*>(arg_at(tf, 3));
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 4));
     auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 5));
     if (!out || count == 0 || count > 65536) return 0;
+    if (pwc && !readable_user_buffer(pwc, static_cast<size_t>(count) * 2)) return 0;
+    if (!writable_user_buffer(out, static_cast<size_t>(count) * 4)) return 0;
+    flush_batch(tf, arg_at(tf, 0));
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     int fh = 14, weight = 400;
     resolve_dc_font(dc, fh, weight);
@@ -2903,8 +3069,14 @@ NTSTATUS sys_NtGdiGetCharWidthW(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtGdiGetTransform(TrapFrame& tf) {
+    auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
+    if (!dc || dc->type != 1) {
+        std::fprintf(stderr, "[ntkernel][GDI] NtGdiGetTransform invalid dc 0x%llx\n",
+            static_cast<unsigned long long>(arg_at(tf, 0)));
+        return 0;
+    }
     auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
-    if (!out) return 0;
+    if (!out || !writable_user_buffer(out, 24)) return 0;
     const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     std::memcpy(out, id, sizeof(id));
     return 1;
@@ -2942,6 +3114,7 @@ NTSTATUS sys_NtGdiSetBitmapBits(TrapFrame& tf) {
     uint32_t count = static_cast<uint32_t>(arg_at(tf, 1));
     const auto* src = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
     if (!bmp || bmp->type != 5 || !src || count == 0 || bmp->width <= 0 || bmp->height <= 0) return 0;
+    if (!readable_user_buffer(src, count)) return 0;
     bmp->sync_from_dib(true);
     const size_t n_px = static_cast<size_t>(bmp->width) * static_cast<size_t>(bmp->height);
     if (bmp->pixels.size() != n_px) bmp->pixels.assign(n_px, 0xFF000000u);
@@ -2976,6 +3149,7 @@ NTSTATUS sys_NtGdiGetAndSetDCDword(TrapFrame& tf) {
     uint32_t val = static_cast<uint32_t>(arg_at(tf, 2));
     auto* out = reinterpret_cast<uint32_t*>(arg_at(tf, 3));
     if (!dc || dc->type != 1 || !out) return 0;
+    if (!writable_user_buffer(out, 4)) return 0;
     uint32_t prev = 0;
     if (idx == 4) { // GASDDW_BKMODE
         dc->sync_from_dc_attr();
@@ -2989,9 +3163,64 @@ NTSTATUS sys_NtGdiGetAndSetDCDword(TrapFrame& tf) {
     return 1;
 }
 
+// Public CSharedSection resource marshaler IDs are build-dependent:
+// pre-24H2 public writeups use 0x9b and 24H2 (26100) uses 0x9c.
+constexpr uint32_t kDCompSharedSectionTypePre24H2 = 0x9b;
+constexpr uint32_t kDCompSharedSectionType24H2 = 0x9c;
+// Observed 26100 Explorer shared-resource handle type. Public Win11 analysis
+// documents the general DirectComposition resource type range as 1..0xBF.
+constexpr uint32_t kDCompSharedResourceTypeObserved = 0xb5;
+constexpr uint32_t kDCompMaxResourceType = 0xbf;
+constexpr size_t kDCompMaxSectionSize = 64u * 1024u * 1024u;
+
+bool is_dcomp_shared_section_type(uint32_t type) {
+    return type == kDCompSharedSectionTypePre24H2 ||
+        type == kDCompSharedSectionType24H2;
+}
+
+// Public Win11 26100 composition tables identify type 0xb5 as CVisualMarshaler
+// and list these float property IDs for it. CResourceMarshaler::SetFloatProperty
+// accepts any 32-bit float for a valid float property (no numeric range check).
+bool is_dcomp_visual_float_property(uint32_t property) {
+    switch (property) {
+    case 0x01:
+    case 0x02:
+    case 0x03:
+    case 0x18:
+    case 0x19:
+    case 0x1a:
+    case 0x20:
+    case 0x21:
+    case 0x22:
+    case 0x23:
+    case 0x24:
+    case 0x2c:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct DCompSharedResource final : NtObject {
+    uint32_t resource_type = 0;
+};
+
+struct DCompResource {
+    uint32_t type = 0;
+    std::shared_ptr<NtObject> section;
+    std::shared_ptr<DCompSharedResource> shared;
+    uint32_t open_mode = 0;
+    std::unordered_map<uint32_t, uint32_t> float_properties;
+};
+
 struct DCompChannel final : NtObject {
     uint64_t mapped_va = 0;
     size_t mapped_size = 0;
+    std::unordered_map<uint32_t, DCompResource> resources;
+    std::vector<uint32_t> bound_order;
+    bool has_bound = false;
+    uint32_t bound_resource = 0;
+    std::shared_ptr<NtObject> commit_completion_event;
 
     void on_last_handle() override {
         if (mapped_va && mapped_size) {
@@ -3001,6 +3230,102 @@ struct DCompChannel final : NtObject {
         }
     }
 };
+
+struct DCompSurface final : NtObject {
+    uint32_t access = 0;
+    uint32_t bind_kind = 0;
+    uint32_t bind_flags = 0;
+    uint32_t bind_param2 = 0;
+    uint32_t bind_param4 = 0;
+    uint32_t section_kind = 0;
+    uint32_t section_flags = 0;
+    bool bound = false;
+};
+
+// DXGI flip-model swapchains pass 8-byte bind and section descriptors with
+// kind 2 and kind 0 respectively, both with zero flags.
+struct DcompSurfaceBindDesc {
+    uint32_t kind;
+    uint32_t flags;
+};
+struct DcompSurfaceSectionDesc {
+    uint32_t kind;
+    uint32_t flags;
+};
+static_assert(sizeof(DcompSurfaceBindDesc) == 8);
+static_assert(sizeof(DcompSurfaceSectionDesc) == 8);
+
+std::shared_ptr<DCompChannel> get_dcomp_channel(HANDLE h) {
+    auto obj = ObjectManager::instance().get(h);
+    if (!obj) return nullptr;
+    return std::dynamic_pointer_cast<DCompChannel>(obj);
+}
+
+std::atomic<uint64_t> g_compositor_frame_id{0};
+
+void advance_compositor_frame_id() {
+    g_compositor_frame_id.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool pread_all(int fd, uint8_t* out, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, out + done, len - done,
+            static_cast<off_t>(done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+NTSTATUS present_dcomp_shared_surface(const std::shared_ptr<NtObject>& sec) {
+    auto& state = Win32kState::instance();
+    const size_t width = state.width();
+    const size_t height = state.height();
+    if (!sec || sec->fd < 0 || width == 0 || height == 0)
+        return STATUS_INVALID_HANDLE;
+    const size_t need = width * height * sizeof(uint32_t);
+    if (sec->section_size < need) {
+        std::fprintf(stderr,
+            "[DCOMP] CommitChannel shared section size=0x%llx smaller than framebuffer need=0x%zx\n",
+            static_cast<unsigned long long>(sec->section_size), need);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    std::vector<uint32_t> pixels(need / sizeof(uint32_t));
+    if (!pread_all(sec->fd, reinterpret_cast<uint8_t*>(pixels.data()), need)) {
+        std::fprintf(stderr,
+            "[DCOMP] CommitChannel shared section read failed fd=%d need=0x%zx\n",
+            sec->fd, need);
+        return STATUS_UNSUCCESSFUL;
+    }
+    state.present_dxgk_bgra(pixels.data(), static_cast<uint32_t>(height),
+        static_cast<uint32_t>(width), 0, 0, static_cast<int32_t>(width),
+        static_cast<int32_t>(height), 0, 0, static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height));
+    state.present_frame(true);
+    return STATUS_SUCCESS;
+}
+
+struct DcompositionFrameStatistics {
+    int64_t last_frame_time;
+    uint32_t current_composition_rate_num;
+    uint32_t current_composition_rate_den;
+    int64_t current_time;
+    int64_t time_frequency;
+    int64_t next_estimated_frame_time;
+};
+static_assert(sizeof(DcompositionFrameStatistics) == 40);
+static_assert(alignof(DcompositionFrameStatistics) == 8);
+static_assert(offsetof(DcompositionFrameStatistics, last_frame_time) == 0);
+static_assert(offsetof(DcompositionFrameStatistics, current_composition_rate_num) == 8);
+static_assert(offsetof(DcompositionFrameStatistics, current_composition_rate_den) == 12);
+static_assert(offsetof(DcompositionFrameStatistics, current_time) == 16);
+static_assert(offsetof(DcompositionFrameStatistics, time_frequency) == 24);
+static_assert(offsetof(DcompositionFrameStatistics, next_estimated_frame_time) == 32);
 
 NTSTATUS sys_NtDCompositionCreateChannel(TrapFrame& tf) {
     auto* out_handle = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
@@ -3012,6 +3337,9 @@ NTSTATUS sys_NtDCompositionCreateChannel(TrapFrame& tf) {
         !writable_user_buffer(out_mapped, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
 
     size_t req_size = *inout_size;
+    if (req_size > kDCompMaxSectionSize ||
+        req_size > std::numeric_limits<size_t>::max() - 0xFFFu)
+        return STATUS_INVALID_PARAMETER;
     if (req_size < 0x10000) req_size = 0x10000;
     req_size = (req_size + 0xFFFu) & ~size_t{0xFFFu};
     uint64_t base = 0;
@@ -3033,64 +3361,557 @@ NTSTATUS sys_NtDCompositionCreateChannel(TrapFrame& tf) {
 
 NTSTATUS sys_NtDCompositionDestroyChannel(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!h) return STATUS_INVALID_HANDLE;
+    if (!get_dcomp_channel(h)) return STATUS_INVALID_HANDLE;
     return ObjectManager::instance().close(h) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS sys_NtCreateCompositionSurfaceHandle(TrapFrame& tf) {
+    const uint32_t desired_access = static_cast<uint32_t>(arg_at(tf, 1));
+    auto* out = reinterpret_cast<HANDLE*>(arg_at(tf, 2));
+    if (!out) return STATUS_INVALID_PARAMETER;
+    if (!writable_user_buffer(out, sizeof(HANDLE))) return STATUS_ACCESS_VIOLATION;
+    if (desired_access & ~3u) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateCompositionSurfaceHandle invalid access=0x%x\n",
+            desired_access);
+        return STATUS_INVALID_PARAMETER;
+    }
+    auto obj = std::make_shared<DCompSurface>();
+    obj->type = NtObjectType::CompositionSurface;
+    obj->name = "\\DCompSurface";
+    obj->access = desired_access;
+    HANDLE h = ObjectManager::instance().insert(obj, desired_access);
+    *out = h;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtBindCompositionSurface(TrapFrame& tf) {
+    const HANDLE surface = static_cast<HANDLE>(arg_at(tf, 0));
+    const int32_t param2 = static_cast<int32_t>(arg_at(tf, 1));
+    const uint32_t flags = static_cast<uint32_t>(arg_at(tf, 2));
+    const int32_t param4 = static_cast<int32_t>(arg_at(tf, 3));
+    const auto* bind_info = reinterpret_cast<const DcompSurfaceBindDesc*>(
+        arg_at(tf, 4));
+    const auto* section_info = reinterpret_cast<const DcompSurfaceSectionDesc*>(
+        arg_at(tf, 5));
+    auto obj = std::dynamic_pointer_cast<DCompSurface>(
+        ObjectManager::instance().get(surface));
+    if (!obj || obj->type != NtObjectType::CompositionSurface)
+        return STATUS_INVALID_HANDLE;
+    if (!bind_info || !section_info) return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(bind_info, sizeof(*bind_info)) ||
+        !readable_user_buffer(section_info, sizeof(*section_info)))
+        return STATUS_ACCESS_VIOLATION;
+    DcompSurfaceBindDesc bind{};
+    DcompSurfaceSectionDesc section{};
+    std::memcpy(&bind, bind_info, sizeof(bind));
+    std::memcpy(&section, section_info, sizeof(section));
+    if (param2 != 1 || flags != 0 || param4 != 0 ||
+        bind.kind != 2 || bind.flags != 0 ||
+        section.kind != 0 || section.flags != 0) {
+        std::fprintf(stderr,
+            "[DCOMP] BindCompositionSurface unsupported p2=%d flags=0x%x p4=%d bind=0x%x/0x%x sec=0x%x/0x%x\n",
+            param2, flags, param4, bind.kind, bind.flags, section.kind,
+            section.flags);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (obj->bound) {
+        std::fprintf(stderr,
+            "[DCOMP] BindCompositionSurface already bound surf=0x%llx\n",
+            static_cast<unsigned long long>(surface));
+        return STATUS_INVALID_PARAMETER;
+    }
+    obj->bound = true;
+    obj->bind_kind = bind.kind;
+    obj->bind_flags = bind.flags;
+    obj->bind_param2 = static_cast<uint32_t>(param2);
+    obj->bind_param4 = static_cast<uint32_t>(param4);
+    obj->section_kind = section.kind;
+    obj->section_flags = section.flags;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUnBindCompositionSurface(TrapFrame& tf) {
+    const HANDLE surface = static_cast<HANDLE>(arg_at(tf, 0));
+    const uint32_t flags = static_cast<uint32_t>(arg_at(tf, 1));
+    auto obj = std::dynamic_pointer_cast<DCompSurface>(
+        ObjectManager::instance().get(surface));
+    if (!obj || obj->type != NtObjectType::CompositionSurface)
+        return STATUS_INVALID_HANDLE;
+    if (flags != 1) {
+        std::fprintf(stderr,
+            "[DCOMP] UnBindCompositionSurface unsupported flags=0x%x\n", flags);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (!obj->bound) {
+        std::fprintf(stderr,
+            "[DCOMP] UnBindCompositionSurface not bound surf=0x%llx\n",
+            static_cast<unsigned long long>(surface));
+        return STATUS_INVALID_PARAMETER;
+    }
+    obj->bound = false;
+    obj->bind_kind = 0;
+    obj->bind_flags = 0;
+    obj->bind_param2 = 0;
+    obj->bind_param4 = 0;
+    obj->section_kind = 0;
+    obj->section_flags = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtDCompositionCreateSharedResourceHandle(TrapFrame& tf) {
+    const uint32_t resource_type = static_cast<uint32_t>(arg_at(tf, 0));
+    auto* out = reinterpret_cast<HANDLE*>(arg_at(tf, 1));
+    if (!out) return STATUS_INVALID_PARAMETER;
+    if (!writable_user_buffer(out, sizeof(HANDLE)))
+        return STATUS_ACCESS_VIOLATION;
+    if (resource_type != kDCompSharedResourceTypeObserved) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateSharedResourceHandle unsupported resource_type=0x%x\n",
+            resource_type);
+        return STATUS_INVALID_PARAMETER;
+    }
+    auto obj = std::make_shared<DCompSharedResource>();
+    obj->type = NtObjectType::CompositionResource;
+    obj->name = "\\DCompSharedResource";
+    obj->resource_type = resource_type;
+    HANDLE h = ObjectManager::instance().insert(obj);
+    *out = h;
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DCOMP] CreateSharedResourceHandle type=0x%x -> handle=0x%llx\n",
+            resource_type, static_cast<unsigned long long>(h));
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtDCompositionCommitChannel(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!ObjectManager::instance().get(h)) return STATUS_INVALID_HANDLE;
-    auto* out_sync = reinterpret_cast<void*>(arg_at(tf, 1));
-    auto* out_needs = reinterpret_cast<void*>(arg_at(tf, 2));
-    if (out_sync && writable_user_buffer(out_sync, 4)) {
+    auto ch = get_dcomp_channel(h);
+    if (!ch) return STATUS_INVALID_HANDLE;
+    auto* out_sync = reinterpret_cast<uint32_t*>(arg_at(tf, 1));
+    auto* out_needs = reinterpret_cast<uint32_t*>(arg_at(tf, 2));
+    const uint64_t in1 = arg_at(tf, 3);
+    const HANDLE in2 = static_cast<HANDLE>(arg_at(tf, 4));
+    if (in1 != 0 || in2 != 0) {
+        std::fprintf(stderr,
+            "[DCOMP] CommitChannel unsupported in1=0x%llx in2=0x%llx channel=0x%llx\n",
+            static_cast<unsigned long long>(in1),
+            static_cast<unsigned long long>(in2),
+            static_cast<unsigned long long>(h));
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (out_sync && !writable_user_buffer(out_sync, 4))
+        return STATUS_ACCESS_VIOLATION;
+    if (out_needs && !writable_user_buffer(out_needs, 4))
+        return STATUS_ACCESS_VIOLATION;
+    if (ch->has_bound) {
+        auto it = ch->resources.find(ch->bound_resource);
+        if (it == ch->resources.end() || !it->second.section) {
+            std::fprintf(stderr,
+                "[DCOMP] CommitChannel missing bound resource=%u channel=0x%llx\n",
+                ch->bound_resource, static_cast<unsigned long long>(h));
+            return STATUS_INVALID_HANDLE;
+        }
+        NTSTATUS st = present_dcomp_shared_surface(it->second.section);
+        if (st != STATUS_SUCCESS) return st;
+        if (SyscallTable::instance().trace_enabled())
+            std::fprintf(stderr,
+                "[DCOMP] CommitChannel presented shared section channel=0x%llx resource=%u\n",
+                static_cast<unsigned long long>(h), ch->bound_resource);
+    }
+    if (out_sync) {
         uint32_t z = 0;
         std::memcpy(out_sync, &z, 4);
     }
-    if (out_needs && writable_user_buffer(out_needs, 4)) {
+    if (out_needs) {
         uint32_t z = 0;
         std::memcpy(out_needs, &z, 4);
+    }
+    advance_compositor_frame_id();
+    if (ch->commit_completion_event) {
+        const NTSTATUS ev_status = signal_sync_event(ch->commit_completion_event,
+            tf.x[18]);
+        if (ev_status != STATUS_SUCCESS) {
+            std::fprintf(stderr,
+                "[DCOMP] CommitChannel completion event signal failed status=0x%x channel=0x%llx\n",
+                static_cast<uint32_t>(ev_status),
+                static_cast<unsigned long long>(h));
+        }
     }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtDCompositionProcessChannelBatchBuffer(TrapFrame& tf) {
+    HANDLE channel = static_cast<HANDLE>(arg_at(tf, 0));
+    const uint32_t arg_start = static_cast<uint32_t>(arg_at(tf, 1));
+    auto* out1 = reinterpret_cast<uint32_t*>(arg_at(tf, 2));
+    auto* out2 = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
+    auto ch = get_dcomp_channel(channel);
+    if (!ch) return STATUS_INVALID_HANDLE;
+    if (out1 && !writable_user_buffer(out1, sizeof(uint32_t)))
+        return STATUS_ACCESS_VIOLATION;
+    if (out2 && !writable_user_buffer(out2, sizeof(uint8_t)))
+        return STATUS_ACCESS_VIOLATION;
+    if (arg_start == 0) {
+        std::fprintf(stderr,
+            "[DCOMP] ProcessChannelBatchBuffer empty batch channel=0x%llx\n",
+            static_cast<unsigned long long>(channel));
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (arg_start > ch->mapped_size) {
+        std::fprintf(stderr,
+            "[DCOMP] ProcessChannelBatchBuffer invalid length=0x%x mapped=0x%zx channel=0x%llx\n",
+            arg_start, ch->mapped_size, static_cast<unsigned long long>(channel));
+        return STATUS_INVALID_PARAMETER;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(
+        static_cast<uintptr_t>(ch->mapped_va));
+    struct BatchOp {
+        enum class Kind { Create, OpenShared, Release, SetFloat };
+        Kind kind = Kind::Create;
+        uint32_t id = 0;
+        uint32_t type = 0;
+        std::shared_ptr<DCompSharedResource> shared;
+        uint32_t open_mode = 0;
+        uint32_t property = 0;
+        uint32_t float_bits = 0;
+    };
+    std::vector<BatchOp> ops;
+    std::unordered_map<uint32_t, uint32_t> staged;
+    for (const auto& entry : ch->resources)
+        staged.emplace(entry.first, entry.second.type);
+    size_t pos = 0;
+    while (pos < arg_start) {
+        if (arg_start - pos < sizeof(uint32_t)) {
+            std::fprintf(stderr,
+                "[DCOMP] ProcessChannelBatchBuffer truncated command header pos=0x%zx len=0x%x\n",
+                pos, arg_start);
+            return STATUS_INVALID_PARAMETER;
+        }
+        uint32_t cmd = 0;
+        std::memcpy(&cmd, bytes + pos, sizeof(cmd));
+        pos += sizeof(cmd);
+        // Public command IDs differ by build: older public PoCs use 1/3,
+        // 24H2 uses 2/4 for CreateResource/ReleaseResource (same layouts).
+        if (cmd == 1 || cmd == 2) {
+            if (arg_start - pos < 3 * sizeof(uint32_t)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer truncated CreateResource cmd=0x%x\n", cmd);
+                return STATUS_INVALID_PARAMETER;
+            }
+            uint32_t fields[3] = {};
+            std::memcpy(fields, bytes + pos, sizeof(fields));
+            pos += sizeof(fields);
+            const uint32_t id = fields[0];
+            const uint32_t type = fields[1];
+            const uint32_t is_shared = fields[2];
+            if (!is_dcomp_shared_section_type(type)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer unsupported resource type=0x%x id=%u\n",
+                    type, id);
+                return STATUS_NOT_IMPLEMENTED;
+            }
+            // CREATE_RESOURCE::IsSharedResource is public 0 (private) or 1 (shared).
+            if (is_shared > 1) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer unsupported CreateResource is_shared=%u id=%u\n",
+                    is_shared, id);
+                return STATUS_NOT_IMPLEMENTED;
+            }
+            if (staged.count(id)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer duplicate resource id=%u\n", id);
+                return STATUS_INVALID_PARAMETER;
+            }
+            staged.emplace(id, type);
+            ops.push_back(BatchOp{BatchOp::Kind::Create, id, type, nullptr, 0});
+        } else if (cmd == 0x0c) {
+            // Win11 26100 SetResourceFloatProperty (16 bytes):
+            // cmd, resource id, float property id, 32-bit float value.
+            if (arg_start - pos < 3 * sizeof(uint32_t)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer truncated SetFloatProperty cmd=0xc remaining=0x%zx\n",
+                    arg_start - pos);
+                return STATUS_INVALID_PARAMETER;
+            }
+            uint32_t fields[3] = {};
+            std::memcpy(fields, bytes + pos, sizeof(fields));
+            pos += sizeof(fields);
+            const uint32_t id = fields[0];
+            const uint32_t property = fields[1];
+            const uint32_t float_bits = fields[2];
+            auto sit = staged.find(id);
+            if (sit == staged.end()) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetFloatProperty unknown resource id=%u property=0x%x\n",
+                    id, property);
+                return STATUS_ACCESS_DENIED;
+            }
+            const uint32_t type = sit->second;
+            if (type != kDCompSharedResourceTypeObserved) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetFloatProperty unsupported resource id=%u type=0x%x property=0x%x\n",
+                    id, type, property);
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (!is_dcomp_visual_float_property(property)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetFloatProperty invalid property=0x%x id=%u type=0x%x\n",
+                    property, id, type);
+                return STATUS_INVALID_PARAMETER;
+            }
+            ops.push_back(BatchOp{BatchOp::Kind::SetFloat, id, type, nullptr, 0,
+                property, float_bits});
+        } else if (cmd == 3 && arg_start - pos >= 20) {
+            // Win11 24H2/26100 OpenSharedResource (24 bytes total):
+            // cmd, resource id, 64-bit shared handle, resource type, open mode.
+            uint32_t id = 0;
+            uint64_t raw_handle = 0;
+            uint32_t type = 0;
+            uint32_t open_mode = 0;
+            std::memcpy(&id, bytes + pos, 4);
+            std::memcpy(&raw_handle, bytes + pos + 4, 8);
+            std::memcpy(&type, bytes + pos + 12, 4);
+            std::memcpy(&open_mode, bytes + pos + 16, 4);
+            pos += 20;
+            if (type == 0 || type > kDCompMaxResourceType) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer invalid OpenSharedResource type=0x%x id=%u\n",
+                    type, id);
+                return STATUS_INVALID_PARAMETER;
+            }
+            // Public OpenSharedResource modes are 1 (write) and 2 (read);
+            // legacy 0 is accepted for existing callers.
+            if (open_mode > 2) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer invalid OpenSharedResource mode=%u id=%u\n",
+                    open_mode, id);
+                return STATUS_INVALID_PARAMETER;
+            }
+            auto shared_obj = ObjectManager::instance().get(
+                static_cast<HANDLE>(raw_handle));
+            auto shared = std::dynamic_pointer_cast<DCompSharedResource>(shared_obj);
+            if (!shared) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer OpenSharedResource invalid handle=0x%llx id=%u\n",
+                    static_cast<unsigned long long>(raw_handle), id);
+                return STATUS_INVALID_HANDLE;
+            }
+            if (shared->resource_type != type) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer OpenSharedResource type mismatch handle_type=0x%x type=0x%x id=%u\n",
+                    shared->resource_type, type, id);
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (id == 0 || staged.count(id)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer duplicate resource id=%u\n", id);
+                return STATUS_INVALID_PARAMETER;
+            }
+            staged.emplace(id, type);
+            ops.push_back(BatchOp{BatchOp::Kind::OpenShared, id, type,
+                shared, open_mode});
+        } else if (cmd == 3 || cmd == 4) {
+            const size_t remaining = arg_start - pos;
+            if (cmd == 3 && remaining != sizeof(uint32_t)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer truncated OpenSharedResource cmd=0x3 remaining=0x%zx\n",
+                    remaining);
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (remaining < sizeof(uint32_t)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer truncated ReleaseResource cmd=0x%x\n", cmd);
+                return STATUS_INVALID_PARAMETER;
+            }
+            uint32_t id = 0;
+            std::memcpy(&id, bytes + pos, sizeof(id));
+            pos += sizeof(id);
+            auto it = staged.find(id);
+            if (it == staged.end()) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer release unknown resource id=%u\n", id);
+                return STATUS_INVALID_HANDLE;
+            }
+            staged.erase(it);
+            ops.push_back(BatchOp{BatchOp::Kind::Release, id, 0, nullptr, 0});
+        } else {
+            std::fprintf(stderr,
+                "[DCOMP] ProcessChannelBatchBuffer unsupported cmd=0x%x len=0x%x channel=0x%llx\n",
+                cmd, arg_start, static_cast<unsigned long long>(channel));
+            return STATUS_NOT_IMPLEMENTED;
+        }
+    }
+    for (const auto& op : ops) {
+        if (op.kind == BatchOp::Kind::SetFloat) {
+            auto it = ch->resources.find(op.id);
+            if (it == ch->resources.end()) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetFloatProperty missing resource id=%u\n",
+                    op.id);
+                return STATUS_INVALID_HANDLE;
+            }
+            it->second.float_properties[op.property] = op.float_bits;
+            if (SyscallTable::instance().trace_enabled())
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetFloatProperty id=%u property=0x%x value=0x%08x channel=0x%llx\n",
+                    op.id, op.property, op.float_bits,
+                    static_cast<unsigned long long>(channel));
+        } else if (op.kind != BatchOp::Kind::Release) {
+            ch->resources[op.id] = DCompResource{op.type, nullptr,
+                op.shared, op.open_mode, {}};
+            if (op.kind == BatchOp::Kind::OpenShared &&
+                SyscallTable::instance().trace_enabled()) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer OpenSharedResource id=%u type=0x%x mode=%u channel=0x%llx\n",
+                    op.id, op.type, op.open_mode,
+                    static_cast<unsigned long long>(channel));
+            }
+        } else {
+            auto it = ch->resources.find(op.id);
+            if (it != ch->resources.end()) {
+                const bool was_bound = static_cast<bool>(it->second.section);
+                ch->resources.erase(it);
+                if (was_bound) {
+                    ch->bound_order.erase(std::remove(ch->bound_order.begin(),
+                        ch->bound_order.end(), op.id), ch->bound_order.end());
+                    if (ch->has_bound && ch->bound_resource == op.id) {
+                        ch->has_bound = false;
+                        ch->bound_resource = 0;
+                        for (auto rit = ch->bound_order.rbegin();
+                            rit != ch->bound_order.rend(); ++rit) {
+                            auto bit = ch->resources.find(*rit);
+                            if (bit != ch->resources.end() && bit->second.section) {
+                                ch->has_bound = true;
+                                ch->bound_resource = *rit;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Public win32k contract: CommandCount receives the number of top-level
+    // commands processed and State (BOOLEAN) is written FALSE. Callers in
+    // dcomp.dll depend on these outputs even though the syscall succeeds.
+    const uint32_t processed = static_cast<uint32_t>(ops.size());
+    if (out1) std::memcpy(out1, &processed, sizeof(processed));
+    if (out2) {
+        const uint8_t state = 0;
+        std::memcpy(out2, &state, sizeof(state));
+    }
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DCOMP] ProcessChannelBatchBuffer applied commands=%u bytes=0x%x channel=0x%llx\n",
+            processed, arg_start, static_cast<unsigned long long>(channel));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtDCompositionCreateAndBindSharedSection(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!ObjectManager::instance().get(h)) return STATUS_INVALID_HANDLE;
-    auto* out1 = reinterpret_cast<void*>(arg_at(tf, 2));
-    auto* out2 = reinterpret_cast<void*>(arg_at(tf, 3));
-    if (out1 && writable_user_buffer(out1, 4)) {
-        uint32_t z = 0;
-        std::memcpy(out1, &z, 4);
+    const uint32_t resource_id = static_cast<uint32_t>(arg_at(tf, 1));
+    const size_t requested = static_cast<size_t>(arg_at(tf, 2));
+    auto* out_handle = reinterpret_cast<HANDLE*>(arg_at(tf, 3));
+    auto ch = get_dcomp_channel(h);
+    if (!ch) return STATUS_INVALID_HANDLE;
+    if (!out_handle) return STATUS_INVALID_PARAMETER;
+    if (!writable_user_buffer(out_handle, sizeof(HANDLE)))
+        return STATUS_ACCESS_VIOLATION;
+    auto it = ch->resources.find(resource_id);
+    if (it == ch->resources.end()) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateAndBindSharedSection unknown resource=%u channel=0x%llx\n",
+            resource_id, static_cast<unsigned long long>(h));
+        return STATUS_INVALID_HANDLE;
     }
-    if (out2 && writable_user_buffer(out2, 4)) {
-        uint32_t z = 0;
-        std::memcpy(out2, &z, 4);
+    if (!is_dcomp_shared_section_type(it->second.type)) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateAndBindSharedSection unsupported resource=%u type=0x%x\n",
+            resource_id, it->second.type);
+        return STATUS_INVALID_PARAMETER;
     }
+    if (it->second.section) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateAndBindSharedSection channel=0x%llx resource=%u already bound\n",
+            static_cast<unsigned long long>(h), resource_id);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (requested == 0) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateAndBindSharedSection resource=%u zero size\n", resource_id);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const size_t ps = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    if (requested > kDCompMaxSectionSize ||
+        requested > std::numeric_limits<size_t>::max() - (ps - 1)) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateAndBindSharedSection resource=%u invalid size=0x%zx\n",
+            resource_id, requested);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const size_t size = (requested + ps - 1) & ~(ps - 1);
+    int mfd = static_cast<int>(::syscall(SYS_memfd_create, "windroid_dcomp_section", 0));
+    if (mfd < 0 || ::ftruncate(mfd, static_cast<off_t>(size)) != 0) {
+        if (mfd >= 0) ::close(mfd);
+        std::fprintf(stderr,
+            "[DCOMP] CreateAndBindSharedSection memfd failed size=0x%zx\n", size);
+        return STATUS_NO_MEMORY;
+    }
+    auto sec = std::make_shared<NtObject>();
+    sec->type = NtObjectType::Section;
+    sec->fd = mfd;
+    sec->name = "\\DCompSharedSection";
+    sec->section_protect = PAGE_READWRITE;
+    sec->section_size = size;
+    HANDLE section_handle = ObjectManager::instance().insert(sec);
+    it->second.section = sec;
+    ch->bound_order.erase(std::remove(ch->bound_order.begin(),
+        ch->bound_order.end(), resource_id), ch->bound_order.end());
+    ch->bound_order.push_back(resource_id);
+    ch->has_bound = true;
+    ch->bound_resource = resource_id;
+    *out_handle = section_handle;
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DCOMP] CreateAndBindSharedSection channel=0x%llx resource=%u size=0x%zx -> handle=0x%llx\n",
+            static_cast<unsigned long long>(h), resource_id, size,
+            static_cast<unsigned long long>(section_handle));
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtDCompositionSetChannelConnectionId(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!ObjectManager::instance().get(h)) return STATUS_INVALID_HANDLE;
+    if (!get_dcomp_channel(h)) return STATUS_INVALID_HANDLE;
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtDCompositionGetBatchId(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!ObjectManager::instance().get(h)) return STATUS_INVALID_HANDLE;
+    if (!get_dcomp_channel(h)) return STATUS_INVALID_HANDLE;
     auto* out_id = reinterpret_cast<void*>(arg_at(tf, 2));
-    if (out_id && writable_user_buffer(out_id, 8)) {
-        uint64_t id = 1;
-        std::memcpy(out_id, &id, 8);
+    if (out_id && !writable_user_buffer(out_id, sizeof(uint32_t)))
+        return STATUS_ACCESS_VIOLATION;
+    if (out_id) {
+        // Public ABI: PULONG batch id, 4 bytes.
+        uint32_t id = 1;
+        std::memcpy(out_id, &id, sizeof(id));
     }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtDCompositionReleaseAllResources(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!ObjectManager::instance().get(h)) return STATUS_INVALID_HANDLE;
+    auto ch = get_dcomp_channel(h);
+    if (!ch) return STATUS_INVALID_HANDLE;
     auto* out_sync = reinterpret_cast<void*>(arg_at(tf, 1));
-    if (out_sync && writable_user_buffer(out_sync, 4)) {
+    if (out_sync && !writable_user_buffer(out_sync, 4))
+        return STATUS_ACCESS_VIOLATION;
+    ch->resources.clear();
+    ch->bound_order.clear();
+    ch->has_bound = false;
+    ch->bound_resource = 0;
+    if (out_sync) {
         uint32_t z = 0;
         std::memcpy(out_sync, &z, 4);
     }
@@ -3099,14 +3920,97 @@ NTSTATUS sys_NtDCompositionReleaseAllResources(TrapFrame& tf) {
 
 NTSTATUS sys_NtDCompositionSetChannelCommitCompletionEvent(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!ObjectManager::instance().get(h)) return STATUS_INVALID_HANDLE;
+    auto ch = get_dcomp_channel(h);
+    if (!ch) return STATUS_INVALID_HANDLE;
+    HANDLE event = arg_at(tf, 1);
+    if (event) {
+        auto obj = ObjectManager::instance().get(event);
+        if (!obj || obj->type != NtObjectType::Event)
+            return STATUS_INVALID_HANDLE;
+        ch->commit_completion_event = std::move(obj);
+    } else {
+        ch->commit_completion_event.reset();
+    }
     return STATUS_SUCCESS;
 }
 
 NTSTATUS sys_NtDCompositionWaitForChannel(TrapFrame& tf) {
     HANDLE h = arg_at(tf, 0);
-    if (!ObjectManager::instance().get(h)) return STATUS_INVALID_HANDLE;
+    if (!get_dcomp_channel(h)) return STATUS_INVALID_HANDLE;
     return STATUS_SUCCESS;
+}
+
+constexpr auto kCompositorFramePeriod = std::chrono::milliseconds(16);
+constexpr int64_t kCompositorFramePeriodNs =
+    std::chrono::duration_cast<std::chrono::nanoseconds>(kCompositorFramePeriod).count();
+constexpr int64_t kCompositorTimeFrequency = 1000000000;
+static_assert(kCompositorFramePeriodNs * 125 == kCompositorTimeFrequency * 2);
+
+std::chrono::steady_clock::time_point compositor_epoch() {
+    static const auto epoch = std::chrono::steady_clock::now();
+    return epoch;
+}
+
+std::chrono::steady_clock::time_point next_compositor_tick() {
+    const auto epoch = compositor_epoch();
+    const auto now = std::chrono::steady_clock::now();
+    const auto ticks = (now - epoch) / kCompositorFramePeriod + 1;
+    return epoch + ticks * kCompositorFramePeriod;
+}
+
+bool compositor_clock_waitable(NtObjectType type) {
+    switch (type) {
+    case NtObjectType::Event:
+    case NtObjectType::Mutant:
+    case NtObjectType::Semaphore:
+    case NtObjectType::Process:
+    case NtObjectType::Thread:
+    case NtObjectType::Timer:
+    case NtObjectType::IoCompletion:
+    case NtObjectType::Pipe:
+    case NtObjectType::AlpcPort:
+        return true;
+    default:
+        return false;
+    }
+}
+
+NTSTATUS sys_NtDCompositionWaitForCompositorClock(TrapFrame& tf) {
+    const ULONG count = static_cast<ULONG>(arg_at(tf, 0));
+    const auto* user_handles = reinterpret_cast<const HANDLE*>(arg_at(tf, 1));
+    if (count > 32) return STATUS_INVALID_PARAMETER;
+    std::shared_ptr<NtObject> pinned[32];
+    if (count > 0) {
+        if (!user_handles || !readable_user_buffer(user_handles, count * sizeof(HANDLE)))
+            return STATUS_ACCESS_VIOLATION;
+        for (ULONG i = 0; i < count; ++i) {
+            HANDLE h = 0;
+            std::memcpy(&h, user_handles + i, sizeof(h));
+            auto obj = ObjectManager::instance().get(h);
+            if (!obj || !compositor_clock_waitable(obj->type))
+                return STATUS_INVALID_HANDLE;
+            pinned[i] = std::move(obj);
+        }
+    }
+    const NTSTATUS tick_status = static_cast<NTSTATUS>(STATUS_WAIT_0 + count);
+    const auto tick_at = next_compositor_tick();
+    if (count == 0) {
+        std::this_thread::sleep_until(tick_at);
+        advance_compositor_frame_id();
+        return tick_status;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto remaining = tick_at > start
+        ? tick_at - start : std::chrono::steady_clock::duration::zero();
+    const auto slice_ms =
+        std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+    const uint32_t slice = slice_ms < 1 ? 1u : static_cast<uint32_t>(slice_ms);
+    const NTSTATUS st = wait_for_objects_timeout_ms(count, pinned, false, slice);
+    if (st == STATUS_TIMEOUT) {
+        advance_compositor_frame_id();
+        return tick_status;
+    }
+    return st;
 }
 
 NTSTATUS sys_NtGdiDdDDISetProcessDeviceRemovalSupport(TrapFrame& /*tf*/) { return STATUS_SUCCESS; }
@@ -3146,9 +4050,53 @@ NTSTATUS sys_NtDxgkIsFeatureEnabled(TrapFrame& tf) {
         offsetof(D3dkmtIsFeatureEnabled, result_value), &zero, sizeof(zero));
     return STATUS_SUCCESS;
 }
+
+NTSTATUS sys_NtDCompositionGetFrameId(TrapFrame& tf) {
+    const uint32_t type = static_cast<uint32_t>(arg_at(tf, 0));
+    auto* out = reinterpret_cast<uint64_t*>(arg_at(tf, 1));
+    if (type > 2) {
+        std::fprintf(stderr, "[DCOMP] GetFrameId invalid type=%u\n", type);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!out || !writable_user_buffer(out, sizeof(uint64_t)))
+        return STATUS_ACCESS_VIOLATION;
+    const uint64_t id = g_compositor_frame_id.load(std::memory_order_acquire);
+    std::memcpy(out, &id, sizeof(id));
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS sys_NtDCompositionGetFrameStatistics(TrapFrame& tf) {
     auto* out = reinterpret_cast<uint8_t*>(arg_at(tf, 0));
-    if (out) std::memset(out, 0, 32);
+    auto* additional = reinterpret_cast<uint8_t*>(arg_at(tf, 1));
+    if (!out || !writable_user_buffer(out, sizeof(DcompositionFrameStatistics))) {
+        std::fprintf(stderr,
+            "[DCOMP] GetFrameStatistics invalid out=%p\n", reinterpret_cast<void*>(out));
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (additional && !writable_user_buffer(additional, 20)) {
+        std::fprintf(stderr,
+            "[DCOMP] GetFrameStatistics invalid additional=%p\n",
+            reinterpret_cast<void*>(additional));
+        return STATUS_ACCESS_VIOLATION;
+    }
+    const auto epoch = compositor_epoch();
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        now - epoch).count();
+    const int64_t last_frame_ns = now_ns - (now_ns % kCompositorFramePeriodNs);
+    DcompositionFrameStatistics stats{};
+    // 16ms compositor tick = 62.5 Hz; times are 1ns steady_clock ticks.
+    stats.last_frame_time = last_frame_ns;
+    stats.current_composition_rate_num = 125;
+    stats.current_composition_rate_den = 2;
+    stats.current_time = now_ns;
+    stats.time_frequency = kCompositorTimeFrequency;
+    stats.next_estimated_frame_time = last_frame_ns + kCompositorFramePeriodNs;
+    std::memcpy(out, &stats, sizeof(stats));
+    if (additional) {
+        uint8_t zero[20] = {};
+        std::memcpy(additional, zero, sizeof(zero));
+    }
     return STATUS_SUCCESS;
 }
 
@@ -3204,7 +4152,13 @@ REGISTER_NT_SYSCALL(NtGdiGetDCDpiScaleValue, 0x12B7, sys_NtGdiGetDCDpiScaleValue
 REGISTER_NT_SYSCALL(NtGdiGetGlyphOutline, 0x12C7, sys_NtGdiGetGlyphOutline);
 REGISTER_NT_SYSCALL(NtGdiDdDDISetProcessDeviceRemovalSupport, 0x1249, sys_NtGdiDdDDISetProcessDeviceRemovalSupport);
 REGISTER_NT_SYSCALL(NtDCompositionGetFrameStatistics, 0x112D, sys_NtDCompositionGetFrameStatistics);
+REGISTER_NT_SYSCALL(NtCreateCompositionSurfaceHandle, 0xFFFF, sys_NtCreateCompositionSurfaceHandle);
+REGISTER_NT_SYSCALL(NtBindCompositionSurface, 0xFFFF, sys_NtBindCompositionSurface);
+REGISTER_NT_SYSCALL(NtUnBindCompositionSurface, 0xFFFF, sys_NtUnBindCompositionSurface);
+REGISTER_NT_SYSCALL(NtDCompositionGetFrameId, 0xFFFF, sys_NtDCompositionGetFrameId);
 REGISTER_NT_SYSCALL(NtDCompositionCreateChannel, 0xFFFF, sys_NtDCompositionCreateChannel);
+REGISTER_NT_SYSCALL(NtDCompositionCreateSharedResourceHandle, 0xFFFF, sys_NtDCompositionCreateSharedResourceHandle);
+REGISTER_NT_SYSCALL(NtDCompositionCreateAndBindSharedSection, 0xFFFF, sys_NtDCompositionCreateAndBindSharedSection);
 REGISTER_NT_SYSCALL(NtDCompositionDestroyChannel, 0xFFFF, sys_NtDCompositionDestroyChannel);
 REGISTER_NT_SYSCALL(NtDCompositionCommitChannel, 0xFFFF, sys_NtDCompositionCommitChannel);
 REGISTER_NT_SYSCALL(NtDCompositionProcessChannelBatchBuffer, 0xFFFF, sys_NtDCompositionProcessChannelBatchBuffer);
@@ -3213,6 +4167,7 @@ REGISTER_NT_SYSCALL(NtDCompositionGetBatchId, 0xFFFF, sys_NtDCompositionGetBatch
 REGISTER_NT_SYSCALL(NtDCompositionReleaseAllResources, 0xFFFF, sys_NtDCompositionReleaseAllResources);
 REGISTER_NT_SYSCALL(NtDCompositionSetChannelCommitCompletionEvent, 0xFFFF, sys_NtDCompositionSetChannelCommitCompletionEvent);
 REGISTER_NT_SYSCALL(NtDCompositionWaitForChannel, 0xFFFF, sys_NtDCompositionWaitForChannel);
+REGISTER_NT_SYSCALL(NtDCompositionWaitForCompositorClock, 0xFFFF, sys_NtDCompositionWaitForCompositorClock);
 REGISTER_NT_SYSCALL(NtDxgkIsFeatureEnabled, 0x115A, sys_NtDxgkIsFeatureEnabled);
 REGISTER_NT_SYSCALL(NtGdiInit, 0x1200, sys_NtGdiInit);
 REGISTER_NT_SYSCALL(NtGdiInit2, 0x1201, sys_NtGdiInit2);

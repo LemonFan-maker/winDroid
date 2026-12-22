@@ -107,10 +107,20 @@ idx_grn = (190 * 1280 + 460) * 3
 rgb_grn = tuple(pixels[idx_grn:idx_grn + 3])
 assert rgb_grn == (0x10, 0xB0, 0x50), f"Expected BitBlt green (16, 176, 80), got {rgb_grn}"
 
+def ppm_px(x, y):
+    i = (y * 1280 + x) * 3
+    return tuple(pixels[i:i + 3])
+
+assert ppm_px(820, 500) == (0x10, 0x20, 0x40), f"Overhang top background mismatch: {ppm_px(820, 500)}"
+assert ppm_px(940, 540) == (0xE0, 0x00, 0x00), f"Overhang intermediate child mismatch: {ppm_px(940, 540)}"
+assert ppm_px(990, 620) == (0x00, 0xE0, 0x00), f"Overhanging descendant clipped at parent: {ppm_px(990, 620)}"
+assert ppm_px(1004, 600) == (0x1E, 0x1E, 0x1E), f"Descendant not clipped at top-level right edge: {ppm_px(1004, 600)}"
+assert ppm_px(990, 686) == (0x1E, 0x1E, 0x1E), f"Descendant not clipped at top-level bottom edge: {ppm_px(990, 686)}"
+
 with open(bmp_path, "rb") as f:
     bmp = f.read()
 assert bmp[:2] == b"BM" and len(bmp) == 54 + 1280 * 720 * 4, "Invalid 32-bit BMP output"
-print("[PASS] Verified 1280x720 PPM and 32-bit BMP pixel accuracy (FillRect=#0078D4, BitBlt=#10B050)")
+print("[PASS] Verified 1280x720 PPM and 32-bit BMP pixel accuracy (FillRect=#0078D4, BitBlt=#10B050, overhang clip)")
 EOF
 
 WIN11_ROOT="${WINDROID_WIN11_ROOT:-}"
@@ -119,8 +129,16 @@ if [[ -z "${WIN11_ROOT}" && -f "${ROOT_DIR}/rootfs/Windows/System32/user32.dll" 
 fi
 echo ""
 if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; then
+  echo "[test] Running ARM64 process creation svc test"
+  bash "${ROOT_DIR}/tests/guest_process_create/run.sh" "${NTKERNEL}" "${WIN11_ROOT}"
   echo "[test] Running ARM64 service syscall svc regression"
   bash "${ROOT_DIR}/tests/guest_service_syscalls/run.sh" "${NTKERNEL}" "${WIN11_ROOT}"
+  if [[ -f "${WIN11_ROOT}/Windows/System32/win32u.dll" ]]; then
+    echo "[test] Running ARM64 DComposition shared section surface svc test"
+    bash "${ROOT_DIR}/tests/guest_dcomp_surface/run.sh" "${NTKERNEL}" "${WIN11_ROOT}"
+    echo "[test] Running ARM64 Win32k ABI contract svc test"
+    bash "${ROOT_DIR}/tests/guest_win32k_abi/run.sh" "${NTKERNEL}" "${WIN11_ROOT}"
+  fi
   if [[ -f "${WIN11_ROOT}/Windows/System32/cfgmgr32.dll" && -f "${WIN11_ROOT}/Windows/System32/ucrtbase.dll" ]]; then
     bash "${ROOT_DIR}/tests/guest_cmapi/run.sh" --enum "${WIN11_ROOT}" "${NTKERNEL}"
   fi
@@ -155,6 +173,8 @@ if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; th
     "$SANDBOX_DIR/token-root/token.exe"
   bash "${ROOT_DIR}/tests/guest_token_privileges/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_impersonation/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  bash "${ROOT_DIR}/tests/guest_process_abi/run.sh" "$WIN11_ROOT" "$NTKERNEL"
+  bash "${ROOT_DIR}/tests/guest_sync_abi/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_wait_packet/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_threadwait/run.sh" "$WIN11_ROOT" "$NTKERNEL"
   bash "${ROOT_DIR}/tests/guest_flush/run.sh" "$WIN11_ROOT" "$NTKERNEL"
@@ -193,7 +213,7 @@ echo "[5/5] Checking multi-process desktop sessions with ARM64 Win32k guests"
 python3 "${ROOT_DIR}/tests/guest_session/run.py" "${NTKERNEL}" "${WIN11_ROOT}"
 python3 "${ROOT_DIR}/tests/guest_alpc/run.py" "${NTKERNEL}" raw
 if [[ -n "${WIN11_ROOT}" && -f "${WIN11_ROOT}/Windows/System32/ntdll.dll" ]]; then
-  for mode in ntdll-iocp ntdll-iocp-ex ntdll-iocp-late ntdll-iocp-queue; do
+  for mode in ntdll-iocp ntdll-iocp-ex ntdll-iocp-late ntdll-iocp-queue ntdll-alpc-wait; do
     python3 "${ROOT_DIR}/tests/guest_alpc/run.py" "${NTKERNEL}" "$mode" "${WIN11_ROOT}"
   done
   if [[ -f "${WIN11_ROOT}/Windows/System32/rpcrt4.dll" &&

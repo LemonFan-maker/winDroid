@@ -55,7 +55,7 @@ run_guest() {
         "${boot[@]}" "$tmp/$name.exe"
 }
 
-for guest in files queries wnf; do
+for guest in files queries sysinfo procvm wnf setproc; do
   build_guest "$guest"
   run_guest "$guest" raw
 done
@@ -84,13 +84,19 @@ python3 "$src/run_alpc.py" "$kernel" "$win"
 if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.dll" ]]; then
     printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS \
         NtWriteFile NtClose NtTerminateProcess \
-        NtCreateSection NtOpenSection NtOpenThread NtOpenThreadToken NtGetContextThread >"$tmp/w32_nt.def"
+        NtCreateSection NtOpenSection NtOpenThread NtOpenThreadToken NtGetContextThread \
+        NtWaitForSingleObject NtWaitForMultipleObjects \
+        NtQueryDefaultLocale NtCreateEvent NtCreateMutant \
+        NtCreateSemaphore NtCreateTimer NtSetTimer \
+        NtQueryVirtualMemory NtAllocateVirtualMemory \
+        NtProtectVirtualMemory NtFreeVirtualMemory >"$tmp/w32_nt.def"
     printf '%s\n' 'LIBRARY win32u.dll' EXPORTS \
         NtDCompositionCreateChannel NtDCompositionDestroyChannel \
         NtDCompositionCommitChannel NtDCompositionProcessChannelBatchBuffer \
         NtDCompositionSetChannelConnectionId NtDCompositionGetBatchId \
         NtDCompositionReleaseAllResources NtDCompositionSetChannelCommitCompletionEvent \
-        NtDCompositionWaitForChannel \
+        NtDCompositionWaitForChannel NtDCompositionWaitForCompositorClock \
+        NtDCompositionGetFrameStatistics NtDCompositionCreateAndBindSharedSection \
         NtUserGetDisplayConfigBufferSizes NtUserQueryDisplayConfig \
         NtUserDisplayConfigGetDeviceInfo NtUserEnumDisplaySettings \
         NtUserSetProcessDpiAwarenessContext \
@@ -119,5 +125,14 @@ if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.
         /out:"$tmp/win32_mvp.exe"
     timeout -k 1 20 "${runner[@]}" "$kernel" --root "$win" "$trap_mode" \
         --boot-ntdll "$tmp/win32_mvp.exe"
+fi
+if [[ -s "$win/Windows/System32/config/SYSTEM" && -s "$win/Windows/System32/bcryptprimitives.dll" ]]; then
+    mkdir -p "$tmp/drive/Windows/System32/config"
+    cp --reflink=auto "$win/Windows/System32/config/SYSTEM" "$tmp/drive/Windows/System32/config/SYSTEM"
+    cp --reflink=auto "$win/Windows/System32/bcryptprimitives.dll" "$tmp/drive/Windows/System32/bcryptprimitives.dll"
+    build_guest cng
+    run_guest cng raw
+else
+    printf '%s\n' '[SKIP] guest_service_syscalls cng: missing SYSTEM hive or bcryptprimitives.dll'
 fi
 printf '%s\n' '[PASS] guest_service_syscalls: files, token, object/thread/system, WNF and ALPC'

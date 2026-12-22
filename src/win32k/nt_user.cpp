@@ -13,10 +13,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -29,12 +31,6 @@
 
 namespace ntkernel {
 namespace {
-bool is_mapped_user_va(uint64_t addr) {
-    if (addr < 0x10000ULL || addr >= 0x00007FFFFFFF0000ULL) return false;
-    unsigned char vec = 0;
-    return ::mincore(reinterpret_cast<void*>(addr & ~0xFFFULL), 4096, &vec) == 0;
-}
-
 bool is_folder_view(const Win32Window& win) {
     return win.title == "FolderView" && win.class_name.ends_with("SysListView32");
 }
@@ -78,7 +74,7 @@ uint64_t read_dialog_proc(const Win32Window* win) {
     if (!win || !win->wnd_struct) return 0;
     uint64_t dlg_ptr = 0;
     std::memcpy(&dlg_ptr, reinterpret_cast<const uint8_t*>(win->wnd_struct) + 0x168, 8);
-    if (!is_mapped_user_va(dlg_ptr)) return 0;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(dlg_ptr), 8)) return 0;
     uint64_t dlg_proc = 0;
     std::memcpy(&dlg_proc, reinterpret_cast<const uint8_t*>(dlg_ptr), 8);
     return (dlg_proc > 0x10000ULL) ? dlg_proc : 0;
@@ -104,12 +100,43 @@ uint64_t ensure_gui_thread(TrapFrame& tf) {
 }
 
 std::string read_utf16_raw_va(uint64_t va, size_t max_chars = 1024) {
-    if (!is_mapped_user_va(va)) return {};
-    const auto* w = reinterpret_cast<const uint16_t*>(va);
+    if (!va) return {};
     size_t len = 0;
-    while (len < max_chars && w[len] != 0) ++len;
+    while (len < max_chars) {
+        uint64_t p = va + len * 2;
+        size_t chunk = (0x1000u - static_cast<size_t>(p & 0xFFFu)) / 2;
+        if (chunk == 0) chunk = 1;
+        if (chunk > max_chars - len) chunk = max_chars - len;
+        if (!readable_user_buffer(reinterpret_cast<const void*>(p), chunk * 2)) break;
+        const auto* w = reinterpret_cast<const uint16_t*>(p);
+        bool done = false;
+        for (size_t i = 0; i < chunk; ++i) {
+            if (w[i] == 0) { done = true; break; }
+            ++len;
+        }
+        if (done) break;
+    }
     UNICODE_STRING us{static_cast<USHORT>(len * 2), static_cast<USHORT>(len * 2), 0, va};
     return NtVfs::utf16_to_utf8(us);
+}
+
+std::string read_ansi_raw_va(uint64_t va, size_t max_chars = 1024) {
+    if (!va) return {};
+    size_t len = 0;
+    while (len < max_chars) {
+        uint64_t p = va + len;
+        size_t chunk = 0x1000u - static_cast<size_t>(p & 0xFFFu);
+        if (chunk > max_chars - len) chunk = max_chars - len;
+        if (!readable_user_buffer(reinterpret_cast<const void*>(p), chunk)) break;
+        const auto* c = reinterpret_cast<const char*>(p);
+        bool done = false;
+        for (size_t i = 0; i < chunk; ++i) {
+            if (c[i] == 0) { done = true; break; }
+            ++len;
+        }
+        if (done) break;
+    }
+    return std::string(reinterpret_cast<const char*>(va), len);
 }
 
 size_t utf8_to_utf16_buf(const std::string& utf8, uint16_t* dst, size_t max_chars) {
@@ -179,21 +206,23 @@ std::string resolve_atom_to_name(uint32_t atom) {
 std::string read_large_string_or_atom(uint64_t val) {
     if (val == 0) return {};
     if (val <= 0xFFFFULL) return resolve_atom_to_name(static_cast<uint32_t>(val));
-    if (!is_mapped_user_va(val)) return {};
     struct LARGE_STRING {
         ULONG Length;
         ULONG MaximumLength;
         PVOID Buffer;
     };
+    if (!readable_user_buffer(reinterpret_cast<const void*>(val), sizeof(LARGE_STRING))) return {};
     const auto* ls = reinterpret_cast<const LARGE_STRING*>(val);
     if (ls->Length == 0 && ls->Buffer > 0 && ls->Buffer <= 0xFFFFULL) {
         return resolve_atom_to_name(static_cast<uint32_t>(ls->Buffer));
     }
-    if (ls->Length == 0 || !is_mapped_user_va(ls->Buffer)) return {};
     bool is_ansi = (ls->MaximumLength & 0x80000000u) != 0;
+    size_t keep = is_ansi ? std::min<size_t>(ls->Length, 4096)
+        : std::min<size_t>(ls->Length, 8192);
+    if (ls->Length == 0 || !ls->Buffer ||
+        !readable_user_buffer(reinterpret_cast<const void*>(ls->Buffer), keep)) return {};
     if (is_ansi) {
-        std::string s(reinterpret_cast<const char*>(ls->Buffer),
-            std::min<size_t>(ls->Length, 4096));
+        std::string s(reinterpret_cast<const char*>(ls->Buffer), keep);
         auto nul = s.find('\0');
         if (nul != std::string::npos) s.resize(nul);
         return s;
@@ -211,12 +240,15 @@ std::string read_large_string_or_atom(uint64_t val) {
 std::string read_unicode_string_or_atom(uint64_t us_va) {
     if (us_va == 0) return {};
     if (us_va <= 0xFFFFULL) return resolve_atom_to_name(static_cast<uint32_t>(us_va));
-    if (!is_mapped_user_va(us_va)) return {};
+    if (!readable_user_buffer(reinterpret_cast<const void*>(us_va), sizeof(UNICODE_STRING)))
+        return {};
     const auto* us = reinterpret_cast<const UNICODE_STRING*>(us_va);
     if (us->Length == 0 && us->Buffer > 0 && us->Buffer <= 0xFFFFULL) {
         return resolve_atom_to_name(static_cast<uint32_t>(us->Buffer));
     }
-    if (us->Length == 0 || !is_mapped_user_va(us->Buffer)) return {};
+    if (us->Length == 0 || !us->Buffer ||
+        !readable_user_buffer(reinterpret_cast<const void*>(us->Buffer), us->Length))
+        return {};
     std::string s = NtVfs::utf16_to_utf8(*us);
     auto nul = s.find('\0');
     if (nul != std::string::npos) s.resize(nul);
@@ -224,19 +256,23 @@ std::string read_unicode_string_or_atom(uint64_t us_va) {
 }
 
 std::string read_settext_lparam(uint64_t lparam) {
-    if (!is_mapped_user_va(lparam)) return {};
     struct LARGE_STRING {
         ULONG Length;
         ULONG MaximumLength;
         PVOID Buffer;
     };
+    if (!readable_user_buffer(reinterpret_cast<const void*>(lparam), sizeof(LARGE_STRING)))
+        return {};
     const auto* ls = reinterpret_cast<const LARGE_STRING*>(lparam);
     bool is_ansi = (ls->MaximumLength & 0x80000000u) != 0;
     uint32_t max_l = ls->MaximumLength & 0x7FFFFFFFu;
+    size_t probe_len = is_ansi ? std::min<ULONG>(ls->Length, 4096)
+        : std::min<ULONG>(ls->Length, 8192);
 
     if (ls->Length <= 0x8000u && max_l <= 0x10000u && max_l >= ls->Length &&
         (is_ansi || (ls->Length & 1u) == 0) &&
-        (ls->Length == 0 || is_mapped_user_va(ls->Buffer))) {
+        (ls->Length == 0 || (ls->Buffer &&
+            readable_user_buffer(reinterpret_cast<const void*>(ls->Buffer), probe_len)))) {
         return read_large_string_or_atom(lparam);
     }
     return read_utf16_raw_va(lparam, 4096);
@@ -380,6 +416,29 @@ bool folder_imagelist_state_enabled() {
 
 std::atomic_bool folder_image_state_taken{false};
 
+// GetClassInfoEx returns pointers to the class and menu names. Keep a
+// persistent UTF-16 copy in guest address space for each unique name so
+// callers can read them after the syscall returns.
+uint64_t intern_guest_utf16_string(const std::string& value) {
+    if (value.empty()) return 0;
+    static std::mutex mu;
+    static std::unordered_map<std::string, uint64_t> cache;
+    std::lock_guard lock(mu);
+    auto it = cache.find(value);
+    if (it != cache.end()) return it->second;
+
+    const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    const size_t bytes = (value.size() + 2) * sizeof(uint16_t);
+    const size_t map_size = (bytes + page - 1) & ~(page - 1);
+    void* mem = mmap_win_va(map_size, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return 0;
+    utf8_to_utf16_buf(value, static_cast<uint16_t*>(mem), value.size() + 2);
+    const uint64_t va = reinterpret_cast<uint64_t>(mem);
+    cache.emplace(value, va);
+    return va;
+}
+
 uint32_t current_guest_tid(const TrapFrame& tf);
 
 struct WndProcProbe {
@@ -413,8 +472,8 @@ uint64_t wndproc_probe_address(const TrapFrame& tf, const Win32Window& win, uint
     };
     std::memcpy(mem, code, sizeof(code));
     __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + sizeof(code));
-    if (::mprotect(mem, page, PROT_READ | PROT_EXEC) != 0) {
-        ::munmap(mem, page);
+    if (host_mprotect(mem, page, PROT_READ | PROT_EXEC) != 0) {
+        host_munmap(mem, page);
         return original;
     }
     const auto entry = reinterpret_cast<uint64_t>(mem);
@@ -527,6 +586,8 @@ REGISTER_NT_SYSCALL(WindroidWndProcProbe, kWndProcProbeSsn, sys_WindroidWndProcP
 NTSTATUS sys_NtUserProcessConnect(TrapFrame& tf) {
     auto* buf = reinterpret_cast<void*>(arg_at(tf, 1));
     ULONG len = static_cast<ULONG>(arg_at(tf, 2));
+    if (buf && len >= 0x28 && !writable_user_buffer(buf, len))
+        return STATUS_ACCESS_VIOLATION;
     Win32kState::instance().fill_user_connect_info(buf, len);
     ensure_gui_thread(tf);
     return STATUS_SUCCESS;
@@ -587,6 +648,9 @@ NTSTATUS sys_NtUserRegisterWindowMessage(TrapFrame& tf) {
 
     auto* us = reinterpret_cast<const UNICODE_STRING*>(arg_at(tf, 0));
     if (!us) return 0;
+    if (!readable_user_buffer(us, sizeof(*us)) ||
+        (us->Length && !readable_user_buffer(reinterpret_cast<const void*>(us->Buffer),
+            us->Length))) return 0;
     std::string name = NtVfs::utf16_to_utf8(*us);
     auto it = msg_atoms.find(name);
     if (it != msg_atoms.end()) return static_cast<NTSTATUS>(it->second);
@@ -713,18 +777,18 @@ uint64_t resolve_pe_export(uint64_t base, size_t size, const std::string& fn_nam
     if (mz != 0x5A4Du) return 0;
     uint32_t pe_off = 0;
     std::memcpy(&pe_off, img + 0x3C, 4);
-    if (pe_off + 0x80 > size) return 0;
+    if (static_cast<size_t>(pe_off) + 0x80 > size) return 0;
     uint32_t pe_sig = 0;
     std::memcpy(&pe_sig, img + pe_off, 4);
     if (pe_sig != 0x00004550u) return 0;
     uint16_t opt_magic = 0;
     std::memcpy(&opt_magic, img + pe_off + 24, 2);
-    const size_t dd_off = pe_off + 24 + (opt_magic == 0x20Bu ? 112 : 96);
+    const size_t dd_off = static_cast<size_t>(pe_off) + 24 + (opt_magic == 0x20Bu ? 112 : 96);
     if (dd_off + 8 > size) return 0;
     uint32_t exp_rva = 0, exp_sz = 0;
     std::memcpy(&exp_rva, img + dd_off, 4);
     std::memcpy(&exp_sz, img + dd_off + 4, 4);
-    if (!exp_rva || exp_rva + 40 > size) return 0;
+    if (!exp_rva || static_cast<size_t>(exp_rva) + 40 > size) return 0;
     uint32_t num_names = 0, funcs_rva = 0, names_rva = 0, ords_rva = 0;
     std::memcpy(&num_names, img + exp_rva + 24, 4);
     std::memcpy(&funcs_rva, img + exp_rva + 28, 4);
@@ -748,7 +812,7 @@ uint64_t resolve_pe_export(uint64_t base, size_t size, const std::string& fn_nam
             uint32_t fn_rva = 0;
             std::memcpy(&fn_rva, img + funcs_rva + static_cast<size_t>(ord) * 4, 4);
             if (!fn_rva || fn_rva >= size) return 0;
-            if (fn_rva >= exp_rva && fn_rva < exp_rva + exp_sz) return 0;
+            if (fn_rva >= exp_rva && fn_rva < static_cast<size_t>(exp_rva) + exp_sz) return 0;
             return base + fn_rva;
         }
     }
@@ -791,6 +855,7 @@ NTSTATUS sys_NtUserSystemParametersInfo(TrapFrame& tf) {
     auto* pv = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
 
     if (action == 0x42 && pv && param >= 16) {
+        if (!writable_user_buffer(pv, param)) return 0;
         maybe_init_user_api_hook(tf);
         std::memset(pv, 0, param);
         uint32_t cb = 16;
@@ -798,6 +863,7 @@ NTSTATUS sys_NtUserSystemParametersInfo(TrapFrame& tf) {
         return 1;
     }
     if (action == 0x29 && pv && param >= 0x1F4) {
+        if (!writable_user_buffer(pv, param)) return 0;
         std::memset(pv, 0, param);
         std::memcpy(pv, &param, 4);
         int32_t border = 1, scroll = 17, caption = 24, menu = 20;
@@ -818,10 +884,12 @@ NTSTATUS sys_NtUserSystemParametersInfo(TrapFrame& tf) {
         return 1;
     }
     if (action == 0x1F && pv && param >= 92) {
+        if (!writable_user_buffer(pv, 92)) return 0;
         write_default_logfontw(pv);
         return 1;
     }
     if (action == 0x30 && pv) {
+        if (!writable_user_buffer(pv, 16)) return 0;
         int32_t rc[4] = {0, 0,
             static_cast<int32_t>(Win32kState::instance().width()),
             static_cast<int32_t>(Win32kState::instance().height() - 44)};
@@ -829,7 +897,10 @@ NTSTATUS sys_NtUserSystemParametersInfo(TrapFrame& tf) {
         return 1;
     }
     if (action == 0x73 || action == 0x14) return wallpaper_info(tf, action, param);
-    if (pv && param > 0 && param <= 64) std::memset(pv, 0, param);
+    if (pv && param > 0 && param <= 64) {
+        if (!writable_user_buffer(pv, param)) return 0;
+        std::memset(pv, 0, param);
+    }
     return 1;
 }
 
@@ -865,6 +936,12 @@ NTSTATUS sys_NtUserRegisterUserApiHook(TrapFrame& tf) {
     UNICODE_STRING dll_us{}, fn_us{};
     std::memcpy(&dll_us, reinterpret_cast<const void*>(dll_va), sizeof(dll_us));
     std::memcpy(&fn_us, reinterpret_cast<const void*>(fn_va), sizeof(fn_us));
+    if ((dll_us.Length && (!dll_us.Buffer ||
+            !readable_user_buffer(reinterpret_cast<const void*>(dll_us.Buffer), dll_us.Length))) ||
+        (fn_us.Length && (!fn_us.Buffer ||
+            !readable_user_buffer(reinterpret_cast<const void*>(fn_us.Buffer), fn_us.Length)))) {
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    }
     std::string dll = NtVfs::utf16_to_utf8(dll_us);
     std::string func = NtVfs::utf16_to_utf8(fn_us);
     if (dll.empty() || func.empty()) {
@@ -908,9 +985,9 @@ NTSTATUS sys_NtUserBuildNameList(TrapFrame& tf) {
     const char16_t* name = (hwinsta == 0) ? u"WinSta0" : u"Default";
     constexpr uint32_t kLen = 7;
     constexpr uint32_t kTotal = 8 + (kLen + 2) * 2;
-    if (needed_va && user_buffer(needed_va, 4, PROT_WRITE)) {
-        std::memcpy(reinterpret_cast<void*>(needed_va), &kTotal, 4);
-    }
+    if (needed_va && !writable_user_buffer(reinterpret_cast<const void*>(needed_va), 4))
+        return STATUS_ACCESS_VIOLATION;
+    if (needed_va) std::memcpy(reinterpret_cast<void*>(needed_va), &kTotal, 4);
     if (!out_va || cb_buf < kTotal) return STATUS_BUFFER_TOO_SMALL;
     if (!user_buffer(out_va, kTotal, PROT_WRITE)) return STATUS_ACCESS_VIOLATION;
     auto* dst = reinterpret_cast<uint8_t*>(out_va);
@@ -945,24 +1022,32 @@ NTSTATUS sys_NtUserGetObjectInformation(TrapFrame& tf) {
     if (!obj || (obj->type != NtObjectType::WindowStation && obj->type != NtObjectType::Desktop))
         return user_failure(tf, 6, STATUS_INVALID_HANDLE);
     std::u16string value;
-    if (index == 2) {
+    uint8_t flags[12]{};
+    ULONG bytes = 0;
+    if (index == 1) {
+        uint32_t visible = 1; // WSF_VISIBLE for interactive station and desktop
+        std::memcpy(flags + 8, &visible, sizeof(visible));
+        bytes = sizeof(flags);
+    } else if (index == 2) {
         value.assign(obj->name.begin(), obj->name.end());
+        bytes = (value.size() + 1) * sizeof(char16_t);
     } else if (index == 3) {
         value = obj->type == NtObjectType::Desktop ? u"Desktop" : u"WindowStation";
+        bytes = (value.size() + 1) * sizeof(char16_t);
     } else {
         std::fprintf(stderr, "[ntkernel] NtUserGetObjectInformation unsupported index %u\n", index);
         return user_failure(tf, 87, STATUS_INVALID_INFO_CLASS);
     }
-    const ULONG bytes = (value.size() + 1) * sizeof(char16_t);
     if (needed) {
-        if (!is_mapped_user_va(needed) || !is_mapped_user_va(needed + sizeof(bytes) - 1))
+        if (!writable_user_buffer(reinterpret_cast<const void*>(needed), sizeof(bytes)))
             return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
         std::memcpy(reinterpret_cast<void*>(needed), &bytes, sizeof(bytes));
     }
     if (capacity < bytes) return user_failure(tf, 122, STATUS_BUFFER_TOO_SMALL);
-    if (!is_mapped_user_va(dst) || !is_mapped_user_va(dst + bytes - 1))
+    if (!writable_user_buffer(reinterpret_cast<const void*>(dst), bytes))
         return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
-    std::memcpy(reinterpret_cast<void*>(dst), value.c_str(), bytes);
+    if (index == 1) std::memcpy(reinterpret_cast<void*>(dst), flags, bytes);
+    else std::memcpy(reinterpret_cast<void*>(dst), value.c_str(), bytes);
     return 1;
 }
 
@@ -1018,10 +1103,14 @@ NTSTATUS sys_NtUserGetWindowPlacement(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     uint64_t dst = arg_at(tf, 1);
     auto* win = Win32kState::instance().get_window(hwnd);
-    if (!win || !is_mapped_user_va(dst) || !is_mapped_user_va(dst + 43)) {
-        tf.x[0] = 0;
-        tf.preserve_x0 = true;
-        return STATUS_SUCCESS;
+    if (!win) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    if (!writable_user_buffer(reinterpret_cast<const void*>(dst), 44))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    uint32_t in_len = 0;
+    std::memcpy(&in_len, reinterpret_cast<const void*>(dst), sizeof(in_len));
+    if (in_len != 44) {
+        std::fprintf(stderr, "[ntkernel] NtUserGetWindowPlacement invalid length %u\n", in_len);
+        return user_failure(tf, 87, STATUS_INVALID_PARAMETER);
     }
     uint8_t wp[44]{};
     uint32_t len = 44;
@@ -1088,13 +1177,15 @@ NTSTATUS sys_NtUserRegisterRawInputDevices(TrapFrame& tf) {
     uint32_t count = static_cast<uint32_t>(arg_at(tf, 1));
     uint32_t cb_size = static_cast<uint32_t>(arg_at(tf, 2));
     if (cb_size != 16) return 0;
-    if (count > 0 && !is_mapped_user_va(arg_at(tf, 0))) return 0;
+    if (count > 0 && !readable_user_buffer(
+        reinterpret_cast<const void*>(arg_at(tf, 0)), static_cast<size_t>(count) * 16))
+        return 0;
     return 1;
 }
 
 NTSTATUS sys_NtUserGetProcessUIContextInformation(TrapFrame& tf) {
     uint64_t dst = arg_at(tf, 1);
-    if (!is_mapped_user_va(dst) || !is_mapped_user_va(dst + 7)) return 0;
+    if (!writable_user_buffer(reinterpret_cast<const void*>(dst), 8)) return 0;
     uint32_t info[2] = {0, 0}; // PROCESS_UICONTEXT_DESKTOP
     std::memcpy(reinterpret_cast<void*>(dst), info, sizeof(info));
     return 1;
@@ -1104,7 +1195,8 @@ NTSTATUS sys_NtUserChangeWindowMessageFilter(TrapFrame& /*tf*/) { return 1; }
 
 NTSTATUS sys_NtUserGetGUIThreadInfo(TrapFrame& tf) {
     uint64_t dst = arg_at(tf, 1);
-    if (!is_mapped_user_va(dst) || !is_mapped_user_va(dst + 71)) return 0;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(dst), 4) ||
+        !writable_user_buffer(reinterpret_cast<const void*>(dst), 72)) return 0;
     uint32_t cb = 0;
     std::memcpy(&cb, reinterpret_cast<const void*>(dst), 4);
     if (cb < 72) return 0;
@@ -1130,7 +1222,7 @@ NTSTATUS sys_NtUserBitBltSysBmp(TrapFrame& /*tf*/) { return 1; }
 
 NTSTATUS sys_NtUserGetOemBitmapSize(TrapFrame& tf) {
     uint64_t dst = arg_at(tf, 1);
-    if (!is_mapped_user_va(dst) || !is_mapped_user_va(dst + 7)) return 0;
+    if (!writable_user_buffer(reinterpret_cast<const void*>(dst), 8)) return 0;
     int32_t sz[2] = {16, 16};
     std::memcpy(reinterpret_cast<void*>(dst), sz, sizeof(sz));
     return 1;
@@ -1208,10 +1300,14 @@ NTSTATUS sys_NtUserGetForegroundWindow(TrapFrame& tf) {
 NTSTATUS sys_NtUserGetAtomName(TrapFrame& tf) {
     uint32_t atom = static_cast<uint32_t>(arg_at(tf, 0) & 0xFFFFu);
     auto* us = reinterpret_cast<UNICODE_STRING*>(arg_at(tf, 1));
-    if (!us || !us->Buffer || us->MaximumLength < 4) return 0;
+    if (!us || !readable_user_buffer(us, sizeof(*us)) ||
+        !writable_user_buffer(us, sizeof(*us))) return 0;
+    if (!us->Buffer || us->MaximumLength < 4) return 0;
+    size_t max_chars = us->MaximumLength / 2;
+    if (!writable_user_buffer(reinterpret_cast<const void*>(us->Buffer), max_chars * 2))
+        return 0;
 
     std::string name = resolve_atom_to_name(atom);
-    size_t max_chars = us->MaximumLength / 2;
     size_t n = utf8_to_utf16_buf(name, reinterpret_cast<uint16_t*>(us->Buffer), max_chars);
     us->Length = static_cast<USHORT>(n * 2);
     return static_cast<NTSTATUS>(n);
@@ -1237,7 +1333,8 @@ NTSTATUS sys_NtUserRegisterClassExWOW(TrapFrame& tf) {
     uint64_t wcx_va = arg_at(tf, 0);
     uint64_t cname_va = arg_at(tf, 1);
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 5));
-    if (!is_mapped_user_va(wcx_va)) return 0;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(wcx_va), sizeof(GuestWNDCLASSEXW)))
+        return 0;
 
     const auto* wcx = reinterpret_cast<const GuestWNDCLASSEXW*>(wcx_va);
     Win32WindowClass cls{};
@@ -1285,23 +1382,53 @@ NTSTATUS sys_NtUserUnregisterClass(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtUserGetClassInfoEx(TrapFrame& tf) {
-    std::string cname = read_unicode_string_or_atom(arg_at(tf, 1));
+    const uint64_t hinstance_arg = arg_at(tf, 0);
+    const uint64_t cname_va = arg_at(tf, 1);
     uint64_t wcx_va = arg_at(tf, 2);
-    const auto* cls = Win32kState::instance().find_window_class(cname);
-    if (!cls) return 0;
+    uint64_t menu_out_va = arg_at(tf, 3);
+    if (!cname_va) return user_failure(tf, 87, STATUS_INVALID_PARAMETER);
+    if (!writable_user_buffer(reinterpret_cast<const void*>(wcx_va),
+            sizeof(GuestWNDCLASSEXW)))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    if (menu_out_va && !writable_user_buffer(
+            reinterpret_cast<const void*>(menu_out_va), sizeof(uint64_t)))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
 
-    if (is_mapped_user_va(wcx_va)) {
-        auto* wcx = reinterpret_cast<GuestWNDCLASSEXW*>(wcx_va);
-        wcx->cbSize = sizeof(GuestWNDCLASSEXW);
-        wcx->style = cls->style;
-        wcx->lpfnWndProc = cls->wnd_proc;
-        wcx->cbClsExtra = cls->cb_cls_extra;
-        wcx->cbWndExtra = cls->cb_wnd_extra;
-        wcx->hInstance = cls->hinstance;
-        wcx->hIcon = cls->hicon;
-        wcx->hCursor = cls->hcursor;
-        wcx->hbrBackground = cls->hbr_background;
-        wcx->hIconSm = cls->hicon_sm;
+    std::string cname = read_unicode_string_or_atom(cname_va);
+    const auto* cls = Win32kState::instance().find_window_class(cname);
+    if (!cls) {
+        // Public win32k contract: a miss reports ERROR_CLASS_DOES_NOT_EXIST
+        // through the TEB LastErrorValue so user32 can attempt a versioned
+        // class registration before giving up.
+        return user_failure(tf, 1410, STATUS_SUCCESS);
+    }
+
+    auto* wcx = reinterpret_cast<GuestWNDCLASSEXW*>(wcx_va);
+    wcx->cbSize = sizeof(GuestWNDCLASSEXW);
+    wcx->style = cls->style;
+    wcx->lpfnWndProc = cls->wnd_proc;
+    wcx->cbClsExtra = cls->cb_cls_extra;
+    wcx->cbWndExtra = cls->cb_wnd_extra;
+    // Win32k echoes the requested instance (NULL for the client/user32
+    // module) rather than the instance stored at registration time.
+    wcx->hInstance = hinstance_arg;
+    wcx->hIcon = cls->hicon;
+    wcx->hCursor = cls->hcursor;
+    wcx->hbrBackground = cls->hbr_background;
+    uint64_t menu_ptr = 0;
+    if (!cls->menu_name.empty()) {
+        menu_ptr = intern_guest_utf16_string(cls->menu_name);
+    } else if (cls->menu_res_id != 0) {
+        menu_ptr = cls->menu_res_id;
+    }
+    const uint64_t class_ptr = intern_guest_utf16_string(
+        !cname.empty() ? cname : cls->class_name);
+    wcx->lpszMenuName = menu_ptr;
+    wcx->lpszClassName = class_ptr;
+    wcx->hIconSm = cls->hicon_sm;
+    if (menu_out_va) {
+        std::memcpy(reinterpret_cast<void*>(menu_out_va), &menu_ptr,
+            sizeof(menu_ptr));
     }
     tf.x[0] = cls->atom;
     tf.preserve_x0 = true;
@@ -1312,10 +1439,13 @@ NTSTATUS sys_NtUserGetClassName(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     auto* us = reinterpret_cast<UNICODE_STRING*>(arg_at(tf, 2));
     auto* win = Win32kState::instance().get_window(hwnd);
-    if (!win || !us || !is_mapped_user_va(us->Buffer) || us->MaximumLength < 4) return 0;
+    if (!win || !us || !readable_user_buffer(us, sizeof(*us)) ||
+        !writable_user_buffer(us, sizeof(*us))) return 0;
+    if (!us->Buffer || us->MaximumLength < 4) return 0;
+    size_t max_chars = us->MaximumLength / 2;
+    if (!writable_user_buffer(reinterpret_cast<const void*>(us->Buffer), max_chars * 2)) return 0;
     size_t n = utf8_to_utf16_buf(win->class_name,
-        reinterpret_cast<uint16_t*>(us->Buffer),
-        us->MaximumLength / 2);
+        reinterpret_cast<uint16_t*>(us->Buffer), max_chars);
     us->Length = static_cast<USHORT>(n * 2);
     return static_cast<NTSTATUS>(n);
 }
@@ -1432,14 +1562,21 @@ uint64_t parse_rt_menu_resource(const uint8_t* data, size_t size, uint64_t pti) 
 }
 
 uint64_t load_class_menu_from_image(TrapFrame& tf, uint16_t res_id, uint64_t pti) {
-    if (res_id == 0 || !is_mapped_user_va(tf.x[18])) return 0;
+    if (res_id == 0 || !tf.x[18]) return 0;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(tf.x[18] + 0x60), 8)) return 0;
     uint64_t peb_va = 0, params_va = 0;
     std::memcpy(&peb_va, reinterpret_cast<const uint8_t*>(tf.x[18]) + 0x60, 8);
-    if (!is_mapped_user_va(peb_va)) return 0;
+    if (!peb_va || !readable_user_buffer(reinterpret_cast<const void*>(peb_va + 0x20), 8))
+        return 0;
     std::memcpy(&params_va, reinterpret_cast<const uint8_t*>(peb_va) + 0x20, 8);
-    if (!is_mapped_user_va(params_va)) return 0;
+    if (!params_va ||
+        !readable_user_buffer(reinterpret_cast<const void*>(params_va + 0x60), sizeof(UNICODE_STRING)))
+        return 0;
     UNICODE_STRING img_us{};
     std::memcpy(&img_us, reinterpret_cast<const uint8_t*>(params_va) + 0x60, sizeof(img_us));
+    if (img_us.Length && (!img_us.Buffer ||
+            !readable_user_buffer(reinterpret_cast<const void*>(img_us.Buffer), img_us.Length)))
+        return 0;
     std::string nt_img = NtVfs::utf16_to_utf8(img_us);
     if (nt_img.empty()) return 0;
 
@@ -1477,10 +1614,17 @@ NTSTATUS sys_NtUserCreateWindowEx(TrapFrame& tf) {
     if (!lookup_cls.empty() && lookup_cls[0] != '#' &&
         Win32kState::instance().find_window_class(lookup_cls) == nullptr) {
         auto* teb = reinterpret_cast<TEB*>(tf.x[18]);
-        auto* peb = (teb && is_mapped_user_va(teb->ProcessEnvironmentBlock))
-            ? reinterpret_cast<PEB*>(teb->ProcessEnvironmentBlock)
-            : nullptr;
-        if (peb && peb->ActivationContextData != 0) {
+        bool has_activation_ctx = false;
+        if (teb && teb->ProcessEnvironmentBlock) {
+            const uint64_t peb_va = teb->ProcessEnvironmentBlock;
+            if (readable_user_buffer(reinterpret_cast<const void*>(peb_va), sizeof(PEB))) {
+                uint64_t acd = 0;
+                std::memcpy(&acd, reinterpret_cast<const uint8_t*>(peb_va) +
+                    offsetof(PEB, ActivationContextData), sizeof(acd));
+                has_activation_ctx = acd != 0;
+            }
+        }
+        if (has_activation_ctx) {
             static std::unordered_map<std::string, int> sxs_tries;
             std::string k = lookup_cls;
             for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1985,36 +2129,35 @@ NTSTATUS sys_NtUserMoveWindow(TrapFrame& tf) {
 NTSTATUS sys_NtUserGetClientRect(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
-    if (!rc) return 0;
-    if (auto* win = Win32kState::instance().get_window(hwnd)) {
-        rc[0] = 0; rc[1] = 0; rc[2] = win->w; rc[3] = win->h;
-        return 1;
-    }
-    rc[0] = 0; rc[1] = 0; rc[2] = 640; rc[3] = 480;
+    if (!rc || !writable_user_buffer(rc, 16))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    auto* win = Win32kState::instance().get_window(hwnd);
+    if (!win) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    rc[0] = 0; rc[1] = 0; rc[2] = win->w; rc[3] = win->h;
     return 1;
 }
 
 NTSTATUS sys_NtUserGetWindowRect(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
-    if (!rc) return 0;
-    if (auto* win = Win32kState::instance().get_window(hwnd)) {
-        if (win->wnd_struct) {
-            std::memcpy(rc, reinterpret_cast<const uint8_t*>(win->wnd_struct) + 0x58, 16);
-        } else {
-            rc[0] = win->x; rc[1] = win->y; rc[2] = win->x + win->w; rc[3] = win->y + win->h;
-        }
-        return 1;
+    if (!rc || !writable_user_buffer(rc, 16))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    auto* win = Win32kState::instance().get_window(hwnd);
+    if (!win) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    if (win->wnd_struct) {
+        std::memcpy(rc, reinterpret_cast<const uint8_t*>(win->wnd_struct) + 0x58, 16);
+    } else {
+        rc[0] = win->x; rc[1] = win->y; rc[2] = win->x + win->w; rc[3] = win->y + win->h;
     }
-    return 0;
+    return 1;
 }
 
 NTSTATUS sys_NtUserFillRect(TrapFrame& tf) {
-    flush_dc_batch(tf, arg_at(tf, 0));
     auto* dc = Win32kState::instance().get_gdi_object(arg_at(tf, 0));
     const auto* rc = reinterpret_cast<const int32_t*>(arg_at(tf, 1));
     uint64_t hbr = arg_at(tf, 2);
-    if (!dc || !rc) return 0;
+    if (!dc || !rc || !readable_user_buffer(rc, 16)) return 0;
+    flush_dc_batch(tf, arg_at(tf, 0));
 
     uint32_t col = 0xFFF0F0F0u;
     if (hbr > 0 && hbr <= 32) {
@@ -2068,11 +2211,11 @@ NTSTATUS sys_NtUserFillRect(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserInvalidateRect(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
-    if (auto* win = Win32kState::instance().get_window(hwnd)) {
-        mark_window_dirty(win, true, arg_at(tf, 2) != 0);
-        if (win->visible && win->wnd_proc > 0x10000ULL) {
-            Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
-        }
+    auto* win = Win32kState::instance().get_window(hwnd);
+    if (!win) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    mark_window_dirty(win, true, arg_at(tf, 2) != 0);
+    if (win->visible && win->wnd_proc > 0x10000ULL) {
+        Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
     }
     RemoteDisplayServer::instance().bump_revision();
     return 1;
@@ -2101,20 +2244,24 @@ NTSTATUS sys_NtUserInvalidateRgn(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserRedrawWindow(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
-    if (auto* win = Win32kState::instance().get_window(hwnd)) {
-        mark_window_dirty(win, true);
-        if (win->visible && win->wnd_proc > 0x10000ULL) {
-            Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
-        }
-        queue_paint_descendants(hwnd);
+    auto* win = Win32kState::instance().get_window(hwnd);
+    if (!win) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    mark_window_dirty(win, true);
+    if (win->visible && win->wnd_proc > 0x10000ULL) {
+        Win32kState::instance().post_message(hwnd, 0x000Fu, 0, 0);
     }
+    queue_paint_descendants(hwnd);
     RemoteDisplayServer::instance().bump_revision();
     return 1;
 }
 
 NTSTATUS get_dc(TrapFrame& tf, bool window) {
     uint64_t hwnd = arg_at(tf, 0);
-    if (window && hwnd) return 0;
+    if (window) {
+        if (hwnd) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    } else if (hwnd && !Win32kState::instance().get_window(hwnd)) {
+        return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    }
     GdiObject dc{};
     if (window) dc.paint_tid = current_guest_tid(tf);
     dc.type = 1;
@@ -2314,7 +2461,7 @@ NTSTATUS sys_NtUserPostQuitMessage(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserTranslateMessage(TrapFrame& tf) {
     uint64_t msg_va = arg_at(tf, 0);
-    if (!is_mapped_user_va(msg_va)) return 0;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(msg_va), 48)) return 0;
     const auto* buf = reinterpret_cast<const uint8_t*>(msg_va);
     uint64_t hwnd = 0;
     uint32_t msg = 0;
@@ -2340,7 +2487,7 @@ NTSTATUS sys_NtUserTranslateMessage(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserDispatchMessage(TrapFrame& tf) {
     uint64_t msg_va = arg_at(tf, 0);
-    if (!is_mapped_user_va(msg_va)) return 0;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(msg_va), 48)) return 0;
     const auto* buf = reinterpret_cast<const uint8_t*>(msg_va);
     uint64_t hwnd = 0;
     uint32_t msg = 0;
@@ -2423,6 +2570,7 @@ bool pump_callbacks(TrapFrame& tf, uint32_t tid) {
 
 NTSTATUS sys_NtUserPeekMessage(TrapFrame& tf) {
     auto* msg_buf = reinterpret_cast<uint8_t*>(arg_at(tf, 0));
+    if (!msg_buf || !writable_user_buffer(msg_buf, 48)) return 0;
     uint64_t hwnd_filter = arg_at(tf, 1);
     uint32_t msg_min = static_cast<uint32_t>(arg_at(tf, 2));
     uint32_t msg_max = static_cast<uint32_t>(arg_at(tf, 3));
@@ -2499,6 +2647,7 @@ NTSTATUS sys_NtUserPeekMessage(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetMessage(TrapFrame& tf) {
     auto* msg_buf = reinterpret_cast<uint8_t*>(arg_at(tf, 0));
+    if (!msg_buf || !writable_user_buffer(msg_buf, 48)) return 0;
     uint64_t hwnd_filter = arg_at(tf, 1);
     uint32_t msg_min = static_cast<uint32_t>(arg_at(tf, 2));
     uint32_t msg_max = static_cast<uint32_t>(arg_at(tf, 3));
@@ -2621,6 +2770,8 @@ NTSTATUS sys_NtUserMsgWaitForMultipleObjectsEx(TrapFrame& tf) {
     bool input_available = (flags & 4u) != 0;
     uint32_t cur_tid = current_guest_tid(tf);
     if (count > 64 || (count > 0 && !handles)) return static_cast<NTSTATUS>(0xFFFFFFFFu);
+    if (count > 0 && !readable_user_buffer(handles, static_cast<size_t>(count) * sizeof(HANDLE)))
+        return STATUS_ACCESS_VIOLATION;
 
     auto check_msg = [&]() -> bool {
         if (wake_mask == 0) return false;
@@ -2681,22 +2832,30 @@ NTSTATUS send_remote_message(TrapFrame& tf, uint64_t hwnd, uint32_t msg, uint64_
         if (arg_at(tf, 6)) return fail(STATUS_NOT_IMPLEMENTED, 120);
         call.lparam = 0;
         if (msg == 0x000c) {
-            for (size_t i = 0; i < kMaxMessageChars; ++i) {
-                uint64_t addr = lp + 2 * i;
-                if ((!i || !(addr & 4095)) && ((addr & 1) || !is_mapped_user_va(addr)))
+            if (lp & 1) return fail(STATUS_ACCESS_VIOLATION, 998);
+            bool terminated = false;
+            while (call.text_w.size() < kMaxMessageChars) {
+                const size_t len = call.text_w.size();
+                const uint64_t addr = lp + 2 * len;
+                size_t chunk = (0x1000u - static_cast<size_t>(addr & 0xFFFu)) / 2;
+                if (chunk == 0) chunk = 1;
+                if (chunk > kMaxMessageChars - len) chunk = kMaxMessageChars - len;
+                if (!readable_user_buffer(reinterpret_cast<const void*>(addr), chunk * 2))
                     return fail(STATUS_ACCESS_VIOLATION, 998);
-                auto ch = *reinterpret_cast<const uint16_t*>(addr);
-                call.text_w.push_back(ch);
-                if (!ch) break;
+                const auto* chars = reinterpret_cast<const uint16_t*>(addr);
+                for (size_t i = 0; i < chunk; ++i) {
+                    call.text_w.push_back(chars[i]);
+                    if (!chars[i]) { terminated = true; break; }
+                }
+                if (terminated) break;
             }
-            if (call.text_w.back()) return fail(STATUS_INVALID_PARAMETER, 87);
+            if (!terminated) return fail(STATUS_INVALID_PARAMETER, 87);
         } else {
             if (wp > kMaxMessageChars) return fail(STATUS_INVALID_PARAMETER, 87);
-            if (wp && (lp & 1)) return fail(STATUS_ACCESS_VIOLATION, 998);
-            for (size_t offset = 0; offset < wp * 2;) {
-                uint64_t addr = lp + offset;
-                if (!is_mapped_user_va(addr)) return fail(STATUS_ACCESS_VIOLATION, 998);
-                offset += 4096 - (addr & 4095);
+            if (wp) {
+                if ((lp & 1) ||
+                    !writable_user_buffer(reinterpret_cast<const void*>(lp), wp * 2))
+                    return fail(STATUS_ACCESS_VIOLATION, 998);
             }
         }
     }
@@ -2756,9 +2915,14 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
         (fnid == 0x02B1u || fnid == 0x02B2u || fnid == 0x02B3u ||
         fnid == 0x02B7u || fnid == 0x02B8u)) {
         Win32Callback call{};
+        if (fnid == 0x02B3u) {
+            auto* info = reinterpret_cast<uint8_t*>(arg_at(tf, 4));
+            if (info && !writable_user_buffer(info + 8, 8))
+                return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+        }
         if (fnid == 0x02B8u && arg_at(tf, 4)) {
             const auto ptr = arg_at(tf, 4);
-            if (!is_mapped_user_va(ptr) || !is_mapped_user_va(ptr + 15))
+            if (!readable_user_buffer(reinterpret_cast<const void*>(ptr), 16))
                 return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
             std::memcpy(&call.proc, reinterpret_cast<const void*>(ptr), 8);
             std::memcpy(&call.data, reinterpret_cast<const void*>(ptr + 8), 8);
@@ -2805,9 +2969,7 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
         uint64_t res = invoke_guest_wndproc(tf, wp, hwnd, msg, wparam, lparam);
         if (fnid == 0x02B3u) {
             auto* info = reinterpret_cast<uint8_t*>(arg_at(tf, 4));
-            if (info && is_mapped_user_va(reinterpret_cast<uint64_t>(info))) {
-                std::memcpy(info + 8, &res, 8);
-            }
+            if (info) std::memcpy(info + 8, &res, 8);
             tf.x[0] = 1;
         } else if (fnid == 0x02B7u || fnid == 0x02B8u) {
             if (call.proc) {
@@ -2863,6 +3025,8 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
     }
     if (msg == 0x0047u && win && win->wnd_proc > 0x10000ULL && lparam > 0x10000ULL) {
         GuestWindowPos wp{};
+        if (!readable_user_buffer(reinterpret_cast<const void*>(lparam), sizeof(wp)))
+            return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
         std::memcpy(&wp, reinterpret_cast<const void*>(lparam), sizeof(wp));
         uint64_t proc = win->wnd_proc;
         if (!(wp.flags & 0x0002u)) {
@@ -2902,8 +3066,10 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
             else if (idx == 15) col = 0xFFF0F0F0u;
             else if (idx == 1 || idx == 12) col = 0xFF808080u;
         } else if (auto* br = Win32kState::instance().get_gdi_object(win->hbr_background)) {
-            col = 0xFF000000u | (br->color & 0x00FFFFFFu);
+            col = br->color;
         }
+        // NULL_BRUSH / HOLLOW_BRUSH has zero alpha; erase is a no-op.
+        if ((col >> 24) == 0) return 1;
         win->ensure_canvas();
         std::fill(win->client_canvas.begin(), win->client_canvas.end(), col);
         return 1;
@@ -2954,6 +3120,8 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
         size_t max_chars = static_cast<size_t>(wparam);
         if (max_chars == 0 || max_chars > 65536) max_chars = 4096;
         auto* dst = reinterpret_cast<uint16_t*>(lparam);
+        if (!writable_user_buffer(dst, max_chars * 2))
+            return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
         size_t written = utf8_to_utf16_buf(win->title, dst, max_chars);
         return static_cast<NTSTATUS>(written);
     }
@@ -2966,8 +3134,11 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
 
     if (win) {
         if (msg == 0x00B0u) {
-            if (is_mapped_user_va(wparam)) *reinterpret_cast<uint32_t*>(wparam) = static_cast<uint32_t>(win->sel_start);
-            if (is_mapped_user_va(lparam)) *reinterpret_cast<uint32_t*>(lparam) = static_cast<uint32_t>(win->sel_end);
+            if ((wparam && !writable_user_buffer(reinterpret_cast<const void*>(wparam), 4)) ||
+                (lparam && !writable_user_buffer(reinterpret_cast<const void*>(lparam), 4)))
+                return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+            if (wparam) *reinterpret_cast<uint32_t*>(wparam) = static_cast<uint32_t>(win->sel_start);
+            if (lparam) *reinterpret_cast<uint32_t*>(lparam) = static_cast<uint32_t>(win->sel_end);
             return static_cast<NTSTATUS>(((win->sel_end & 0xFFFF) << 16) | (win->sel_start & 0xFFFF));
         }
         if (msg == 0x00B1u) {
@@ -3031,8 +3202,12 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
         if (msg == 0x0189u && lparam > 0x10000ULL) {
             size_t idx = static_cast<size_t>(wparam);
             if (idx >= win->items.size()) return -1;
-            return static_cast<NTSTATUS>(
-                utf8_to_utf16_buf(win->items[idx], reinterpret_cast<uint16_t*>(lparam), 1024));
+            std::vector<uint16_t> tmp(1024);
+            size_t written = utf8_to_utf16_buf(win->items[idx], tmp.data(), tmp.size());
+            if (!writable_user_buffer(reinterpret_cast<const void*>(lparam), (written + 1) * 2))
+                return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+            std::memcpy(reinterpret_cast<void*>(lparam), tmp.data(), (written + 1) * 2);
+            return static_cast<NTSTATUS>(written);
         }
         if (msg == 0x019Au && wparam < win->item_data.size()) {
             win->item_data[wparam] = lparam;
@@ -3044,7 +3219,8 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
             return STATUS_SUCCESS;
         }
 
-        if ((msg == 0x1061u || msg == 0x101Bu) && is_mapped_user_va(lparam)) {
+        if ((msg == 0x1061u || msg == 0x101Bu) &&
+            readable_user_buffer(reinterpret_cast<const void*>(lparam), 0x18)) {
             const auto* col = reinterpret_cast<const uint8_t*>(lparam);
             int32_t cx = 140;
             uint64_t psz = 0;
@@ -3053,13 +3229,14 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
             Win32ListViewColumn c{};
             c.width = (cx > 24) ? cx : 140;
             c.text = (msg == 0x1061u) ? read_utf16_raw_va(psz, 256)
-                : (is_mapped_user_va(psz) ? std::string(reinterpret_cast<const char*>(psz)) : std::string());
+                : read_ansi_raw_va(psz, 1024);
             size_t idx = std::min<size_t>(wparam, win->lv_columns.size());
             win->lv_columns.insert(win->lv_columns.begin() + static_cast<ptrdiff_t>(idx), std::move(c));
             RemoteDisplayServer::instance().bump_revision();
             return static_cast<NTSTATUS>(idx);
         }
-        if ((msg == 0x104Du || msg == 0x104Cu || msg == 0x1074u) && is_mapped_user_va(lparam)) {
+        if ((msg == 0x104Du || msg == 0x104Cu || msg == 0x1074u) &&
+            readable_user_buffer(reinterpret_cast<const void*>(lparam), 0x20)) {
             const auto* lvi = reinterpret_cast<const uint8_t*>(lparam);
             int32_t item_idx = 0, sub_idx = 0;
             uint64_t psz = 0;
@@ -3069,6 +3246,9 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
             if (msg == 0x1074u) item_idx = static_cast<int32_t>(wparam);
             if (item_idx < 0) item_idx = 0;
             if (sub_idx < 0) sub_idx = 0;
+            if (psz > 0x10000ULL && !readable_user_buffer(reinterpret_cast<const void*>(psz), 2))
+                return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+            std::string text = (psz > 0x10000ULL) ? read_utf16_raw_va(psz, 512) : std::string();
 
             size_t r = static_cast<size_t>(item_idx);
             size_t c = static_cast<size_t>(sub_idx);
@@ -3080,18 +3260,21 @@ NTSTATUS sys_NtUserMessageCall(TrapFrame& tf) {
             if (c >= win->lv_rows[r].size()) {
                 win->lv_rows[r].resize(c + 1);
             }
-            if (psz > 0x10000ULL) win->lv_rows[r][c] = read_utf16_raw_va(psz, 512);
+            if (psz > 0x10000ULL) win->lv_rows[r][c] = text;
             RemoteDisplayServer::instance().bump_revision();
             return item_idx;
         }
         if (msg == 0x1004u) return static_cast<NTSTATUS>(win->lv_rows.size());
         if (msg == 0x1009u) { win->lv_rows.clear(); return 1; }
 
-        if (msg == 0x1132u && is_mapped_user_va(lparam)) {
+        if (msg == 0x1132u &&
+            readable_user_buffer(reinterpret_cast<const void*>(lparam), 0x30)) {
             const auto* tvis = reinterpret_cast<const uint8_t*>(lparam);
             uint64_t h_parent = 0, psz = 0;
             std::memcpy(&h_parent, tvis + 0x00, 8);
             std::memcpy(&psz, tvis + 0x28, 8);
+            if (psz > 0x10000ULL && !readable_user_buffer(reinterpret_cast<const void*>(psz), 2))
+                return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
             std::string label = read_utf16_raw_va(psz, 256);
             int indent_spaces = 0;
             if (h_parent >= 0x2000ULL && h_parent < 0x3000ULL) {
@@ -3211,6 +3394,8 @@ NTSTATUS sys_NtUserSetProp2(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserInitThreadCoreMessagingIocp2(TrapFrame& tf) {
     auto* out_mode = reinterpret_cast<uint32_t*>(arg_at(tf, 1));
+    if (out_mode && !writable_user_buffer(out_mode, 4))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     if (out_mode) *out_mode = 0;
     auto obj = std::make_shared<NtObject>();
     obj->type = NtObjectType::IoCompletion;
@@ -3359,7 +3544,7 @@ NTSTATUS sys_NtUserThunkedMenuItemInfo(TrapFrame& tf) {
     uint64_t pstr_va = arg_at(tf, 5);
 
     auto* menu = Win32kState::instance().get_menu(hmenu);
-    if (!menu || !is_mapped_user_va(lpmii_va)) return 0;
+    if (!menu || !readable_user_buffer(reinterpret_cast<const void*>(lpmii_va), 0x40)) return 0;
 
     const auto* mii = reinterpret_cast<const uint8_t*>(lpmii_va);
     uint32_t f_mask = 0, f_type = 0, f_state = 0, w_id = 0;
@@ -3498,7 +3683,7 @@ NTSTATUS sys_NtUserSetCaretPos(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetCaretPos(TrapFrame& tf) {
     auto* pt = reinterpret_cast<int32_t*>(arg_at(tf, 0));
-    if (!is_mapped_user_va(reinterpret_cast<uint64_t>(pt))) return 0;
+    if (!pt || !writable_user_buffer(pt, 8)) return 0;
     const auto& c = Win32kState::instance().caret();
     pt[0] = c.x;
     pt[1] = c.y;
@@ -3544,7 +3729,8 @@ NTSTATUS sys_NtUserEmptyClipboard(TrapFrame& /*tf*/) {
 NTSTATUS sys_NtUserConvertMemHandle(TrapFrame& tf) {
     uint64_t data_va = arg_at(tf, 0);
     uint32_t cb_data = static_cast<uint32_t>(arg_at(tf, 1));
-    if (!is_mapped_user_va(data_va) || cb_data == 0) return 0;
+    if (!data_va || cb_data == 0 ||
+        !readable_user_buffer(reinterpret_cast<const void*>(data_va), cb_data)) return 0;
     tf.x[0] = Win32kState::instance().convert_clipboard_mem(
         reinterpret_cast<const uint8_t*>(data_va), cb_data);
     tf.preserve_x0 = true;
@@ -3558,12 +3744,24 @@ NTSTATUS sys_NtUserCreateLocalMemHandle(TrapFrame& tf) {
     uint64_t out_cb_va = arg_at(tf, 3);
     const auto* blob = Win32kState::instance().find_clipboard_mem(hmem);
     if (!blob) return STATUS_INVALID_HANDLE;
-    if (is_mapped_user_va(out_cb_va)) {
+    if (out_cb_va && !writable_user_buffer(reinterpret_cast<const void*>(out_cb_va), 4))
+        return STATUS_ACCESS_VIOLATION;
+    const bool too_small = !dst_va || cb_dst < blob->size();
+    if (dst_va) {
+        if (too_small) {
+            if (cb_dst > 0 && !writable_user_buffer(reinterpret_cast<const void*>(dst_va), cb_dst))
+                return STATUS_ACCESS_VIOLATION;
+        } else if (!blob->empty() &&
+            !writable_user_buffer(reinterpret_cast<const void*>(dst_va), blob->size())) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+    }
+    if (out_cb_va) {
         uint32_t total = static_cast<uint32_t>(blob->size());
         std::memcpy(reinterpret_cast<void*>(out_cb_va), &total, 4);
     }
-    if (!is_mapped_user_va(dst_va) || cb_dst < blob->size()) {
-        if (is_mapped_user_va(dst_va) && cb_dst > 0) {
+    if (too_small) {
+        if (dst_va && cb_dst > 0) {
             std::memcpy(reinterpret_cast<void*>(dst_va), blob->data(), cb_dst);
         }
         return STATUS_BUFFER_TOO_SMALL;
@@ -3589,6 +3787,8 @@ NTSTATUS sys_NtUserSetClipboardData(TrapFrame& tf) {
 NTSTATUS sys_NtUserGetClipboardData(TrapFrame& tf) {
     uint32_t fmt = static_cast<uint32_t>(arg_at(tf, 0));
     uint64_t out_param = arg_at(tf, 1);
+    if (out_param && !writable_user_buffer(reinterpret_cast<const void*>(out_param), 16))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     uint64_t data = Win32kState::instance().get_clipboard_data(fmt);
     if (SessionClient::instance().is_connected()) {
         std::vector<uint8_t> remote_blob;
@@ -3597,7 +3797,7 @@ NTSTATUS sys_NtUserGetClipboardData(TrapFrame& tf) {
             Win32kState::instance().set_clipboard_data(fmt, data);
         }
     }
-    if (is_mapped_user_va(out_param)) {
+    if (out_param) {
         auto* gcd = reinterpret_cast<uint32_t*>(out_param);
         std::memset(gcd, 0, 16);
         if (data != 0) {
@@ -3624,7 +3824,7 @@ NTSTATUS sys_NtUserSetScrollInfo(TrapFrame& tf) {
     auto* win = Win32kState::instance().get_window(arg_at(tf, 0));
     int32_t bar = static_cast<int32_t>(arg_at(tf, 1));
     uint64_t lpsi = arg_at(tf, 2);
-    if (!win || !is_mapped_user_va(lpsi)) return 0;
+    if (!win || !readable_user_buffer(reinterpret_cast<const void*>(lpsi), 24)) return 0;
 
     const auto* si = reinterpret_cast<const int32_t*>(lpsi);
     uint32_t mask = static_cast<uint32_t>(si[1]);
@@ -3658,7 +3858,9 @@ NTSTATUS sys_NtUserEnableScrollBar(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetScrollBarInfo(TrapFrame& tf) {
     uint64_t psbi = arg_at(tf, 2);
-    if (is_mapped_user_va(psbi)) {
+    if (psbi && !writable_user_buffer(reinterpret_cast<const void*>(psbi), 60))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    if (psbi) {
         auto* buf = reinterpret_cast<uint8_t*>(psbi);
         uint32_t cb = 60;
         std::memset(buf, 0, cb);
@@ -3676,7 +3878,7 @@ NTSTATUS sys_NtUserFindExistingCursorIcon(TrapFrame& tf) {
     ensure_gui_thread(tf);
     uint64_t lookup = arg_at(tf, 2);
     uint32_t type = 0;
-    if (is_mapped_user_va(lookup) && is_mapped_user_va(lookup + 11)) {
+    if (readable_user_buffer(reinterpret_cast<const void*>(lookup), 12)) {
         std::memcpy(&type, reinterpret_cast<const void*>(lookup + 8), sizeof(type));
     }
     // RT_CURSOR, not IMAGE_CURSOR
@@ -3694,7 +3896,7 @@ NTSTATUS sys_NtUserSetCursor(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetCursorPos(TrapFrame& tf) {
     auto* pt = reinterpret_cast<int32_t*>(arg_at(tf, 0));
-    if (!is_mapped_user_va(reinterpret_cast<uint64_t>(pt))) return 0;
+    if (!pt || !writable_user_buffer(pt, 8)) return 0;
     pt[0] = Win32kState::instance().cursor_x();
     pt[1] = Win32kState::instance().cursor_y();
     return 1;
@@ -3725,7 +3927,9 @@ NTSTATUS sys_NtUserCreateEmptyCursorObject(TrapFrame& tf) {
 NTSTATUS sys_NtUserSetCursorIconDataEx(TrapFrame& tf) {
     uint64_t hcur = arg_at(tf, 0);
     uint64_t cd_va = arg_at(tf, 3);
-    if (!is_mapped_user_va(cd_va)) return 1;
+    if (!cd_va) return 1;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(cd_va), 0x5C))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     const auto* cd = reinterpret_cast<const uint8_t*>(cd_va);
     Win32IconData ic{};
     std::memcpy(&ic.hbm_mask, cd + 0x20, 8);
@@ -3746,6 +3950,9 @@ NTSTATUS sys_NtUserGetIconSize(TrapFrame& tf) {
     uint64_t hcur = arg_at(tf, 0);
     auto* out_w = reinterpret_cast<int32_t*>(arg_at(tf, 2));
     auto* out_h = reinterpret_cast<int32_t*>(arg_at(tf, 3));
+    if ((out_w && !writable_user_buffer(out_w, 4)) ||
+        (out_h && !writable_user_buffer(out_h, 4)))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     int32_t w = 16, h = 16;
     {
         std::lock_guard<std::mutex> lk(g_icon_mu);
@@ -3763,17 +3970,29 @@ NTSTATUS sys_NtUserGetIconSize(TrapFrame& tf) {
 NTSTATUS sys_NtUserGetIconInfo(TrapFrame& tf) {
     uint64_t hcur = arg_at(tf, 0);
     uint64_t pii = arg_at(tf, 1);
-    if (is_mapped_user_va(pii)) {
+    if (pii && !writable_user_buffer(reinterpret_cast<const void*>(pii), 32))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    if (pii) {
+        uint64_t hbm_mask = 0;
+        uint64_t hbm_color = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_icon_mu);
+            auto it = g_icons.find(hcur);
+            if (it != g_icons.end()) {
+                hbm_mask = it->second.hbm_mask;
+                hbm_color = it->second.hbm_color;
+            }
+        }
+        uint64_t out_mask = hbm_mask ? Win32kState::instance().clone_bitmap(hbm_mask) : 0;
+        uint64_t out_color = hbm_color ? Win32kState::instance().clone_bitmap(hbm_color) : 0;
+        if (hbm_mask && !out_mask) out_mask = hbm_mask;
+        if (hbm_color && !out_color) out_color = hbm_color;
         auto* out = reinterpret_cast<uint8_t*>(pii);
         std::memset(out, 0, 32);
         uint32_t f_icon = 1;
         std::memcpy(out + 0, &f_icon, 4);
-        std::lock_guard<std::mutex> lk(g_icon_mu);
-        auto it = g_icons.find(hcur);
-        if (it != g_icons.end()) {
-            std::memcpy(out + 16, &it->second.hbm_mask, 8);
-            std::memcpy(out + 24, &it->second.hbm_color, 8);
-        }
+        std::memcpy(out + 16, &out_mask, 8);
+        std::memcpy(out + 24, &out_color, 8);
     }
     return 1;
 }
@@ -4016,8 +4235,12 @@ NTSTATUS sys_NtUserCreateAcceleratorTable(TrapFrame& tf) {
     static std::atomic<uint64_t> next_accel{0x00010000ULL};
     uint64_t tbl_va = arg_at(tf, 0);
     int count = static_cast<int>(arg_at(tf, 1));
+    if (tbl_va && count > 0 && count <= 4096 &&
+        !readable_user_buffer(reinterpret_cast<const void*>(tbl_va),
+            static_cast<size_t>(count) * sizeof(Win32AccelEntry)))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     uint64_t h = next_accel.fetch_add(1, std::memory_order_relaxed);
-    if (is_mapped_user_va(tbl_va) && count > 0 && count <= 4096) {
+    if (tbl_va && count > 0 && count <= 4096) {
         std::vector<Win32AccelEntry> entries(static_cast<size_t>(count));
         std::memcpy(entries.data(), reinterpret_cast<const void*>(tbl_va),
             static_cast<size_t>(count) * sizeof(Win32AccelEntry));
@@ -4040,7 +4263,7 @@ NTSTATUS sys_NtUserTranslateAccelerator(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     uint64_t haccel = arg_at(tf, 1);
     uint64_t msg_va = arg_at(tf, 2);
-    if (!is_mapped_user_va(msg_va)) return 0;
+    if (!readable_user_buffer(reinterpret_cast<const void*>(msg_va), 48)) return 0;
 
     const auto* buf = reinterpret_cast<const uint8_t*>(msg_va);
     uint32_t msg = 0;
@@ -4110,6 +4333,8 @@ NTSTATUS sys_NtUserGetMessagePos(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetProcessDefaultLayout(TrapFrame& tf) {
     auto* out = reinterpret_cast<uint32_t*>(arg_at(tf, 0));
+    if (out && !writable_user_buffer(out, 4))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     if (out) *out = 0;
     return 1;
 }
@@ -4270,6 +4495,8 @@ NTSTATUS sys_NtUserDdeInitialize(TrapFrame& /*tf*/) { return 0; }
 NTSTATUS sys_NtUserGetUpdateRect(TrapFrame& tf) {
     auto* win = Win32kState::instance().get_window(arg_at(tf, 0));
     auto* rc = reinterpret_cast<int32_t*>(arg_at(tf, 1));
+    if (rc && !writable_user_buffer(rc, 16))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     if (window_dirty(win)) {
         if (rc) { rc[0] = 0; rc[1] = 0; rc[2] = win->w; rc[3] = win->h; }
         if (arg_at(tf, 2)) erase_update_region(tf, win);
@@ -4295,6 +4522,8 @@ NTSTATUS sys_NtUserSelectPalette(TrapFrame& tf) {
 NTSTATUS sys_NtUserGetDpiForMonitor(TrapFrame& tf) {
     auto* dx = reinterpret_cast<uint32_t*>(arg_at(tf, 2));
     auto* dy = reinterpret_cast<uint32_t*>(arg_at(tf, 3));
+    if ((dx && !writable_user_buffer(dx, 4)) || (dy && !writable_user_buffer(dy, 4)))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     if (dx) *dx = 96;
     if (dy) *dy = 96;
     return 1;
@@ -4338,14 +4567,12 @@ NTSTATUS sys_NtUserEnableWindow(TrapFrame& tf) {
     uint64_t hwnd = arg_at(tf, 0);
     bool enable = (arg_at(tf, 1) != 0);
     auto* win = Win32kState::instance().get_window(hwnd);
-    uint32_t was_disabled = 0;
-    if (win) {
-        was_disabled = (win->style & 0x08000000u) ? 1u : 0u;
-        if (enable) win->style &= ~0x08000000u;
-        else win->style |= 0x08000000u;
-        if (win->wnd_struct) {
-            std::memcpy(reinterpret_cast<uint8_t*>(win->wnd_struct) + 0x1C, &win->style, 4);
-        }
+    if (!win) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    uint32_t was_disabled = (win->style & 0x08000000u) ? 1u : 0u;
+    if (enable) win->style &= ~0x08000000u;
+    else win->style |= 0x08000000u;
+    if (win->wnd_struct) {
+        std::memcpy(reinterpret_cast<uint8_t*>(win->wnd_struct) + 0x1C, &win->style, 4);
     }
     tf.x[0] = was_disabled;
     tf.preserve_x0 = true;
@@ -4357,10 +4584,14 @@ NTSTATUS sys_NtUserSetWindowPlacement(TrapFrame& tf) {
     const auto* wp = reinterpret_cast<const uint8_t*>(arg_at(tf, 1));
     auto& w32 = Win32kState::instance();
     auto* win = w32.get_window(hwnd);
-    if (!win || !wp) {
-        tf.x[0] = 0;
-        tf.preserve_x0 = true;
-        return STATUS_SUCCESS;
+    if (!win) return user_failure(tf, 1400, STATUS_INVALID_HANDLE);
+    if (!wp || !readable_user_buffer(wp, 44))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
+    uint32_t in_len = 0;
+    std::memcpy(&in_len, wp, sizeof(in_len));
+    if (in_len != 44) {
+        std::fprintf(stderr, "[ntkernel] NtUserSetWindowPlacement invalid length %u\n", in_len);
+        return user_failure(tf, 87, STATUS_INVALID_PARAMETER);
     }
     int32_t rc[4] = {0, 0, 0, 0};
     std::memcpy(rc, wp + 28, 16);
@@ -4527,6 +4758,8 @@ NTSTATUS sys_NtUserEnumDisplayMonitors(TrapFrame& tf) {
     }
     auto& w32 = Win32kState::instance();
     w32.ensure_initialized();
+    if (clip && !readable_user_buffer(clip, 16))
+        return user_failure(tf, 998, STATUS_ACCESS_VIOLATION);
     int32_t rc[4] = {0, 0, static_cast<int32_t>(w32.width()), static_cast<int32_t>(w32.height())};
     if (clip) {
         rc[0] = std::max(rc[0], clip[0]);
@@ -4575,6 +4808,11 @@ NTSTATUS sys_NtUserBuildHwndList(TrapFrame& tf) {
     }
     matched.push_back(1); // user32 expects trailing sentinel and subtracts 1
     uint32_t needed = static_cast<uint32_t>(matched.size());
+    if (out_needed && !writable_user_buffer(out_needed, 4))
+        return STATUS_ACCESS_VIOLATION;
+    if (out_list && max_cnt >= needed &&
+        !writable_user_buffer(out_list, matched.size() * sizeof(uint64_t)))
+        return STATUS_ACCESS_VIOLATION;
     if (out_needed) *out_needed = needed;
     if (!out_list || max_cnt < needed) {
         return STATUS_BUFFER_TOO_SMALL;
@@ -4620,7 +4858,7 @@ NTSTATUS sys_NtUserGetAsyncKeyState(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetKeyboardState(TrapFrame& tf) {
     uint64_t dst = arg_at(tf, 0);
-    if (!dst || !is_mapped_user_va(dst) || !is_mapped_user_va(dst + 255)) {
+    if (!dst || !writable_user_buffer(reinterpret_cast<const void*>(dst), 256)) {
         tf.x[0] = 0;
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
@@ -4638,7 +4876,8 @@ NTSTATUS sys_NtUserGetKeyboardState(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserGetCursorInfo(TrapFrame& tf) {
     uint64_t dst = arg_at(tf, 0);
-    if (!dst || !is_mapped_user_va(dst) || !is_mapped_user_va(dst + 23)) {
+    if (!dst || !readable_user_buffer(reinterpret_cast<const void*>(dst), 4) ||
+        !writable_user_buffer(reinterpret_cast<const void*>(dst), 24)) {
         tf.x[0] = 0;
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
@@ -4671,7 +4910,9 @@ NTSTATUS sys_NtUserGetDisplayConfigBufferSizes(TrapFrame& tf) {
     uint32_t flags = static_cast<uint32_t>(arg_at(tf, 0));
     uint64_t paths_va = arg_at(tf, 1);
     uint64_t modes_va = arg_at(tf, 2);
-    if (!paths_va || !modes_va || !is_mapped_user_va(paths_va) || !is_mapped_user_va(modes_va)) {
+    if (!paths_va || !modes_va ||
+        !writable_user_buffer(reinterpret_cast<const void*>(paths_va), sizeof(uint32_t)) ||
+        !writable_user_buffer(reinterpret_cast<const void*>(modes_va), sizeof(uint32_t))) {
         tf.x[0] = 87u; // ERROR_INVALID_PARAMETER
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
@@ -4698,12 +4939,16 @@ NTSTATUS sys_NtUserQueryDisplayConfig(TrapFrame& tf) {
     uint64_t modes_cnt_va = arg_at(tf, 3);
     uint64_t modes_va = arg_at(tf, 4);
     uint64_t topo_va = arg_at(tf, 5);
-    if (!paths_cnt_va || !is_mapped_user_va(paths_cnt_va)) {
+    if (!paths_cnt_va ||
+        !readable_user_buffer(reinterpret_cast<const void*>(paths_cnt_va), sizeof(uint32_t)) ||
+        !writable_user_buffer(reinterpret_cast<const void*>(paths_cnt_va), sizeof(uint32_t))) {
         tf.x[0] = 87u;
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
     }
-    if (modes_cnt_va && !is_mapped_user_va(modes_cnt_va)) {
+    if (modes_cnt_va &&
+        (!readable_user_buffer(reinterpret_cast<const void*>(modes_cnt_va), sizeof(uint32_t)) ||
+        !writable_user_buffer(reinterpret_cast<const void*>(modes_cnt_va), sizeof(uint32_t)))) {
         tf.x[0] = 87u;
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
@@ -4711,6 +4956,12 @@ NTSTATUS sys_NtUserQueryDisplayConfig(TrapFrame& tf) {
     uint32_t retrieve = flags & 0x7u;
     if (retrieve != 1u && retrieve != 2u && retrieve != 4u) {
         tf.x[0] = 87u;
+        tf.preserve_x0 = true;
+        return STATUS_SUCCESS;
+    }
+    if (retrieve == 4u && (!topo_va ||
+        !writable_user_buffer(reinterpret_cast<const void*>(topo_va), sizeof(uint32_t)))) {
+        tf.x[0] = 87u; // ERROR_INVALID_PARAMETER
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
     }
@@ -4730,9 +4981,9 @@ NTSTATUS sys_NtUserQueryDisplayConfig(TrapFrame& tf) {
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
     }
-    if (!is_mapped_user_va(paths_va) || !is_mapped_user_va(paths_va + 71) ||
-        (want_modes && (!is_mapped_user_va(modes_va) ||
-            !is_mapped_user_va(modes_va + need_modes * 64u - 1)))) {
+    if (!writable_user_buffer(reinterpret_cast<const void*>(paths_va), 72u) ||
+        (want_modes && !writable_user_buffer(reinterpret_cast<const void*>(modes_va),
+            need_modes * 64u))) {
         tf.x[0] = 87u;
         tf.preserve_x0 = true;
         return STATUS_SUCCESS;
@@ -4821,7 +5072,7 @@ NTSTATUS sys_NtUserQueryDisplayConfig(TrapFrame& tf) {
     }
     uint32_t out_paths = 1u;
     std::memcpy(reinterpret_cast<void*>(paths_cnt_va), &out_paths, 4);
-    if (retrieve == 4u && topo_va && is_mapped_user_va(topo_va)) {
+    if (retrieve == 4u) {
         uint32_t topo = 1u; // DISPLAYCONFIG_TOPOLOGY_INTERNAL
         std::memcpy(reinterpret_cast<void*>(topo_va), &topo, 4);
     }
@@ -4832,7 +5083,7 @@ NTSTATUS sys_NtUserQueryDisplayConfig(TrapFrame& tf) {
 
 NTSTATUS sys_NtUserDisplayConfigGetDeviceInfo(TrapFrame& tf) {
     uint64_t pkt_va = arg_at(tf, 0);
-    if (!pkt_va || !is_mapped_user_va(pkt_va) || !is_mapped_user_va(pkt_va + 19)) {
+    if (!pkt_va || !readable_user_buffer(reinterpret_cast<const void*>(pkt_va), 20u)) {
         return STATUS_INVALID_PARAMETER;
     }
     int32_t type = 0;
@@ -4842,7 +5093,9 @@ NTSTATUS sys_NtUserDisplayConfigGetDeviceInfo(TrapFrame& tf) {
     std::memcpy(&size, reinterpret_cast<const void*>(pkt_va + 4), 4);
     std::memcpy(&dc_luid, reinterpret_cast<const void*>(pkt_va + 8), 8);
     std::memcpy(&dc_id, reinterpret_cast<const void*>(pkt_va + 16), 4);
-    if (size < 20u || !is_mapped_user_va(pkt_va + size - 1)) return STATUS_INVALID_PARAMETER;
+    if (size < 20u ||
+        !writable_user_buffer(reinterpret_cast<const void*>(pkt_va), size))
+        return STATUS_INVALID_PARAMETER;
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [DisplayConfig] type=%d size=%u luid=0x%llx id=%u\n",
             type, size, static_cast<unsigned long long>(dc_luid), dc_id);
