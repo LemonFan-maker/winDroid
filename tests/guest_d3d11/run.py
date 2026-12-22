@@ -28,8 +28,38 @@ expected_null_device = 1
 expected_null_context = 1
 expected_factory = 0x00000000
 expected_factory2 = 0x00000000
+expected_factory4 = 0x00000000
+expected_adapter_enum_hresult = 0x00000000
+expected_adapter1 = 1
+expected_adapter_desc_hresult = 0x00000000
+expected_adapter_vendor = 0x00001414
+expected_adapter_device = 0x0000008c
+expected_adapter_flags = 0x00000002
+expected_warp_hresult = 0x00000000
+expected_warp_adapter = 1
+expected_warp_desc_hresult = 0x00000000
+expected_warp_vendor = 0x00001414
+expected_warp_device = 0x0000008c
+expected_warp_flags = 0x00000002
 expected_dcomp = 0x00000000
 expected_dcomp_ptr = 1 if expected_dcomp < 0x80000000 else 0
+expected_swap_window = 1
+expected_swap_device = 0x00000000
+expected_swap_factory = 0x00000000
+expected_swap_create = 0x00000000
+expected_swap_chain = 1
+expected_swap_getbuffer = 0x00000000
+expected_swap_backbuffer = 1
+expected_swap_rtv = 0x00000000
+expected_swap_rtv_ptr = 1
+expected_swap_clear = 0x00000000
+expected_swap_for_hwnd = 0x00000000
+expected_swap_chain1 = 1
+expected_swap_for_comp = 0x00000000
+expected_comp_chain = 1
+expected_swap1_getbuffer = 0x00000000
+expected_swap1_backbuffer = 1
+expected_swap1_present = 0x00000000
 
 dlls = [
     "ntdll.dll", "KernelBase.dll", "kernel32.dll", "apisetschema.dll",
@@ -130,6 +160,7 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
     import_library("dxgi", ["CreateDXGIFactory1", "CreateDXGIFactory2"])
     import_library("dcomp", ["DCompositionCreateDevice"])
     import_library("kernel32", ["GetStdHandle", "WriteFile", "ExitProcess"])
+    import_library("user32", ["CreateWindowExW", "ShowWindow", "DestroyWindow"])
     build()
     extra = ["--trace"] if os.environ.get("TRACE") else []
     args = [*run, str(kernel), "--root", str(sandbox),
@@ -171,8 +202,38 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
         null_context = int(fields["null_context"])
         factory_hr = int(fields["DXGIFactory"], 16)
         factory2_hr = int(fields["DXGIFactory2"], 16)
+        factory4_hr = int(fields["DXGIFactory4"], 16)
+        adapter_enum_hr = int(fields["DXGIEnumAdapters1"], 16)
+        adapter1 = int(fields["adapter1"])
+        adapter_desc_hr = int(fields["adapter_getdesc1"], 16)
+        adapter_vendor = int(fields["adapter_vendor"], 16)
+        adapter_device = int(fields["adapter_device"], 16)
+        adapter_flags = int(fields["adapter_flags"], 16)
+        warp_hr = int(fields["DXGIEnumWarpAdapter"], 16)
+        warp_adapter = int(fields["warp_adapter"])
+        warp_desc_hr = int(fields["warp_getdesc1"], 16)
+        warp_vendor = int(fields["warp_vendor"], 16)
+        warp_device = int(fields["warp_device"], 16)
+        warp_flags = int(fields["warp_flags"], 16)
         dcomp_hr = int(fields["DCompositionCreateDevice"], 16)
         dcomp_ptr = int(fields["dcomp"])
+        swap_window = int(fields["SwapCreateWindow"])
+        swap_device_hr = int(fields["SwapDeviceHr"], 16)
+        swap_factory_hr = int(fields["SwapFactoryHr"], 16)
+        swap_create_hr = int(fields["SwapCreate"], 16)
+        swap_chain = int(fields["SwapChain"])
+        swap_getbuffer_hr = int(fields["SwapGetBuffer"], 16)
+        swap_backbuffer = int(fields["SwapBackBuffer"])
+        swap_rtv_hr = int(fields["SwapRtv"], 16)
+        swap_rtv_ptr = int(fields["SwapRtvPtr"])
+        swap_clear_hr = int(fields["SwapClear"], 16)
+        swap_for_hwnd_hr = int(fields["SwapForHwnd"], 16)
+        swap_chain1 = int(fields["SwapChain1"])
+        swap_for_comp_hr = int(fields["SwapForComposition"], 16)
+        comp_chain = int(fields["CompChain"])
+        swap1_getbuffer_hr = int(fields["Swap1GetBuffer"], 16)
+        swap1_backbuffer = int(fields["Swap1BackBuffer"])
+        swap1_present_hr = int(fields["Swap1Present"], 16)
         probe_exit = int(fields["exit"], 10)
     except (KeyError, ValueError) as exc:
         print(f"FAIL probe output malformed: {exc}")
@@ -229,6 +290,57 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
         ok = False
     else:
         print(f"PASS DXGIFactory2 baseline 0x{factory2_hr:08x}")
+    print(f"EXPECTED DXGIFactory4=0x{expected_factory4:08x}")
+    print(f"OBSERVED DXGIFactory4=0x{factory4_hr:08x}")
+    if factory4_hr != expected_factory4:
+        print(f"FAIL DXGIFactory4 baseline expected=0x{expected_factory4:08x} "
+              f"observed=0x{factory4_hr:08x}")
+        ok = False
+    else:
+        print(f"PASS DXGIFactory4 baseline 0x{factory4_hr:08x}")
+    print(f"EXPECTED DXGIEnumAdapters1=0x{expected_adapter_enum_hresult:08x} "
+          f"adapter1={expected_adapter1} "
+          f"adapter_getdesc1=0x{expected_adapter_desc_hresult:08x} "
+          f"adapter_vendor=0x{expected_adapter_vendor:08x} "
+          f"adapter_device=0x{expected_adapter_device:08x} "
+          f"adapter_flags=0x{expected_adapter_flags:08x}")
+    print(f"OBSERVED DXGIEnumAdapters1=0x{adapter_enum_hr:08x} "
+          f"adapter1={adapter1} "
+          f"adapter_getdesc1=0x{adapter_desc_hr:08x} "
+          f"adapter_vendor=0x{adapter_vendor:08x} "
+          f"adapter_device=0x{adapter_device:08x} "
+          f"adapter_flags=0x{adapter_flags:08x}")
+    if (adapter_enum_hr, adapter1, adapter_desc_hr, adapter_vendor,
+            adapter_device, adapter_flags) != (
+            expected_adapter_enum_hresult, expected_adapter1,
+            expected_adapter_desc_hresult, expected_adapter_vendor,
+            expected_adapter_device, expected_adapter_flags):
+        print(f"FAIL EnumAdapters1 descriptor mismatch")
+        ok = False
+    else:
+        print(f"PASS EnumAdapters1 descriptor vendor=0x{adapter_vendor:08x} "
+              f"device=0x{adapter_device:08x} flags=0x{adapter_flags:08x}")
+    print(f"EXPECTED DXGIEnumWarpAdapter=0x{expected_warp_hresult:08x} "
+          f"warp_adapter={expected_warp_adapter} "
+          f"warp_getdesc1=0x{expected_warp_desc_hresult:08x} "
+          f"warp_vendor=0x{expected_warp_vendor:08x} "
+          f"warp_device=0x{expected_warp_device:08x} "
+          f"warp_flags=0x{expected_warp_flags:08x}")
+    print(f"OBSERVED DXGIEnumWarpAdapter=0x{warp_hr:08x} "
+          f"warp_adapter={warp_adapter} "
+          f"warp_getdesc1=0x{warp_desc_hr:08x} "
+          f"warp_vendor=0x{warp_vendor:08x} "
+          f"warp_device=0x{warp_device:08x} "
+          f"warp_flags=0x{warp_flags:08x}")
+    if (warp_hr, warp_adapter, warp_desc_hr, warp_vendor, warp_device,
+            warp_flags) != (expected_warp_hresult, expected_warp_adapter,
+            expected_warp_desc_hresult, expected_warp_vendor,
+            expected_warp_device, expected_warp_flags):
+        print(f"FAIL EnumWarpAdapter descriptor mismatch")
+        ok = False
+    else:
+        print(f"PASS EnumWarpAdapter descriptor vendor=0x{warp_vendor:08x} "
+              f"device=0x{warp_device:08x} flags=0x{warp_flags:08x}")
     print(f"EXPECTED DCompositionCreateDevice=0x{expected_dcomp:08x} "
           f"dcomp={expected_dcomp_ptr}")
     print(f"OBSERVED DCompositionCreateDevice=0x{dcomp_hr:08x} dcomp={dcomp_ptr}")
@@ -245,4 +357,48 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
         ok = False
     else:
         print(f"PASS DCompositionCreateDevice pointer {dcomp_ptr}")
+    print(f"OBSERVED SwapWindow={swap_window} SwapDevice=0x{swap_device_hr:08x} "
+          f"SwapFactory=0x{swap_factory_hr:08x} SwapCreate=0x{swap_create_hr:08x} "
+          f"SwapChain={swap_chain} SwapGetBuffer=0x{swap_getbuffer_hr:08x} "
+          f"SwapBackBuffer={swap_backbuffer} SwapRtv=0x{swap_rtv_hr:08x} "
+          f"SwapRtvPtr={swap_rtv_ptr} SwapClear=0x{swap_clear_hr:08x}")
+    if (swap_window, swap_device_hr, swap_factory_hr, swap_create_hr,
+            swap_chain, swap_getbuffer_hr, swap_backbuffer, swap_rtv_hr,
+            swap_rtv_ptr, swap_clear_hr) != (
+            expected_swap_window, expected_swap_device, expected_swap_factory,
+            expected_swap_create, expected_swap_chain, expected_swap_getbuffer,
+            expected_swap_backbuffer, expected_swap_rtv, expected_swap_rtv_ptr,
+            expected_swap_clear):
+        print("FAIL swapchain windowed allocation and clear path")
+        ok = False
+    else:
+        print("PASS swapchain windowed allocation and clear path")
+    print(f"EXPECTED SwapForHwnd=0x{expected_swap_for_hwnd:08x} "
+          f"SwapChain1={expected_swap_chain1} "
+          f"SwapForComposition=0x{expected_swap_for_comp:08x} "
+          f"CompChain={expected_comp_chain}")
+    print(f"OBSERVED SwapForHwnd=0x{swap_for_hwnd_hr:08x} "
+          f"SwapChain1={swap_chain1} "
+          f"SwapForComposition=0x{swap_for_comp_hr:08x} "
+          f"CompChain={comp_chain}")
+    if (swap_for_hwnd_hr, swap_chain1, swap_for_comp_hr,
+            comp_chain) != (expected_swap_for_hwnd, expected_swap_chain1,
+            expected_swap_for_comp, expected_comp_chain):
+        print("FAIL DXGI 1.2 swapchain creation")
+        ok = False
+    else:
+        print("PASS DXGI 1.2 swapchain creation")
+    print(f"EXPECTED Swap1GetBuffer=0x{expected_swap1_getbuffer:08x} "
+          f"Swap1BackBuffer={expected_swap1_backbuffer} "
+          f"Swap1Present=0x{expected_swap1_present:08x}")
+    print(f"OBSERVED Swap1GetBuffer=0x{swap1_getbuffer_hr:08x} "
+          f"Swap1BackBuffer={swap1_backbuffer} "
+          f"Swap1Present=0x{swap1_present_hr:08x}")
+    if (swap1_getbuffer_hr, swap1_backbuffer, swap1_present_hr) != (
+            expected_swap1_getbuffer, expected_swap1_backbuffer,
+            expected_swap1_present):
+        print("FAIL DXGI 1.2 swapchain buffer and present")
+        ok = False
+    else:
+        print("PASS DXGI 1.2 swapchain buffer and present")
     sys.exit(0 if ok else 1)

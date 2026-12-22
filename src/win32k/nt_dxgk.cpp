@@ -1,5 +1,7 @@
+#include "ntkernel/object.hpp"
 #include "ntkernel/syscall.hpp"
 #include "ntkernel/vm.hpp"
+#include "ntkernel/win32k.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -125,6 +127,48 @@ struct D3dddiAllocationInfo {
     uint32_t pad1;
 };
 
+struct D3dddiSynchronizationObjectInfo2 {
+    uint32_t type;
+    uint32_t flags;
+    union {
+        struct {
+            int32_t initial_state;
+        } mutex;
+        struct {
+            uint32_t max_count;
+            uint32_t initial_count;
+        } semaphore;
+        struct {
+            uint64_t fence_value;
+        } fence;
+        struct {
+            uint32_t reserved[16];
+        } reserved;
+    } u;
+    uint32_t shared_handle;
+};
+
+struct D3dkmtCreateSynchronizationObject {
+    uint32_t device;
+    uint32_t pad0;
+    D3dddiSynchronizationObjectInfo2 info;
+    uint32_t sync_object;
+};
+
+struct D3dkmtDestroySynchronizationObject {
+    uint32_t sync_object;
+};
+
+struct D3dkmtConfigureSharedResource {
+    uint32_t device;
+    uint32_t resource;
+    uint8_t is_dwm;
+    uint8_t pad0[7];
+    void *process;
+    uint8_t allow_access;
+    uint8_t pad1[7];
+};
+
 struct D3dkmtDestroyAllocation {
     uint32_t device;
     uint32_t resource;
@@ -162,10 +206,11 @@ struct D3dkmtUnlock {
 struct D3dkmtGetDeviceState {
     uint32_t device;
     uint32_t state_type;
-    uint32_t state_value;
-    uint32_t pad0;
-    uint64_t extra;
-    uint64_t extra2;
+    union {
+        uint32_t state_value;
+        uint64_t align;
+        uint8_t raw[48];
+    } state;
 };
 
 struct D3dkmtRender {
@@ -194,6 +239,88 @@ struct D3dkmtRender {
     uint32_t pad3;
 };
 
+struct D3dkmtRect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+struct D3dkmtPresentHistoryToken {
+    uint32_t model;
+    uint32_t token_size;
+    uint64_t composition_binding_id;
+    uint8_t token[1064];
+};
+
+struct D3dkmtFlipModelPht {
+    uint64_t fence_value;
+    uint64_t logical_surface;
+    uint64_t dxg_context;
+    uint32_t vidpn_source_id;
+    uint32_t swap_chain_index;
+    uint64_t present_limit_semaphore_id;
+    uint32_t flip_interval;
+    uint32_t flags;
+    int64_t comp_surf;
+    uint8_t comp_surf_luid[8];
+    uint64_t confirmation_cookie;
+    uint64_t composition_sync_key;
+    D3dkmtRect scroll_rect;
+    int32_t scroll_offset_x;
+    int32_t scroll_offset_y;
+    uint32_t present_count;
+    float reveal_color[4];
+    uint32_t rotation;
+    alignas(8) uint8_t payload[584];
+    uint32_t ink_cookie;
+    D3dkmtRect source_rect;
+    uint32_t dest_width;
+    uint32_t dest_height;
+    D3dkmtRect target_rect;
+    float transform[6];
+    uint32_t custom_duration;
+    uint32_t custom_duration_flip_interval;
+    uint32_t plane_index;
+    uint32_t color_space;
+    uint32_t dirty_num_rects;
+    D3dkmtRect dirty_rects[16];
+};
+
+struct D3dkmtPresent {
+    union {
+        uint32_t device;
+        uint32_t context;
+    };
+    uint64_t window;
+    uint32_t vidpn_source_id;
+    uint32_t source;
+    uint32_t destination;
+    uint32_t color;
+    D3dkmtRect dst_rect;
+    D3dkmtRect src_rect;
+    uint32_t sub_rect_cnt;
+    const D3dkmtRect *src_sub_rects;
+    uint32_t present_count;
+    uint32_t flip_interval;
+    uint32_t present_flags;
+    uint32_t broadcast_context_count;
+    uint32_t broadcast_context[64];
+    uint64_t present_limit_semaphore;
+    D3dkmtPresentHistoryToken present_history_token;
+    const void *present_regions;
+    union {
+        uint32_t adapter;
+        uint32_t indirect_context;
+    };
+    uint32_t duration;
+    const uint32_t *broadcast_src_allocation;
+    const uint32_t *broadcast_dst_allocation;
+    uint32_t private_driver_size;
+    const void *private_driver_data;
+    uint8_t optimize_for_composition;
+};
+
 struct D3dkmtQueryAdapterInfo {
     uint32_t adapter;
     uint32_t type;
@@ -204,6 +331,21 @@ struct D3dkmtQueryAdapterInfo {
 struct D3dkmtAdapterType {
     uint32_t value;
 };
+
+struct D3dkmtWddm30Caps {
+    uint32_t value;
+};
+
+#pragma pack(push, 1)
+struct D3dkmtNodeMetadata {
+    uint32_t node_ordinal_and_adapter_index;
+    int32_t engine_type;
+    uint16_t friendly_name[32];
+    uint32_t flags;
+    uint8_t gpu_mmu_supported;
+    uint8_t io_mmu_supported;
+};
+#pragma pack(pop)
 
 struct D3dkmtSegmentSizeInfo {
     uint64_t dedicated_video_memory_size;
@@ -299,6 +441,22 @@ static_assert(offsetof(D3dkmtCreateContext, allocation_list) == 56);
 static_assert(offsetof(D3dkmtCreateContext, patch_location_list) == 72);
 static_assert(offsetof(D3dkmtCreateContext, command_buffer_va) == 88);
 static_assert(sizeof(D3dkmtDestroyContext) == 4);
+static_assert(sizeof(D3dddiSynchronizationObjectInfo2) == 80);
+static_assert(alignof(D3dddiSynchronizationObjectInfo2) == 8);
+static_assert(offsetof(D3dddiSynchronizationObjectInfo2, flags) == 4);
+static_assert(offsetof(D3dddiSynchronizationObjectInfo2, u) == 8);
+static_assert(offsetof(D3dddiSynchronizationObjectInfo2, shared_handle) == 72);
+static_assert(sizeof(D3dkmtCreateSynchronizationObject) == 96);
+static_assert(offsetof(D3dkmtCreateSynchronizationObject, device) == 0);
+static_assert(offsetof(D3dkmtCreateSynchronizationObject, info) == 8);
+static_assert(offsetof(D3dkmtCreateSynchronizationObject, sync_object) == 88);
+static_assert(sizeof(D3dkmtDestroySynchronizationObject) == 4);
+static_assert(sizeof(D3dkmtConfigureSharedResource) == 32);
+static_assert(offsetof(D3dkmtConfigureSharedResource, device) == 0);
+static_assert(offsetof(D3dkmtConfigureSharedResource, resource) == 4);
+static_assert(offsetof(D3dkmtConfigureSharedResource, is_dwm) == 8);
+static_assert(offsetof(D3dkmtConfigureSharedResource, process) == 16);
+static_assert(offsetof(D3dkmtConfigureSharedResource, allow_access) == 24);
 static_assert(sizeof(D3dkmtCreateAllocation) == 72);
 static_assert(offsetof(D3dkmtCreateAllocation, resource) == 4);
 static_assert(offsetof(D3dkmtCreateAllocation, global_share) == 8);
@@ -306,6 +464,13 @@ static_assert(offsetof(D3dkmtCreateAllocation, num_allocations) == 44);
 static_assert(offsetof(D3dkmtCreateAllocation, allocation_info) == 48);
 static_assert(offsetof(D3dkmtCreateAllocation, flags) == 56);
 static_assert(sizeof(D3dddiAllocationInfo) == 40);
+static_assert(alignof(D3dddiAllocationInfo) == 8);
+static_assert(offsetof(D3dddiAllocationInfo, allocation) == 0);
+static_assert(offsetof(D3dddiAllocationInfo, system_mem) == 8);
+static_assert(offsetof(D3dddiAllocationInfo, private_driver_data) == 16);
+static_assert(offsetof(D3dddiAllocationInfo, private_driver_size) == 24);
+static_assert(offsetof(D3dddiAllocationInfo, vidpn_source_id) == 28);
+static_assert(offsetof(D3dddiAllocationInfo, flags) == 32);
 static_assert(sizeof(D3dkmtDestroyAllocation) == 24);
 static_assert(sizeof(D3dkmtDestroyAllocation2) == 24);
 static_assert(sizeof(D3dkmtLock) == 48);
@@ -313,7 +478,10 @@ static_assert(offsetof(D3dkmtLock, data) == 24);
 static_assert(offsetof(D3dkmtLock, flags) == 32);
 static_assert(offsetof(D3dkmtLock, gpu_va) == 40);
 static_assert(sizeof(D3dkmtUnlock) == 16);
-static_assert(offsetof(D3dkmtGetDeviceState, state_value) == 8);
+static_assert(sizeof(D3dkmtGetDeviceState) == 56);
+static_assert(alignof(D3dkmtGetDeviceState) == 8);
+static_assert(offsetof(D3dkmtGetDeviceState, state) == 8);
+static_assert(offsetof(D3dkmtGetDeviceState, state.state_value) == 8);
 static_assert(sizeof(D3dkmtRender) == 368);
 static_assert(offsetof(D3dkmtRender, new_command_buffer) == 24);
 static_assert(offsetof(D3dkmtRender, new_allocation_list) == 40);
@@ -322,10 +490,66 @@ static_assert(offsetof(D3dkmtRender, flags) == 68);
 static_assert(offsetof(D3dkmtRender, present_history_token) == 72);
 static_assert(offsetof(D3dkmtRender, queued_buffer_count) == 340);
 static_assert(offsetof(D3dkmtRender, new_command_buffer_va) == 344);
+static_assert(sizeof(D3dkmtPresentHistoryToken) == 1080);
+static_assert(sizeof(D3dkmtFlipModelPht) == 1056);
+static_assert(alignof(D3dkmtFlipModelPht) == 8);
+static_assert(offsetof(D3dkmtFlipModelPht, logical_surface) == 8);
+static_assert(offsetof(D3dkmtFlipModelPht, scroll_rect) == 80);
+static_assert(offsetof(D3dkmtFlipModelPht, present_count) == 104);
+static_assert(offsetof(D3dkmtFlipModelPht, reveal_color) == 108);
+static_assert(offsetof(D3dkmtFlipModelPht, rotation) == 124);
+static_assert(offsetof(D3dkmtFlipModelPht, payload) == 128);
+static_assert(offsetof(D3dkmtFlipModelPht, ink_cookie) == 712);
+static_assert(offsetof(D3dkmtFlipModelPht, source_rect) == 716);
+static_assert(offsetof(D3dkmtFlipModelPht, dest_width) == 732);
+static_assert(offsetof(D3dkmtFlipModelPht, dest_height) == 736);
+static_assert(offsetof(D3dkmtFlipModelPht, target_rect) == 740);
+static_assert(offsetof(D3dkmtFlipModelPht, transform) == 756);
+static_assert(offsetof(D3dkmtFlipModelPht, color_space) == 792);
+static_assert(offsetof(D3dkmtFlipModelPht, dirty_num_rects) == 796);
+static_assert(offsetof(D3dkmtFlipModelPht, dirty_rects) == 800);
+static_assert(offsetof(D3dkmtPresentHistoryToken, composition_binding_id) == 8);
+static_assert(offsetof(D3dkmtPresentHistoryToken, token) == 16);
+static_assert(sizeof(D3dkmtPresent) == 1496);
+static_assert(alignof(D3dkmtPresent) == 8);
+static_assert(offsetof(D3dkmtPresent, window) == 8);
+static_assert(offsetof(D3dkmtPresent, vidpn_source_id) == 16);
+static_assert(offsetof(D3dkmtPresent, source) == 20);
+static_assert(offsetof(D3dkmtPresent, destination) == 24);
+static_assert(offsetof(D3dkmtPresent, color) == 28);
+static_assert(offsetof(D3dkmtPresent, dst_rect) == 32);
+static_assert(offsetof(D3dkmtPresent, src_rect) == 48);
+static_assert(offsetof(D3dkmtPresent, sub_rect_cnt) == 64);
+static_assert(offsetof(D3dkmtPresent, src_sub_rects) == 72);
+static_assert(offsetof(D3dkmtPresent, present_count) == 80);
+static_assert(offsetof(D3dkmtPresent, flip_interval) == 84);
+static_assert(offsetof(D3dkmtPresent, present_flags) == 88);
+static_assert(offsetof(D3dkmtPresent, broadcast_context_count) == 92);
+static_assert(offsetof(D3dkmtPresent, broadcast_context) == 96);
+static_assert(offsetof(D3dkmtPresent, present_limit_semaphore) == 352);
+static_assert(offsetof(D3dkmtPresent, present_history_token) == 360);
+static_assert(offsetof(D3dkmtPresent, present_regions) == 1440);
+static_assert(offsetof(D3dkmtPresent, adapter) == 1448);
+static_assert(offsetof(D3dkmtPresent, duration) == 1452);
+static_assert(offsetof(D3dkmtPresent, broadcast_src_allocation) == 1456);
+static_assert(offsetof(D3dkmtPresent, broadcast_dst_allocation) == 1464);
+static_assert(offsetof(D3dkmtPresent, private_driver_size) == 1472);
+static_assert(offsetof(D3dkmtPresent, private_driver_data) == 1480);
+static_assert(offsetof(D3dkmtPresent, optimize_for_composition) == 1488);
 static_assert(sizeof(D3dkmtQueryAdapterInfo) == 24);
 static_assert(offsetof(D3dkmtQueryAdapterInfo, data) == 8);
 static_assert(offsetof(D3dkmtQueryAdapterInfo, data_size) == 16);
 static_assert(sizeof(D3dkmtAdapterType) == 4);
+static_assert(sizeof(D3dkmtWddm30Caps) == 4);
+static_assert(alignof(D3dkmtWddm30Caps) == 4);
+static_assert(sizeof(D3dkmtNodeMetadata) == 78);
+static_assert(alignof(D3dkmtNodeMetadata) == 1);
+static_assert(offsetof(D3dkmtNodeMetadata, node_ordinal_and_adapter_index) == 0);
+static_assert(offsetof(D3dkmtNodeMetadata, engine_type) == 4);
+static_assert(offsetof(D3dkmtNodeMetadata, friendly_name) == 8);
+static_assert(offsetof(D3dkmtNodeMetadata, flags) == 72);
+static_assert(offsetof(D3dkmtNodeMetadata, gpu_mmu_supported) == 76);
+static_assert(offsetof(D3dkmtNodeMetadata, io_mmu_supported) == 77);
 static_assert(sizeof(D3dkmtSegmentSizeInfo) == 24);
 static_assert(alignof(D3dkmtSegmentSizeInfo) == 8);
 static_assert(offsetof(D3dkmtSegmentSizeInfo, dedicated_video_memory_size) == 0);
@@ -375,23 +599,50 @@ static_assert(offsetof(D3dddiQueryRegistryInfo, output) == 544);
 
 constexpr uint32_t kWarpAdapter = 0x1001u;
 constexpr D3dkmtLuid kWarpLuid{0x57415250u, 1};
-constexpr uint64_t kEnumAdapterFilters = 0xf;
+// Public filter bits: IncludeComputeOnly, IncludeDisplayOnly, IncludeVirtualGpuOnly;
+// IncludeTestOnly (0x8) is rejected.
+constexpr uint64_t kEnumAdapterFilters =
+    (1u << 0) | (1u << 1) | (1u << 2);
+static_assert(kEnumAdapterFilters == 0x7u);
+constexpr uint32_t kQueryUmdPrivate = 0;
 constexpr uint32_t kQueryUmdDriverName = 1;
 constexpr uint32_t kQuerySegmentSize = 3;
 constexpr uint32_t kQueryDriverVersion = 13;
 constexpr uint32_t kQueryAdapterType = 15;
 constexpr uint32_t kQueryWddm12Caps = 17;
 constexpr uint32_t kQueryUmdDriverVersion = 18;
+constexpr uint32_t kQueryNodeMetadata = 25;
 constexpr uint32_t kQueryPhysicalAdapterCount = 30;
 constexpr uint32_t kQueryPhysicalAdapterDeviceIds = 31;
 constexpr uint32_t kQueryRegistry = 48;
 constexpr uint32_t kQueryDriverVersionRender = 56;
+constexpr uint32_t kQueryAdapterTypeRender = 57;
 constexpr uint32_t kQueryAdapterUniqueGuid = 60;
 constexpr uint32_t kQueryNodePerfData = 61;
 constexpr uint32_t kQueryAdapterPerfData = 62;
 constexpr uint32_t kQueryDriverDescription = 65;
 constexpr uint32_t kQueryDriverDescriptionRender = 66;
+constexpr uint32_t kQueryWddm30Caps = 77;
+constexpr int32_t kEngineType3D = 1;
 constexpr uint32_t kUmdDx12 = 3;
+constexpr uint32_t kPresentBlt = 0x1u;
+constexpr uint32_t kPresentColorFill = 0x2u;
+constexpr uint32_t kPresentFlip = 0x4u;
+constexpr uint32_t kPresentDstRectValid = 0x40u;
+constexpr uint32_t kPresentSrcRectValid = 0x80u;
+constexpr uint32_t kPresentRestrictVidPnSource = 0x100u;
+constexpr uint32_t kPresentCountValid = 0x1000u;
+constexpr uint32_t kPresentRotate = 0x2000u;
+constexpr uint32_t kPresentRedirectedFlip = 0x8000u;
+constexpr uint32_t kPresentSupportedFlags = kPresentBlt | kPresentColorFill |
+    kPresentFlip | kPresentDstRectValid | kPresentSrcRectValid |
+    kPresentRestrictVidPnSource | kPresentCountValid | kPresentRotate |
+    kPresentRedirectedFlip;
+constexpr uint32_t kDestroyAllocation2AssumeNotInUse = 0x1u;
+constexpr uint32_t kDestroyAllocation2SynchronousDestroy = 0x2u;
+constexpr uint32_t kDestroyAllocation2SupportedFlags =
+    kDestroyAllocation2AssumeNotInUse | kDestroyAllocation2SynchronousDestroy;
+constexpr uint32_t kD3dddiFmtA8R8G8B8 = 21u;
 
 D3dkmtAdapterInfo warp_adapter_info() {
     return {kWarpAdapter, kWarpLuid, 0, 0};
@@ -441,13 +692,6 @@ void write_utf16(uint16_t *output, size_t capacity, const char *text) {
 }
 
 void log_query_registry(const D3dkmtQueryAdapterInfo &request) {
-    if (request.data_size < sizeof(D3dddiQueryRegistryInfo) ||
-        !readable_user_buffer(request.data, sizeof(D3dddiQueryRegistryInfo))) {
-        std::fprintf(stderr,
-            "[DXGK] unsupported adapter query type=%u: driver installation/registry unavailable; size=%u unreadable or truncated\n",
-            request.type, request.data_size);
-        return;
-    }
     D3dddiQueryRegistryInfo info{};
     std::memcpy(&info, request.data, sizeof(info));
     char name[64];
@@ -458,7 +702,7 @@ void log_query_registry(const D3dkmtQueryAdapterInfo &request) {
     }
     name[i] = 0;
     std::fprintf(stderr,
-        "[DXGK] unsupported adapter query type=%u: driver installation/registry unavailable; query_type=%u flags=0x%x value_type=%u physical_adapter_index=%u output_value_size=%u status=0x%08x name=\"%s\"\n",
+        "[DXGK] adapter query type=%u: registry value not found; query_type=%u flags=0x%x value_type=%u physical_adapter_index=%u output_value_size=%u status=0x%08x name=\"%s\"\n",
         request.type, info.query_type, info.query_flags, info.value_type,
         info.physical_adapter_index, info.output_value_size, info.status,
         name);
@@ -473,6 +717,9 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     size_t required = 0;
     const char *unsupported = nullptr;
     switch (request.type) {
+    case kQueryUmdPrivate:
+        unsupported = "UMD driver-private payload has no public layout for this software adapter";
+        break;
     case kQueryUmdDriverName:
         required = sizeof(D3dkmtUmdFilenameInfo);
         break;
@@ -482,7 +729,11 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     case kQueryDriverVersion:
         required = sizeof(D3dkmtDriverVersionRender);
         break;
+    case kQueryNodeMetadata:
+        required = sizeof(D3dkmtNodeMetadata);
+        break;
     case kQueryAdapterType:
+    case kQueryAdapterTypeRender:
         required = sizeof(D3dkmtAdapterType);
         break;
     case kQueryPhysicalAdapterCount:
@@ -504,8 +755,14 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     case kQueryDriverVersionRender:
         required = sizeof(D3dkmtDriverVersionRender);
         break;
+    case kQueryRegistry:
+        required = sizeof(D3dddiQueryRegistryInfo);
+        break;
     case kQueryAdapterUniqueGuid:
         required = sizeof(D3dkmtAdapterUniqueGuid);
+        break;
+    case kQueryWddm30Caps:
+        required = sizeof(D3dkmtWddm30Caps);
         break;
     case 11u: // KMTQAITYPE_CHECKDRIVERUPDATESTATUS
         required = 4;
@@ -522,9 +779,6 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     case 76u: // temp discovery probe
         required = 4;
         break;
-    case kQueryRegistry:
-        unsupported = "driver installation keys, driver-store and KMD image paths unavailable";
-        break;
     case kQueryNodePerfData:
         unsupported = "per-node GPU frequency, voltage and transition telemetry unavailable";
         break;
@@ -536,12 +790,8 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         break;
     }
     if (unsupported) {
-        if (request.type == kQueryRegistry) {
-            log_query_registry(request);
-        } else {
-            std::fprintf(stderr, "[DXGK] unsupported adapter query type=%u: %s\n",
-                request.type, unsupported);
-        }
+        std::fprintf(stderr, "[DXGK] unsupported adapter query type=%u: %s\n",
+            request.type, unsupported);
         return STATUS_INVALID_INFO_CLASS;
     }
     if (request.data_size < required)
@@ -550,6 +800,10 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         !writable_user_buffer(request.data, request.data_size))
         return STATUS_ACCESS_VIOLATION;
 
+    if (request.type == kQueryRegistry) {
+        log_query_registry(request);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
     if (request.type == kQueryUmdDriverName) {
         D3dkmtUmdFilenameInfo info{};
         std::memcpy(&info.version, request.data, sizeof(info.version));
@@ -560,13 +814,26 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         }
         write_utf16(info.filename, 260, "C:\\Windows\\System32\\d3d10warp.dll");
         std::memcpy(request.data, &info, sizeof(info));
+    } else if (request.type == kQueryNodeMetadata) {
+        uint32_t index = 0;
+        std::memcpy(&index, request.data, sizeof(index));
+        if ((index >> 16) != 0 || (index & 0xffffu) != 0)
+            return STATUS_INVALID_PARAMETER;
+        D3dkmtNodeMetadata metadata{};
+        metadata.node_ordinal_and_adapter_index = index;
+        metadata.engine_type = kEngineType3D;
+        std::memcpy(request.data, &metadata, sizeof(metadata));
     } else if (request.type == kQuerySegmentSize) {
         // This adapter exposes no VidMm memory or aperture segments.
         const D3dkmtSegmentSizeInfo sizes{};
         std::memcpy(request.data, &sizes, sizeof(sizes));
-    } else if (request.type == kQueryAdapterType) {
+    } else if (request.type == kQueryAdapterType ||
+        request.type == kQueryAdapterTypeRender) {
         const D3dkmtAdapterType type{0x105};
         std::memcpy(request.data, &type, sizeof(type));
+    } else if (request.type == kQueryWddm30Caps) {
+        const D3dkmtWddm30Caps caps{0};
+        std::memcpy(request.data, &caps, sizeof(caps));
     } else if (request.type == kQueryPhysicalAdapterCount) {
         const D3dkmtPhysicalAdapterCount count{1};
         std::memcpy(request.data, &count, sizeof(count));
@@ -701,6 +968,7 @@ struct D3dkmtDeviceSlot {
     size_t alloc_size = 0;
     uint64_t patch_base = 0;
     size_t patch_size = 0;
+    uint32_t device = 0;
 };
 
 std::mutex g_dxgk_mu;
@@ -761,40 +1029,6 @@ NTSTATUS sys_NtGdiDdDDICreateDevice(TrapFrame &tf) {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtGdiDdDDIDestroyDevice(TrapFrame &tf) {
-    const auto *user_request =
-        reinterpret_cast<const D3dkmtDestroyDevice *>(arg_at(tf, 0));
-    if (!user_request)
-        return STATUS_INVALID_PARAMETER;
-    if (!readable_user_buffer(user_request, sizeof(*user_request)))
-        return STATUS_ACCESS_VIOLATION;
-    D3dkmtDestroyDevice request{};
-    std::memcpy(&request, user_request, sizeof(request));
-    D3dkmtDeviceSlot slot{};
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(g_dxgk_mu);
-        for (auto it = g_devices.begin(); it != g_devices.end(); ++it) {
-            if (it->handle == request.device) {
-                slot = *it;
-                g_devices.erase(it);
-                found = true;
-                break;
-            }
-        }
-    }
-    if (!found)
-        return STATUS_INVALID_HANDLE;
-    auto &vm = VirtualMemoryManager::instance();
-    size_t sz = 0;
-    if (slot.cmd_base) vm.free(slot.cmd_base, sz, 0x8000u);
-    sz = 0;
-    if (slot.alloc_base) vm.free(slot.alloc_base, sz, 0x8000u);
-    sz = 0;
-    if (slot.patch_base) vm.free(slot.patch_base, sz, 0x8000u);
-    return STATUS_SUCCESS;
-}
-
 REGISTER_NT_SYSCALL(NtDxgkEnumAdapters3, 0xFFFF, sys_NtDxgkEnumAdapters3);
 REGISTER_NT_SYSCALL(NtGdiDdDDIEnumAdapters2, 0xFFFF,
     sys_NtGdiDdDDIEnumAdapters2);
@@ -806,6 +1040,20 @@ REGISTER_NT_SYSCALL(NtGdiDdDDICloseAdapter, 0xFFFF,
     sys_NtGdiDdDDICloseAdapter);
 REGISTER_NT_SYSCALL(NtGdiDdDDICreateDevice, 0xFFFF,
     sys_NtGdiDdDDICreateDevice);
+uint32_t g_next_context = 0x3001u;
+std::vector<D3dkmtDeviceSlot> g_contexts;
+
+bool known_escape_type(uint32_t type) {
+    return type <= 6u ||
+        (type >= 8u && type <= 18u) ||
+        type == 20u || type == 21u || type == 23u || type == 24u ||
+        type == 25u ||
+        (type >= 27u && type <= 34u) ||
+        (type >= 36u && type <= 39u) ||
+        (type >= 1024u && type <= 1031u) ||
+        (type >= 1035u && type <= 1038u);
+}
+
 NTSTATUS sys_NtGdiDdDDIEscape(TrapFrame &tf) {
     const auto *user_request =
         reinterpret_cast<const D3dkmtEscape *>(arg_at(tf, 0));
@@ -815,6 +1063,89 @@ NTSTATUS sys_NtGdiDdDDIEscape(TrapFrame &tf) {
         return STATUS_ACCESS_VIOLATION;
     D3dkmtEscape req{};
     std::memcpy(&req, user_request, sizeof(req));
+    if (req.adapter != kWarpAdapter) {
+        std::fprintf(stderr,
+            "[DXGK] Escape invalid adapter=0x%x\n", req.adapter);
+        return STATUS_INVALID_HANDLE;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        if (req.device != 0) {
+            bool device_ok = false;
+            for (const auto &d : g_devices) {
+                if (d.handle == req.device) {
+                    device_ok = true;
+                    break;
+                }
+            }
+            if (!device_ok) {
+                std::fprintf(stderr,
+                    "[DXGK] Escape invalid device=0x%x\n", req.device);
+                return STATUS_INVALID_HANDLE;
+            }
+        }
+        if (req.context != 0) {
+            if (req.device == 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Escape context=0x%x requires device\n",
+                    req.context);
+                return STATUS_INVALID_PARAMETER;
+            }
+            bool context_ok = false;
+            for (const auto &c : g_contexts) {
+                if (c.handle != req.context)
+                    continue;
+                if (c.device != req.device) {
+                    std::fprintf(stderr,
+                        "[DXGK] Escape context=0x%x device mismatch device=0x%x\n",
+                        req.context, req.device);
+                    return STATUS_INVALID_HANDLE;
+                }
+                context_ok = true;
+                break;
+            }
+            if (!context_ok) {
+                std::fprintf(stderr,
+                    "[DXGK] Escape invalid context=0x%x\n", req.context);
+                return STATUS_INVALID_HANDLE;
+            }
+        }
+    }
+    constexpr uint32_t kEscapeKnownFlags = 0xffu;
+    constexpr uint32_t kEscapeInternalFlags = 0x10u | 0x20u;
+    if (req.flags & ~kEscapeKnownFlags) {
+        std::fprintf(stderr,
+            "[DXGK] Escape reserved flags=0x%x\n",
+            req.flags & ~kEscapeKnownFlags);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.flags & kEscapeInternalFlags) {
+        std::fprintf(stderr,
+            "[DXGK] Escape internal flags=0x%x cannot be set from user mode\n",
+            req.flags & kEscapeInternalFlags);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.type != 0) {
+        if (known_escape_type(req.type)) {
+            std::fprintf(stderr,
+                "[DXGK] Escape unsupported type=%u\n", req.type);
+            return STATUS_NOT_SUPPORTED;
+        }
+        std::fprintf(stderr,
+            "[DXGK] Escape invalid type=%u\n", req.type);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.private_driver_data_size > 0 &&
+        (!req.private_driver_data ||
+        !readable_user_buffer(req.private_driver_data,
+            req.private_driver_data_size) ||
+        !writable_user_buffer(req.private_driver_data,
+            req.private_driver_data_size))) {
+        std::fprintf(stderr,
+            "[DXGK] Escape invalid private data=%p size=%u\n",
+            req.private_driver_data, req.private_driver_data_size);
+        return STATUS_ACCESS_VIOLATION;
+    }
     if (SyscallTable::instance().trace_enabled())
         std::fprintf(stderr,
             "[DXGK] Escape adapter=0x%x device=0x%x type=%u flags=0x%x size=%u ctx=0x%x\n",
@@ -822,9 +1153,6 @@ NTSTATUS sys_NtGdiDdDDIEscape(TrapFrame &tf) {
             req.private_driver_data_size, req.context);
     return STATUS_SUCCESS;
 }
-
-uint32_t g_next_context = 0x3001u;
-std::vector<D3dkmtDeviceSlot> g_contexts;
 
 NTSTATUS sys_NtGdiDdDDICreateContext(TrapFrame &tf) {
     auto *user_request = reinterpret_cast<D3dkmtCreateContext *>(arg_at(tf, 0));
@@ -845,6 +1173,41 @@ NTSTATUS sys_NtGdiDdDDICreateContext(TrapFrame &tf) {
             }
         }
         if (!ok) return STATUS_INVALID_HANDLE;
+    }
+    constexpr uint32_t kCreateContextKnownFlags = 0x3fu;
+    if (req.flags & ~kCreateContextKnownFlags) {
+        std::fprintf(stderr,
+            "[DXGK] CreateContext reserved flags=0x%x\n",
+            req.flags & ~kCreateContextKnownFlags);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.node_ordinal != 0) {
+        std::fprintf(stderr,
+            "[DXGK] CreateContext invalid node_ordinal=%u\n",
+            req.node_ordinal);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.engine_affinity > 1u) {
+        std::fprintf(stderr,
+            "[DXGK] CreateContext invalid engine_affinity=0x%x\n",
+            req.engine_affinity);
+        return STATUS_INVALID_PARAMETER;
+    }
+    constexpr uint32_t kClientHintMax = 20u;
+    if (req.client_hint >= kClientHintMax) {
+        std::fprintf(stderr,
+            "[DXGK] CreateContext invalid client_hint=%u\n",
+            req.client_hint);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.private_driver_size > 0 &&
+        (!req.private_driver_data ||
+        !readable_user_buffer(req.private_driver_data,
+            req.private_driver_size))) {
+        std::fprintf(stderr,
+            "[DXGK] CreateContext invalid private data=%p size=%u\n",
+            req.private_driver_data, req.private_driver_size);
+        return STATUS_ACCESS_VIOLATION;
     }
 
     auto &vm = VirtualMemoryManager::instance();
@@ -869,10 +1232,28 @@ NTSTATUS sys_NtGdiDdDDICreateContext(TrapFrame &tf) {
         return st;
     }
     uint32_t handle = 0;
+    bool ok = false;
     {
         std::lock_guard<std::mutex> lock(g_dxgk_mu);
-        handle = g_next_context++;
-        g_contexts.push_back({handle, cmd_base, cmd_size, alloc_base, alloc_size, patch_base, patch_size});
+        for (const auto &d : g_devices) {
+            if (d.handle == req.device) {
+                ok = true;
+                break;
+            }
+        }
+        if (ok) {
+            handle = g_next_context++;
+            g_contexts.push_back({handle, cmd_base, cmd_size, alloc_base, alloc_size, patch_base, patch_size, req.device});
+        }
+    }
+    if (!ok) {
+        size_t sz = 0;
+        if (patch_base) vm.free(patch_base, sz, 0x8000u);
+        sz = 0;
+        if (alloc_base) vm.free(alloc_base, sz, 0x8000u);
+        sz = 0;
+        if (cmd_base) vm.free(cmd_base, sz, 0x8000u);
+        return STATUS_INVALID_HANDLE;
     }
     req.context = handle;
     req.command_buffer = reinterpret_cast<void *>(cmd_base);
@@ -922,22 +1303,140 @@ NTSTATUS sys_NtGdiDdDDIDestroyContext(TrapFrame &tf) {
     return STATUS_SUCCESS;
 }
 
-REGISTER_NT_SYSCALL(NtGdiDdDDIDestroyDevice, 0xFFFF,
-    sys_NtGdiDdDDIDestroyDevice);
 REGISTER_NT_SYSCALL(NtGdiDdDDIEscape, 0xFFFF,
     sys_NtGdiDdDDIEscape);
 REGISTER_NT_SYSCALL(NtGdiDdDDICreateContext, 0xFFFF,
     sys_NtGdiDdDDICreateContext);
 struct D3dkmtAllocationSlot {
     uint32_t handle = 0;
+    uint32_t resource = 0;
+    uint32_t device = 0;
     uint64_t data_va = 0;
     size_t data_size = 0;
     bool owned = false;
+    bool primary = false;
+    uint32_t vidpn_source_id = 0;
+    uint32_t allocation_flags = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pitch = 0;
+    uint32_t format = 0;
+};
+
+struct D3dkmtResourceSlot {
+    uint32_t handle = 0;
+    uint32_t device = 0;
+    bool shared = false;
+    bool access_configured = false;
+    bool allow_access = false;
+    bool nt_security_sharing = false;
+};
+
+struct D3dkmtSynchronizationObjectSlot {
+    uint32_t handle = 0;
+    uint32_t device = 0;
+    uint32_t type = 0;
+    uint32_t shared_handle = 0;
+    bool shared = false;
+    bool nt_security_sharing = false;
 };
 
 uint32_t g_next_resource = 0x4001u;
 uint32_t g_next_allocation = 0x5001u;
+uint32_t g_next_sync_object = 0x6001u;
+uint32_t g_next_shared_sync_object = 0x7001u;
 std::vector<D3dkmtAllocationSlot> g_allocations;
+std::vector<D3dkmtResourceSlot> g_resources;
+std::vector<D3dkmtSynchronizationObjectSlot> g_sync_objects;
+
+NTSTATUS sys_NtGdiDdDDIDestroyDevice(TrapFrame &tf) {
+    const auto *user_request =
+        reinterpret_cast<const D3dkmtDestroyDevice *>(arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtDestroyDevice request{};
+    std::memcpy(&request, user_request, sizeof(request));
+    D3dkmtDeviceSlot slot{};
+    struct FreedRegion {
+        uint64_t va;
+        size_t size;
+    };
+    std::vector<FreedRegion> freed;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        for (auto it = g_devices.begin(); it != g_devices.end(); ++it) {
+            if (it->handle == request.device) {
+                slot = *it;
+                g_devices.erase(it);
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            for (auto it = g_allocations.begin();
+                it != g_allocations.end();) {
+                if (it->device == request.device) {
+                    if (it->owned && it->data_va && it->data_size)
+                        freed.push_back({it->data_va, it->data_size});
+                    it = g_allocations.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = g_resources.begin(); it != g_resources.end();) {
+                if (it->device == request.device)
+                    it = g_resources.erase(it);
+                else
+                    ++it;
+            }
+            for (auto it = g_sync_objects.begin();
+                it != g_sync_objects.end();) {
+                if (it->device == request.device)
+                    it = g_sync_objects.erase(it);
+                else
+                    ++it;
+            }
+            for (auto it = g_contexts.begin(); it != g_contexts.end();) {
+                if (it->device == request.device) {
+                    if (it->cmd_base)
+                        freed.push_back({it->cmd_base, it->cmd_size});
+                    if (it->alloc_base)
+                        freed.push_back({it->alloc_base, it->alloc_size});
+                    if (it->patch_base)
+                        freed.push_back({it->patch_base, it->patch_size});
+                    it = g_contexts.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+    if (!found)
+        return STATUS_INVALID_HANDLE;
+    auto &vm = VirtualMemoryManager::instance();
+    size_t sz = 0;
+    if (slot.cmd_base) vm.free(slot.cmd_base, sz, 0x8000u);
+    sz = 0;
+    if (slot.alloc_base) vm.free(slot.alloc_base, sz, 0x8000u);
+    sz = 0;
+    if (slot.patch_base) vm.free(slot.patch_base, sz, 0x8000u);
+    for (auto &f : freed) {
+        uint64_t base = f.va;
+        size_t size = f.size;
+        vm.free(base, size, 0x8000u);
+    }
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DXGK] DestroyDevice device=0x%x freed=%zu\n",
+            request.device, freed.size());
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtGdiDdDDIDestroyDevice, 0xFFFF,
+    sys_NtGdiDdDDIDestroyDevice);
 
 NTSTATUS sys_NtGdiDdDDICreateAllocation(TrapFrame &tf) {
     auto *user_request = reinterpret_cast<D3dkmtCreateAllocation *>(arg_at(tf, 0));
@@ -961,8 +1460,44 @@ NTSTATUS sys_NtGdiDdDDICreateAllocation(TrapFrame &tf) {
     }
     constexpr uint32_t kCreateResource = 0x1u;
     constexpr uint32_t kCreateShared = 0x2u;
+    constexpr uint32_t kNonSecure = 0x4u;
+    constexpr uint32_t kRestrictSharedAccess = 0x10u;
+    constexpr uint32_t kNtSecuritySharing = 0x40u;
+    constexpr uint32_t kSwapChainBackBuffer = 0x400u;
     constexpr uint32_t kStandardAllocation = 0x10000u;
-    const size_t stride = (req.flags & kStandardAllocation) ? 56u : sizeof(D3dddiAllocationInfo);
+    constexpr uint32_t kExistingSection = 0x20000u;
+    // D3DKMT_CREATEALLOCATIONFLAGS public bits 0..21; bits 22..31 reserved.
+    constexpr uint32_t kKnownFlags = 0x3FFFFFu;
+    constexpr uint32_t kSupportedFlags = kCreateResource | kCreateShared |
+        kNonSecure | kRestrictSharedAccess | kNtSecuritySharing |
+        kSwapChainBackBuffer;
+    if (req.flags & ~kKnownFlags) {
+        std::fprintf(stderr,
+            "[DXGK] CreateAllocation reserved flags=0x%x\n",
+            req.flags & ~kKnownFlags);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.flags & ~kSupportedFlags) {
+        if (req.flags & (kStandardAllocation | kExistingSection)) {
+            std::fprintf(stderr,
+                "[DXGK] CreateAllocation StandardAllocation/ExistingSection flags=0x%x require D3DDDI_ALLOCATIONINFO2 unsupported\n",
+                req.flags);
+        } else {
+            std::fprintf(stderr,
+                "[DXGK] CreateAllocation unsupported flags=0x%x (supported=0x%x)\n",
+                req.flags & ~kSupportedFlags, kSupportedFlags);
+        }
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if ((req.flags & kCreateShared) && !(req.flags & kCreateResource)) {
+        std::fprintf(stderr,
+            "[DXGK] CreateAllocation CreateShared requires CreateResource flags=0x%x\n",
+            req.flags);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const bool create_resource = (req.flags & kCreateResource) != 0;
+    const bool create_shared = (req.flags & kCreateShared) != 0;
+    const size_t stride = sizeof(D3dddiAllocationInfo);
     if (req.num_allocations > 0) {
         if (!req.allocation_info ||
             !readable_user_buffer(req.allocation_info, req.num_allocations * stride) ||
@@ -970,36 +1505,179 @@ NTSTATUS sys_NtGdiDdDDICreateAllocation(TrapFrame &tf) {
             return STATUS_ACCESS_VIOLATION;
     }
     std::lock_guard<std::mutex> lock(g_dxgk_mu);
-    if ((req.flags & kCreateResource) && req.resource == 0)
-        req.resource = g_next_resource++;
-    if ((req.flags & kCreateShared) && req.global_share == 0)
-        req.global_share = g_next_resource++;
+    bool device_ok = false;
+    for (const auto &d : g_devices) {
+        if (d.handle == req.device) {
+            device_ok = true;
+            break;
+        }
+    }
+    if (!device_ok) return STATUS_INVALID_HANDLE;
+    // hResource zero with CreateResource clear is a stand-alone allocation.
+    if (!create_resource && req.resource != 0) {
+        bool resource_ok = false;
+        for (const auto &r : g_resources) {
+            if (r.handle == req.resource && r.device == req.device) {
+                resource_ok = true;
+                break;
+            }
+        }
+        if (!resource_ok) {
+            std::fprintf(stderr,
+                "[DXGK] CreateAllocation hResource=0x%x not found on device=0x%x\n",
+                req.resource, req.device);
+            return STATUS_INVALID_HANDLE;
+        }
+    }
+    // D3DDDI_ALLOCATIONINFO.Flags public bits: Primary=0x1, Stereo=0x2,
+    // reserved=0xFFFFFFFC.
+    constexpr uint32_t kAllocationKnownFlags = 0x3u;
     for (uint32_t i = 0; i < req.num_allocations; ++i) {
-        const uint32_t alloc = g_next_allocation++;
+        uint32_t alloc_flags = 0;
+        std::memcpy(&alloc_flags,
+            req.allocation_info + i * stride + 32, sizeof(alloc_flags));
+        if (alloc_flags & ~kAllocationKnownFlags) {
+            std::fprintf(stderr,
+                "[DXGK] CreateAllocation reserved allocation[%u] flags=0x%x\n",
+                i, alloc_flags & ~kAllocationKnownFlags);
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+    struct OwnedRegion {
+        uint64_t va;
+        size_t size;
+    };
+    std::vector<OwnedRegion> owned_regions;
+    std::vector<D3dkmtAllocationSlot> pending;
+    pending.reserve(req.num_allocations);
+    auto rollback = [&]() {
+        for (auto &region : owned_regions) {
+            uint64_t base = region.va;
+            size_t size = region.size;
+            VirtualMemoryManager::instance().free(base, size, 0x8000u);
+        }
+        owned_regions.clear();
+        pending.clear();
+    };
+    for (uint32_t i = 0; i < req.num_allocations; ++i) {
         uint64_t sys_mem = 0;
+        uint32_t vidpn_source_id = 0;
+        uint32_t alloc_flags = 0;
         std::memcpy(&sys_mem, req.allocation_info + i * stride + 8, sizeof(sys_mem));
-        std::memcpy(req.allocation_info + i * stride, &alloc, sizeof(alloc));
+        std::memcpy(&vidpn_source_id, req.allocation_info + i * stride + 28, sizeof(vidpn_source_id));
+        std::memcpy(&alloc_flags, req.allocation_info + i * stride + 32, sizeof(alloc_flags));
+        // Public D3DDDI_ALLOCATIONINFO has no width/height/pitch/format; pPrivateDriverData is opaque UMD data.
+        // Primary scanout allocations derive tight BGRA8 geometry from the current Win32k desktop mode.
+        const bool primary = (alloc_flags & 1u) != 0;
+        uint32_t width = 0, height = 0, pitch = 0, format = 0;
+        size_t primary_bytes = 0;
+        if (primary && vidpn_source_id == 0) {
+            width = Win32kState::instance().width();
+            height = Win32kState::instance().height();
+            pitch = width * 4u;
+            format = kD3dddiFmtA8R8G8B8;
+            primary_bytes = static_cast<size_t>(pitch) * height;
+        }
         bool owned = false;
         size_t alloc_bytes = 0;
         if (sys_mem == 0) {
-            alloc_bytes = 0x100000;
+            alloc_bytes = primary ? primary_bytes : 0x100000;
+            if (alloc_bytes == 0) alloc_bytes = 0x100000;
             uint64_t base = 0;
-            if (VirtualMemoryManager::instance().allocate(base, alloc_bytes, 0x3000u, 0x04u) == STATUS_SUCCESS) {
-                sys_mem = base;
-                owned = true;
+            size_t region_size = alloc_bytes;
+            const NTSTATUS status = VirtualMemoryManager::instance().allocate(
+                base, region_size, 0x3000u, 0x04u);
+            if (status != STATUS_SUCCESS) {
+                std::fprintf(stderr,
+                    "[DXGK] CreateAllocation VMM allocate failed alloc[%u] size=%zu status=0x%08x; rolling back %zu allocation(s)\n",
+                    i, alloc_bytes, static_cast<uint32_t>(status), pending.size());
+                rollback();
+                // Public D3DKMTCreateAllocation contract documents
+                // STATUS_NO_MEMORY for insufficient system memory; VMM
+                // allocate returns that status.
+                return status;
             }
+            sys_mem = base;
+            alloc_bytes = region_size;
+            owned = true;
+            owned_regions.push_back({base, region_size});
         }
-        g_allocations.push_back({alloc, sys_mem, alloc_bytes, owned});
+        D3dkmtAllocationSlot slot{};
+        slot.handle = 0;
+        slot.resource = 0;
+        slot.device = req.device;
+        slot.data_va = sys_mem;
+        slot.data_size = owned ? alloc_bytes : (primary ? primary_bytes : alloc_bytes);
+        slot.owned = owned;
+        slot.primary = primary;
+        slot.vidpn_source_id = vidpn_source_id;
+        slot.allocation_flags = alloc_flags;
+        slot.width = width;
+        slot.height = height;
+        slot.pitch = pitch;
+        slot.format = format;
+        pending.push_back(slot);
+    }
+    auto resource_handle_in_use = [](uint32_t handle) {
+        for (const auto &r : g_resources) {
+            if (r.handle == handle)
+                return true;
+        }
+        return false;
+    };
+    auto fresh_handle = [&](uint32_t avoid1, uint32_t avoid2) {
+        for (;;) {
+            const uint32_t handle = g_next_resource++;
+            if (handle == 0 || handle == avoid1 || handle == avoid2 ||
+                resource_handle_in_use(handle))
+                continue;
+            return handle;
+        }
+    };
+    uint32_t resource_handle = req.resource;
+    if (create_resource)
+        resource_handle = fresh_handle(req.resource, 0);
+    const bool nt_security_sharing = (req.flags & kNtSecuritySharing) != 0;
+    uint32_t global_share = 0;
+    if (create_shared && !nt_security_sharing)
+        global_share = fresh_handle(resource_handle, req.global_share);
+    if (create_resource)
+        g_resources.push_back({resource_handle, req.device,
+            create_shared, false, false, nt_security_sharing});
+    req.resource = resource_handle;
+    req.global_share = global_share;
+    auto allocation_handle_in_use = [](uint32_t handle) {
+        for (const auto &a : g_allocations) {
+            if (a.handle == handle)
+                return true;
+        }
+        return false;
+    };
+    for (uint32_t i = 0; i < pending.size(); ++i) {
+        uint32_t alloc = 0;
+        for (;;) {
+            alloc = g_next_allocation++;
+            if (alloc != 0 && !allocation_handle_in_use(alloc))
+                break;
+        }
+        pending[i].handle = alloc;
+        pending[i].resource = resource_handle;
+        g_allocations.push_back(pending[i]);
+        std::memcpy(req.allocation_info + i * stride, &alloc, sizeof(alloc));
         if (SyscallTable::instance().trace_enabled())
             std::fprintf(stderr,
-                "[DXGK]   alloc[%u] handle=0x%x va=0x%llx owned=%d\n",
-                i, alloc, static_cast<unsigned long long>(sys_mem), owned ? 1 : 0);
+                "[DXGK]   alloc[%u] handle=0x%x va=0x%llx owned=%d primary=%d geometry=%ux%u pitch=%u fmt=%u\n",
+                i, alloc, static_cast<unsigned long long>(pending[i].data_va),
+                pending[i].owned ? 1 : 0, pending[i].primary ? 1 : 0,
+                pending[i].width, pending[i].height, pending[i].pitch,
+                pending[i].format);
     }
     std::memcpy(user_request, &req, sizeof(req));
     if (SyscallTable::instance().trace_enabled())
         std::fprintf(stderr,
-            "[DXGK] CreateAllocation device=0x%x flags=0x%x num=%u -> res=0x%x\n",
-            req.device, req.flags, req.num_allocations, req.resource);
+            "[DXGK] CreateAllocation device=0x%x flags=0x%x num=%u -> res=0x%x share=0x%x\n",
+            req.device, req.flags, req.num_allocations, req.resource,
+            req.global_share);
     return STATUS_SUCCESS;
 }
 
@@ -1016,7 +1694,7 @@ NTSTATUS sys_NtGdiDdDDILock(TrapFrame &tf) {
     {
         std::lock_guard<std::mutex> lock(g_dxgk_mu);
         for (const auto &a : g_allocations) {
-            if (a.handle == req.allocation) {
+            if (a.handle == req.allocation && a.device == req.device) {
                 data_va = a.data_va;
                 break;
             }
@@ -1033,7 +1711,647 @@ NTSTATUS sys_NtGdiDdDDILock(TrapFrame &tf) {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtGdiDdDDIUnlock(TrapFrame & /*tf*/) {
+NTSTATUS sys_NtGdiDdDDIUnlock(TrapFrame &tf) {
+    const auto *user_request =
+        reinterpret_cast<const D3dkmtUnlock *>(arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtUnlock req{};
+    std::memcpy(&req, user_request, sizeof(req));
+    if (req.num_allocations == 0) {
+        std::fprintf(stderr,
+            "[DXGK] Unlock invalid num_allocations=0 device=0x%x\n",
+            req.device);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!req.allocations ||
+        !readable_user_buffer(req.allocations,
+            req.num_allocations * sizeof(uint32_t))) {
+        std::fprintf(stderr,
+            "[DXGK] Unlock invalid allocations=%p count=%u\n",
+            req.allocations, req.num_allocations);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        bool device_ok = false;
+        for (const auto &d : g_devices) {
+            if (d.handle == req.device) {
+                device_ok = true;
+                break;
+            }
+        }
+        if (!device_ok) {
+            std::fprintf(stderr,
+                "[DXGK] Unlock invalid device=0x%x\n", req.device);
+            return STATUS_INVALID_HANDLE;
+        }
+        for (uint32_t i = 0; i < req.num_allocations; ++i) {
+            uint32_t handle = 0;
+            std::memcpy(&handle,
+                reinterpret_cast<const uint8_t *>(req.allocations) +
+                    i * sizeof(uint32_t),
+                sizeof(handle));
+            bool handle_ok = false;
+            for (const auto &a : g_allocations) {
+                if (a.handle != handle)
+                    continue;
+                if (a.device != req.device) {
+                    std::fprintf(stderr,
+                        "[DXGK] Unlock allocation=0x%x device mismatch device=0x%x\n",
+                        handle, req.device);
+                    return STATUS_INVALID_HANDLE;
+                }
+                handle_ok = true;
+                break;
+            }
+            if (!handle_ok) {
+                std::fprintf(stderr,
+                    "[DXGK] Unlock invalid allocation=0x%x device=0x%x\n",
+                    handle, req.device);
+                return STATUS_INVALID_HANDLE;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiDdDDIPresent(TrapFrame &tf) {
+    auto *user_request = reinterpret_cast<D3dkmtPresent *>(arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)) ||
+        !writable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtPresent req{};
+    std::memcpy(&req, user_request, sizeof(req));
+    uint32_t context_device = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        bool ok = false;
+        for (const auto &d : g_devices) {
+            if (d.handle == req.context) {
+                ok = true;
+                context_device = d.handle;
+                break;
+            }
+        }
+        if (!ok) {
+            for (const auto &c : g_contexts) {
+                if (c.handle == req.context) {
+                    ok = true;
+                    context_device = c.device;
+                    break;
+                }
+            }
+        }
+        if (!ok) return STATUS_INVALID_HANDLE;
+    }
+    if (req.destination != 0) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported hDestination=0x%x: destination allocation present is not implemented\n",
+            req.destination);
+        return STATUS_NOT_SUPPORTED;
+    }
+    const uint32_t flags = req.present_flags;
+    if (flags & ~kPresentSupportedFlags) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported flags=0x%x (supported=0x%x)\n",
+            flags & ~kPresentSupportedFlags, kPresentSupportedFlags);
+        return STATUS_NOT_SUPPORTED;
+    }
+    const uint32_t modes = flags & (kPresentBlt | kPresentColorFill | kPresentFlip);
+    const bool redirected_flip = (flags & kPresentRedirectedFlip) != 0;
+    if (redirected_flip) {
+        if (modes != 0) {
+            std::fprintf(stderr,
+                "[DXGK] Present RedirectedFlip cannot combine with Blt/ColorFill/Flip flags=0x%x\n",
+                flags);
+            return STATUS_INVALID_PARAMETER;
+        }
+    } else if (modes != kPresentBlt && modes != kPresentColorFill &&
+        modes != kPresentFlip) {
+        std::fprintf(stderr,
+            "[DXGK] Present needs exactly one of Blt/ColorFill/Flip, got flags=0x%x\n", flags);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.flip_interval > 5u)
+        return STATUS_INVALID_PARAMETER;
+    if (req.broadcast_context_count > 64u)
+        return STATUS_INVALID_PARAMETER;
+    if (req.broadcast_context_count != 0) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported BroadcastContextCount=%u: broadcast present is not implemented\n",
+            req.broadcast_context_count);
+        return STATUS_NOT_SUPPORTED;
+    }
+    // Present completes synchronously, so there is no queue to throttle; the
+    // optional handle must still be a valid NT semaphore.
+    if (req.present_limit_semaphore != 0) {
+        auto sem = ObjectManager::instance().get(
+            static_cast<HANDLE>(req.present_limit_semaphore));
+        if (!sem || sem->type != NtObjectType::Semaphore) {
+            std::fprintf(stderr,
+                "[DXGK] Present invalid PresentLimitSemaphore=0x%llx\n",
+                static_cast<unsigned long long>(req.present_limit_semaphore));
+            return STATUS_INVALID_HANDLE;
+        }
+    }
+    if (req.present_regions != nullptr) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported pPresentRegions: present regions are not implemented\n");
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (req.broadcast_src_allocation || req.broadcast_dst_allocation) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported broadcast allocation pointers\n");
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (req.private_driver_size > 0 &&
+        (!req.private_driver_data ||
+        !readable_user_buffer(req.private_driver_data, req.private_driver_size)))
+        return STATUS_ACCESS_VIOLATION;
+
+    // Rotate is a no-op while the Win32k output orientation is identity.
+    if (req.window != 0) {
+        if (!Win32kState::instance().window_exists(req.window)) {
+            std::fprintf(stderr,
+                "[DXGK] Present unknown hwnd=0x%llx\n",
+                static_cast<unsigned long long>(req.window));
+            return STATUS_INVALID_HANDLE;
+        }
+        if (req.vidpn_source_id != 0) {
+            std::fprintf(stderr,
+                "[DXGK] Present unsupported window VidPnSourceId=%u\n",
+                req.vidpn_source_id);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (flags & kPresentDstRectValid) {
+            std::fprintf(stderr,
+                "[DXGK] Present unsupported window DstRect: only full client area is implemented\n");
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (modes == kPresentFlip) {
+            std::fprintf(stderr,
+                "[DXGK] Present unsupported window Flip without RedirectedFlip\n");
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (redirected_flip) {
+            if (req.sub_rect_cnt != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported RedirectedFlip SubRectCnt=%u\n",
+                    req.sub_rect_cnt);
+                return STATUS_NOT_SUPPORTED;
+            }
+            const auto &hist = req.present_history_token;
+            if (hist.model != 2 || hist.token_size != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported RedirectedFlip token model=%u size=%u\n",
+                    hist.model, hist.token_size);
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (hist.composition_binding_id != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported RedirectedFlip binding=%llu\n",
+                    static_cast<unsigned long long>(hist.composition_binding_id));
+                return STATUS_NOT_SUPPORTED;
+            }
+            D3dkmtFlipModelPht pht{};
+            std::memcpy(&pht, hist.token, sizeof(pht));
+            if (!pht.logical_surface) {
+                std::fprintf(stderr,
+                    "[DXGK] Present RedirectedFlip missing logical surface\n");
+                return STATUS_INVALID_HANDLE;
+            }
+            auto surface = ObjectManager::instance().get(
+                static_cast<HANDLE>(pht.logical_surface));
+            if (!surface || surface->type != NtObjectType::CompositionSurface) {
+                std::fprintf(stderr,
+                    "[DXGK] Present RedirectedFlip invalid logical surface=0x%llx\n",
+                    static_cast<unsigned long long>(pht.logical_surface));
+                return STATUS_INVALID_HANDLE;
+            }
+            uint64_t sync_handle = 0;
+            std::memcpy(&sync_handle, pht.payload, sizeof(sync_handle));
+            if (sync_handle) {
+                auto shared_sync =
+                    ObjectManager::instance().get(static_cast<HANDLE>(sync_handle));
+                if (!shared_sync ||
+                    shared_sync->type != NtObjectType::DxgkSharedObject) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present RedirectedFlip invalid hSyncObject=0x%llx\n",
+                        static_cast<unsigned long long>(sync_handle));
+                    return STATUS_INVALID_HANDLE;
+                }
+            }
+            if (pht.flags != 0 || pht.rotation != 1 || pht.color_space != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported RedirectedFlip token flags=0x%x rotation=%u colorspace=%u\n",
+                    pht.flags, pht.rotation, pht.color_space);
+                return STATUS_NOT_SUPPORTED;
+            }
+            static const uint32_t kIdentityTransform[6] = {
+                0x3f800000u, 0u, 0u, 0x3f800000u, 0u, 0u
+            };
+            for (int i = 0; i < 6; ++i) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &pht.transform[i], sizeof(bits));
+                if (bits != kIdentityTransform[i]) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present unsupported RedirectedFlip transform\n");
+                    return STATUS_NOT_SUPPORTED;
+                }
+            }
+            if (pht.target_rect.left != 0 || pht.target_rect.top != 0 ||
+                pht.target_rect.right != 0 || pht.target_rect.bottom != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported RedirectedFlip TargetRect\n");
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (pht.source_rect.left != 0 || pht.source_rect.top != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported RedirectedFlip SourceRect origin (%d,%d)\n",
+                    pht.source_rect.left, pht.source_rect.top);
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (pht.source_rect.right <= 0 || pht.source_rect.bottom <= 0 ||
+                pht.source_rect.right > 16384 || pht.source_rect.bottom > 16384 ||
+                pht.dest_width == 0 || pht.dest_height == 0 ||
+                pht.dest_width > 16384 || pht.dest_height > 16384) {
+                std::fprintf(stderr,
+                    "[DXGK] Present invalid RedirectedFlip geometry src=%dx%d dst=%ux%u\n",
+                    pht.source_rect.right, pht.source_rect.bottom,
+                    pht.dest_width, pht.dest_height);
+                return STATUS_INVALID_PARAMETER;
+            }
+            const uint32_t src_w = static_cast<uint32_t>(pht.source_rect.right);
+            const uint32_t src_h = static_cast<uint32_t>(pht.source_rect.bottom);
+            if (pht.dest_width != src_w || pht.dest_height != src_h) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported RedirectedFlip scaling src=%ux%u dst=%ux%u\n",
+                    src_w, src_h, pht.dest_width, pht.dest_height);
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (pht.dirty_num_rects > 16) {
+                std::fprintf(stderr,
+                    "[DXGK] Present invalid RedirectedFlip dirty rect count=%u\n",
+                    pht.dirty_num_rects);
+                return STATUS_INVALID_PARAMETER;
+            }
+            for (uint32_t i = 0; i < pht.dirty_num_rects; ++i) {
+                const D3dkmtRect &r = pht.dirty_rects[i];
+                if (r.left < 0 || r.top < 0 ||
+                    r.right > pht.source_rect.right ||
+                    r.bottom > pht.source_rect.bottom ||
+                    r.left >= r.right || r.top >= r.bottom) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present invalid RedirectedFlip dirty rect (%d,%d)-(%d,%d)\n",
+                        r.left, r.top, r.right, r.bottom);
+                    return STATUS_INVALID_PARAMETER;
+                }
+            }
+            if ((flags & kPresentSrcRectValid) &&
+                (req.src_rect.left != pht.source_rect.left ||
+                req.src_rect.top != pht.source_rect.top ||
+                req.src_rect.right != pht.source_rect.right ||
+                req.src_rect.bottom != pht.source_rect.bottom)) {
+                std::fprintf(stderr,
+                    "[DXGK] Present RedirectedFlip SrcRect does not match token SourceRect\n");
+                return STATUS_INVALID_PARAMETER;
+            }
+            std::vector<uint32_t> pixels;
+            {
+                std::lock_guard<std::mutex> lock(g_dxgk_mu);
+                const D3dkmtAllocationSlot *slot = nullptr;
+                for (const auto &a : g_allocations) {
+                    if (a.handle == req.source) {
+                        slot = &a;
+                        break;
+                    }
+                }
+                if (!slot)
+                    return STATUS_INVALID_HANDLE;
+                if (slot->device != context_device) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present source alloc=0x%x belongs to device=0x%x, context device=0x%x\n",
+                        slot->handle, slot->device, context_device);
+                    return STATUS_INVALID_HANDLE;
+                }
+                if (slot->primary || slot->allocation_flags != 0) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present unsupported RedirectedFlip source alloc=0x%x flags=0x%x\n",
+                        slot->handle, slot->allocation_flags);
+                    return STATUS_NOT_SUPPORTED;
+                }
+                const uint64_t need64 = static_cast<uint64_t>(src_w) * 4u * src_h;
+                if (need64 > SIZE_MAX)
+                    return STATUS_INVALID_PARAMETER;
+                const size_t need = static_cast<size_t>(need64);
+                if (!slot->data_va || (slot->owned && slot->data_size < need) ||
+                    !readable_user_buffer(reinterpret_cast<const void *>(
+                        static_cast<uintptr_t>(slot->data_va)), need)) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present source alloc=0x%x has no readable %ux%u BGRA8 storage "
+                        "(va=0x%llx size=%zu need=%zu)\n",
+                        slot->handle, src_w, src_h,
+                        static_cast<unsigned long long>(slot->data_va),
+                        slot->data_size, need);
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                pixels.resize(need / sizeof(uint32_t));
+                std::memcpy(pixels.data(),
+                    reinterpret_cast<const void *>(
+                        static_cast<uintptr_t>(slot->data_va)), need);
+            }
+            if (!Win32kState::instance().present_dxgk_window_bgra(
+                    req.window, pixels.data(), src_h, src_w, 0, 0, src_w, src_h)) {
+                std::fprintf(stderr,
+                    "[DXGK] Present window RedirectedFlip failed hwnd=0x%llx\n",
+                    static_cast<unsigned long long>(req.window));
+                return STATUS_NOT_SUPPORTED;
+            }
+        } else if (modes == kPresentColorFill) {
+            if (req.source != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present window ColorFill requires hSource=0, got 0x%x\n",
+                    req.source);
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (req.sub_rect_cnt != 0) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported window ColorFill SubRectCnt=%u\n",
+                    req.sub_rect_cnt);
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (!Win32kState::instance().present_dxgk_window_fill(req.window, req.color)) {
+                std::fprintf(stderr,
+                    "[DXGK] Present window ColorFill failed hwnd=0x%llx\n",
+                    static_cast<unsigned long long>(req.window));
+                return STATUS_NOT_SUPPORTED;
+            }
+        } else {
+            std::vector<uint32_t> pixels;
+            uint32_t src_height = 0;
+            uint32_t src_pitch_px = 0;
+            int32_t src_x = 0, src_y = 0, src_w = 0, src_h = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_dxgk_mu);
+                const D3dkmtAllocationSlot *slot = nullptr;
+                for (const auto &a : g_allocations) {
+                    if (a.handle == req.source) {
+                        slot = &a;
+                        break;
+                    }
+                }
+                if (!slot)
+                    return STATUS_INVALID_HANDLE;
+                if (slot->device != context_device) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present source alloc=0x%x belongs to device=0x%x, context device=0x%x\n",
+                        slot->handle, slot->device, context_device);
+                    return STATUS_INVALID_HANDLE;
+                }
+                uint32_t source_width = slot->width;
+                uint32_t source_height = slot->height;
+                uint32_t source_pitch = slot->pitch;
+                if (slot->primary) {
+                    if (slot->vidpn_source_id != 0 || slot->allocation_flags != 1u ||
+                        slot->format != kD3dddiFmtA8R8G8B8 || slot->width == 0 ||
+                        slot->height == 0 || slot->pitch != slot->width * 4u) {
+                        std::fprintf(stderr,
+                            "[DXGK] Present unsupported source alloc=0x%x geometry/format "
+                            "(src=%u flags=0x%x %ux%u pitch=%u fmt=%u)\n",
+                            slot->handle, slot->vidpn_source_id, slot->allocation_flags,
+                            slot->width, slot->height, slot->pitch, slot->format);
+                        return STATUS_NOT_SUPPORTED;
+                    }
+                } else {
+                    // Non-primary allocations carry no public geometry/format;
+                    // SrcRect from the origin declares tight BGRA8 storage.
+                    if (slot->allocation_flags != 0) {
+                        std::fprintf(stderr,
+                            "[DXGK] Present unsupported non-primary source alloc=0x%x flags=0x%x\n",
+                            slot->handle, slot->allocation_flags);
+                        return STATUS_NOT_SUPPORTED;
+                    }
+                    if (!(flags & kPresentSrcRectValid) ||
+                        req.src_rect.left != 0 || req.src_rect.top != 0 ||
+                        req.src_rect.right <= 0 || req.src_rect.bottom <= 0) {
+                        std::fprintf(stderr,
+                            "[DXGK] Present unsupported source alloc=0x%x: non-primary windowed "
+                            "source requires SrcRect starting at origin\n", slot->handle);
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    if (req.src_rect.right > 16384 || req.src_rect.bottom > 16384) {
+                        std::fprintf(stderr,
+                            "[DXGK] Present invalid non-primary SrcRect %dx%d\n",
+                            req.src_rect.right, req.src_rect.bottom);
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    source_width = static_cast<uint32_t>(req.src_rect.right);
+                    source_height = static_cast<uint32_t>(req.src_rect.bottom);
+                    source_pitch = source_width * 4u;
+                }
+                D3dkmtRect src{0, 0, static_cast<int32_t>(source_width),
+                    static_cast<int32_t>(source_height)};
+                if (flags & kPresentSrcRectValid)
+                    src = req.src_rect;
+                if (src.left < 0 || src.top < 0 ||
+                    src.right > static_cast<int32_t>(source_width) ||
+                    src.bottom > static_cast<int32_t>(source_height) ||
+                    src.left >= src.right || src.top >= src.bottom) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present invalid SrcRect (%d,%d)-(%d,%d) for %ux%u\n",
+                        src.left, src.top, src.right, src.bottom,
+                        source_width, source_height);
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if (req.sub_rect_cnt > 1u) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present unsupported SubRectCnt=%u: only one full-source subrect is implemented\n",
+                        req.sub_rect_cnt);
+                    return STATUS_NOT_SUPPORTED;
+                }
+                if (req.sub_rect_cnt == 1u) {
+                    if (!req.src_sub_rects ||
+                        !readable_user_buffer(req.src_sub_rects, sizeof(D3dkmtRect)))
+                        return STATUS_ACCESS_VIOLATION;
+                    D3dkmtRect sub{};
+                    std::memcpy(&sub, req.src_sub_rects, sizeof(sub));
+                    if (sub.left != src.left || sub.top != src.top ||
+                        sub.right != src.right || sub.bottom != src.bottom) {
+                        std::fprintf(stderr,
+                            "[DXGK] Present unsupported subrect (%d,%d)-(%d,%d) != source "
+                            "rect (%d,%d)-(%d,%d)\n",
+                            sub.left, sub.top, sub.right, sub.bottom,
+                            src.left, src.top, src.right, src.bottom);
+                        return STATUS_NOT_SUPPORTED;
+                    }
+                }
+                const uint64_t need64 = static_cast<uint64_t>(source_pitch) * source_height;
+                if (need64 > SIZE_MAX) return STATUS_INVALID_PARAMETER;
+                const size_t need = static_cast<size_t>(need64);
+                if (!slot->data_va || (slot->owned && slot->data_size < need) ||
+                    !readable_user_buffer(reinterpret_cast<const void *>(
+                        static_cast<uintptr_t>(slot->data_va)), need)) {
+                    std::fprintf(stderr,
+                        "[DXGK] Present source alloc=0x%x has no readable %ux%u BGRA8 storage "
+                        "(va=0x%llx size=%zu need=%zu)\n",
+                        slot->handle, source_width, source_height,
+                        static_cast<unsigned long long>(slot->data_va), slot->data_size, need);
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                pixels.resize(need / sizeof(uint32_t));
+                std::memcpy(pixels.data(),
+                    reinterpret_cast<const void *>(static_cast<uintptr_t>(slot->data_va)), need);
+                src_height = source_height;
+                src_pitch_px = source_pitch / 4u;
+                src_x = src.left;
+                src_y = src.top;
+                src_w = src.right - src.left;
+                src_h = src.bottom - src.top;
+            }
+            if (!Win32kState::instance().present_dxgk_window_bgra(req.window, pixels.data(),
+                    src_height, src_pitch_px, src_x, src_y, src_w, src_h)) {
+                std::fprintf(stderr,
+                    "[DXGK] Present window Blt failed hwnd=0x%llx\n",
+                    static_cast<unsigned long long>(req.window));
+                return STATUS_NOT_SUPPORTED;
+            }
+        }
+        Win32kState::instance().present_frame(true);
+        req.optimize_for_composition = 0;
+        std::memcpy(user_request, &req, sizeof(req));
+        if (SyscallTable::instance().trace_enabled())
+            std::fprintf(stderr,
+                "[DXGK] Present window hwnd=0x%llx ctx=0x%x flags=0x%x src=0x%x color=0x%x\n",
+                static_cast<unsigned long long>(req.window), req.context, flags,
+                req.source, req.color);
+        return STATUS_SUCCESS;
+    }
+
+    if (redirected_flip) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported fullscreen RedirectedFlip\n");
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (req.vidpn_source_id != 0) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported VidPnSourceId=%u (only source 0 is backed by Win32k desktop)\n",
+            req.vidpn_source_id);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (req.sub_rect_cnt != 0) {
+        std::fprintf(stderr,
+            "[DXGK] Present unsupported SubRectCnt=%u: sub-rect presents are not implemented\n",
+            req.sub_rect_cnt);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    const uint32_t fb_w = Win32kState::instance().width();
+    const uint32_t fb_h = Win32kState::instance().height();
+    D3dkmtRect dst{0, 0, static_cast<int32_t>(fb_w), static_cast<int32_t>(fb_h)};
+    if (flags & kPresentDstRectValid)
+        dst = req.dst_rect;
+    if (dst.left < 0 || dst.top < 0 || dst.right > static_cast<int32_t>(fb_w) ||
+        dst.bottom > static_cast<int32_t>(fb_h) || dst.left >= dst.right ||
+        dst.top >= dst.bottom) {
+        std::fprintf(stderr,
+            "[DXGK] Present invalid DstRect (%d,%d)-(%d,%d) for %ux%u\n",
+            dst.left, dst.top, dst.right, dst.bottom, fb_w, fb_h);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const bool color_fill = modes == kPresentColorFill;
+    if (color_fill) {
+        Win32kState::instance().present_dxgk_fill(req.color, dst.left, dst.top,
+            dst.right - dst.left, dst.bottom - dst.top);
+    } else {
+        std::vector<uint32_t> pixels;
+        uint32_t src_height = 0;
+        uint32_t src_pitch_px = 0;
+        int32_t src_x = 0, src_y = 0, src_w = 0, src_h = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_dxgk_mu);
+            const D3dkmtAllocationSlot *slot = nullptr;
+            for (const auto &a : g_allocations) {
+                if (a.handle == req.source) {
+                    slot = &a;
+                    break;
+                }
+            }
+            if (!slot)
+                return STATUS_INVALID_HANDLE;
+            if (slot->device != context_device) {
+                std::fprintf(stderr,
+                    "[DXGK] Present source alloc=0x%x belongs to device=0x%x, context device=0x%x\n",
+                    slot->handle, slot->device, context_device);
+                return STATUS_INVALID_HANDLE;
+            }
+            if (!slot->primary) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported source alloc=0x%x: non-primary allocation geometry/format unknown "
+                    "(public D3DDDI_ALLOCATIONINFO has no width/height/pitch/format; pPrivateDriverData is opaque)\n",
+                    slot->handle);
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (slot->vidpn_source_id != 0 || slot->allocation_flags != 1u ||
+                slot->format != kD3dddiFmtA8R8G8B8 || slot->width == 0 || slot->height == 0 ||
+                slot->pitch != slot->width * 4u) {
+                std::fprintf(stderr,
+                    "[DXGK] Present unsupported source alloc=0x%x: geometry/format unsupported "
+                    "(src=%u flags=0x%x %ux%u pitch=%u fmt=%u)\n",
+                    slot->handle, slot->vidpn_source_id, slot->allocation_flags,
+                    slot->width, slot->height, slot->pitch, slot->format);
+                return STATUS_NOT_SUPPORTED;
+            }
+            D3dkmtRect src{0, 0, static_cast<int32_t>(slot->width),
+                static_cast<int32_t>(slot->height)};
+            if (flags & kPresentSrcRectValid)
+                src = req.src_rect;
+            if (src.left < 0 || src.top < 0 || src.right > static_cast<int32_t>(slot->width) ||
+                src.bottom > static_cast<int32_t>(slot->height) || src.left >= src.right ||
+                src.top >= src.bottom) {
+                std::fprintf(stderr,
+                    "[DXGK] Present invalid SrcRect (%d,%d)-(%d,%d) for %ux%u\n",
+                    src.left, src.top, src.right, src.bottom, slot->width, slot->height);
+                return STATUS_INVALID_PARAMETER;
+            }
+            const size_t need = static_cast<size_t>(slot->pitch) * slot->height;
+            if (!slot->data_va || (slot->owned && slot->data_size < need) ||
+                !readable_user_buffer(reinterpret_cast<const void *>(
+                    static_cast<uintptr_t>(slot->data_va)), need)) {
+                std::fprintf(stderr,
+                    "[DXGK] Present source alloc=0x%x has no readable %ux%u BGRA8 storage "
+                    "(va=0x%llx size=%zu need=%zu)\n",
+                    slot->handle, slot->width, slot->height,
+                    static_cast<unsigned long long>(slot->data_va), slot->data_size, need);
+                return STATUS_ACCESS_VIOLATION;
+            }
+            pixels.resize(need / sizeof(uint32_t));
+            std::memcpy(pixels.data(),
+                reinterpret_cast<const void *>(static_cast<uintptr_t>(slot->data_va)), need);
+            src_height = slot->height;
+            src_pitch_px = slot->pitch / 4u;
+            src_x = src.left;
+            src_y = src.top;
+            src_w = src.right - src.left;
+            src_h = src.bottom - src.top;
+        }
+        Win32kState::instance().present_dxgk_bgra(pixels.data(), src_height, src_pitch_px,
+            src_x, src_y, src_w, src_h,
+            dst.left, dst.top, static_cast<uint32_t>(dst.right - dst.left),
+            static_cast<uint32_t>(dst.bottom - dst.top));
+    }
+    Win32kState::instance().present_frame(true);
+    req.optimize_for_composition = 0;
+    std::memcpy(user_request, &req, sizeof(req));
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DXGK] Present ctx=0x%x flags=0x%x src=0x%x dst=(%d,%d)-(%d,%d)\n",
+            req.context, flags, req.source, dst.left, dst.top, dst.right, dst.bottom);
     return STATUS_SUCCESS;
 }
 
@@ -1041,27 +2359,428 @@ NTSTATUS sys_NtGdiDdDDIGetDeviceState(TrapFrame &tf) {
     auto *user_request = reinterpret_cast<D3dkmtGetDeviceState *>(arg_at(tf, 0));
     if (!user_request)
         return STATUS_INVALID_PARAMETER;
-    if (!readable_user_buffer(user_request, 12) ||
-        !writable_user_buffer(user_request, 12))
+    if (!readable_user_buffer(user_request, sizeof(*user_request)) ||
+        !writable_user_buffer(user_request, sizeof(*user_request)))
         return STATUS_ACCESS_VIOLATION;
-    uint32_t state_type = 0;
-    std::memcpy(&state_type, reinterpret_cast<const uint8_t *>(user_request) + 4, 4);
-    if (state_type == 1u) { // D3DKMT_DEVICESTATE_EXECUTION -> ACTIVE
-        const uint32_t active = 1u;
-        std::memcpy(reinterpret_cast<uint8_t *>(user_request) + 8, &active, 4);
-    } else {
-        const uint32_t zero = 0u;
-        std::memcpy(reinterpret_cast<uint8_t *>(user_request) + 8, &zero, 4);
+    if (reinterpret_cast<uintptr_t>(user_request) &
+        (alignof(D3dkmtGetDeviceState) - 1u)) {
+        std::fprintf(stderr,
+            "[DXGK] GetDeviceState misaligned request=%p\n",
+            static_cast<void *>(user_request));
+        return static_cast<NTSTATUS>(0x80000002u);
     }
+    D3dkmtGetDeviceState req{};
+    std::memcpy(&req, user_request, sizeof(req));
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        bool device_ok = false;
+        for (const auto &d : g_devices) {
+            if (d.handle == req.device) {
+                device_ok = true;
+                break;
+            }
+        }
+        if (!device_ok) {
+            std::fprintf(stderr,
+                "[DXGK] GetDeviceState invalid device=0x%x\n", req.device);
+            return STATUS_INVALID_HANDLE;
+        }
+    }
+    if (req.state_type != 1u) {
+        if (req.state_type >= 2u && req.state_type <= 6u) {
+            std::fprintf(stderr,
+                "[DXGK] GetDeviceState unsupported state_type=%u\n",
+                req.state_type);
+            return STATUS_NOT_SUPPORTED;
+        }
+        std::fprintf(stderr,
+            "[DXGK] GetDeviceState invalid state_type=%u\n",
+            req.state_type);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const uint32_t active = 1u; // D3DKMT_DEVICEEXECUTION_ACTIVE
+    std::memcpy(reinterpret_cast<uint8_t *>(user_request) +
+        offsetof(D3dkmtGetDeviceState, state.state_value),
+        &active, sizeof(active));
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtGdiDdDDIDestroyAllocation(TrapFrame & /*tf*/) {
+NTSTATUS sys_NtGdiDdDDIConfigureSharedResource(TrapFrame &tf) {
+    auto *user_request =
+        reinterpret_cast<D3dkmtConfigureSharedResource *>(arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtConfigureSharedResource req{};
+    std::memcpy(&req, user_request, sizeof(req));
+    if (req.is_dwm > 1 || req.allow_access > 1)
+        return STATUS_INVALID_PARAMETER;
+    if (!req.is_dwm && !req.process)
+        return STATUS_INVALID_PARAMETER;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        for (auto &r : g_resources) {
+            if (r.handle == req.resource && r.device == req.device) {
+                r.access_configured = true;
+                r.allow_access = req.allow_access != 0;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found)
+        return STATUS_INVALID_HANDLE;
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DXGK] ConfigureSharedResource dev=0x%x res=0x%x dwm=%u proc=%p allow=%u\n",
+            req.device, req.resource, req.is_dwm, req.process,
+            req.allow_access);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtGdiDdDDIDestroyAllocation2(TrapFrame & /*tf*/) {
+// Win11 win32u resolves CreateSynchronizationObject* to INFO2 layout.
+NTSTATUS sys_NtGdiDdDDICreateSynchronizationObject(TrapFrame &tf) {
+    auto *user_request =
+        reinterpret_cast<D3dkmtCreateSynchronizationObject *>(arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)) ||
+        !writable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtCreateSynchronizationObject req{};
+    std::memcpy(&req, user_request, sizeof(req));
+    constexpr uint32_t kMutex = 1;
+    constexpr uint32_t kSemaphore = 2;
+    constexpr uint32_t kFence = 3;
+    constexpr uint32_t kFlagShared = 1u << 0;
+    constexpr uint32_t kFlagNtSecuritySharing = 1u << 1;
+    constexpr uint32_t kFlagCrossAdapter = 1u << 2;
+    constexpr uint32_t kFlagTopOfPipeline = 1u << 3;
+    constexpr uint32_t kFlagNoSignal = 1u << 4;
+    constexpr uint32_t kFlagNoWait = 1u << 5;
+    constexpr uint32_t kFlagNoSignalMaxValueOnTdr = 1u << 6;
+    constexpr uint32_t kFlagNoGPUAccess = 1u << 7;
+    constexpr uint32_t kFlagSignalByKmd = 1u << 8;
+    constexpr uint32_t kFlagUnused = 1u << 9;
+    constexpr uint32_t kFlagUnwaitCpuWaitersOnlyOnDestroy = 1u << 10;
+    constexpr uint32_t kFlagReserved0 = 0x80000000u;
+    constexpr uint32_t kKnownFlags = kFlagShared | kFlagNtSecuritySharing |
+        kFlagCrossAdapter | kFlagTopOfPipeline | kFlagNoSignal | kFlagNoWait |
+        kFlagNoSignalMaxValueOnTdr | kFlagNoGPUAccess | kFlagSignalByKmd |
+        kFlagUnused | kFlagUnwaitCpuWaitersOnlyOnDestroy | kFlagReserved0;
+    // Win11 D3D11 sets Reserved0 (bit31) with Shared|NtSecuritySharing.
+    constexpr uint32_t kSupportedFlags =
+        kFlagShared | kFlagNtSecuritySharing | kFlagReserved0;
+    constexpr uint32_t kUnsupportedFlags = kKnownFlags & ~kSupportedFlags;
+    const uint32_t info_flags = req.info.flags;
+    if (info_flags & ~kKnownFlags)
+        return STATUS_INVALID_PARAMETER;
+    if (info_flags & kFlagUnused)
+        return STATUS_INVALID_PARAMETER;
+    const bool shared = (info_flags & kFlagShared) != 0;
+    const bool nt_security_sharing =
+        (info_flags & kFlagNtSecuritySharing) != 0;
+    if (nt_security_sharing && !shared)
+        return STATUS_INVALID_PARAMETER;
+    if ((info_flags & kFlagReserved0) && !(shared && nt_security_sharing))
+        return STATUS_INVALID_PARAMETER;
+    if ((info_flags & (kFlagNoSignal | kFlagNoWait)) ==
+        (kFlagNoSignal | kFlagNoWait))
+        return STATUS_INVALID_PARAMETER;
+    if (req.info.type == kMutex) {
+    } else if (req.info.type == kSemaphore) {
+        if (req.info.u.semaphore.max_count == 0 ||
+            req.info.u.semaphore.initial_count >
+                req.info.u.semaphore.max_count)
+            return STATUS_INVALID_PARAMETER;
+    } else if (req.info.type == kFence) {
+    } else {
+        std::fprintf(stderr,
+            "[DXGK] CreateSynchronizationObject unsupported type=%u\n",
+            req.info.type);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    const uint32_t unsupported_flags = info_flags & kUnsupportedFlags;
+    if (unsupported_flags) {
+        if (unsupported_flags & (kFlagTopOfPipeline | kFlagNoSignal |
+                kFlagNoWait | kFlagNoSignalMaxValueOnTdr | kFlagNoGPUAccess |
+                kFlagSignalByKmd))
+            return STATUS_INVALID_PARAMETER;
+        std::fprintf(stderr,
+            "[DXGK] CreateSynchronizationObject unsupported flags=0x%x type=%u\n",
+            unsupported_flags, req.info.type);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    uint32_t handle = 0;
+    uint32_t shared_handle = 0;
+    const bool legacy_shared = shared && !nt_security_sharing;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        bool device_ok = false;
+        for (const auto &d : g_devices) {
+            if (d.handle == req.device) {
+                device_ok = true;
+                break;
+            }
+        }
+        if (!device_ok)
+            return STATUS_INVALID_HANDLE;
+        for (;;) {
+            handle = g_next_sync_object++;
+            bool used = false;
+            for (const auto &o : g_sync_objects) {
+                if (o.handle == handle) {
+                    used = true;
+                    break;
+                }
+            }
+            if (handle != 0 && !used)
+                break;
+        }
+        if (legacy_shared) {
+            for (;;) {
+                shared_handle = g_next_shared_sync_object++;
+                bool used = false;
+                for (const auto &o : g_sync_objects) {
+                    if (o.shared_handle == shared_handle) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (shared_handle != 0 && shared_handle != handle &&
+                    !used)
+                    break;
+            }
+        }
+        D3dkmtSynchronizationObjectSlot slot{};
+        slot.handle = handle;
+        slot.device = req.device;
+        slot.type = req.info.type;
+        slot.shared_handle = shared_handle;
+        slot.shared = shared;
+        slot.nt_security_sharing = nt_security_sharing;
+        g_sync_objects.push_back(slot);
+    }
+    req.info.shared_handle = legacy_shared ? shared_handle : 0;
+    req.sync_object = handle;
+    std::memcpy(user_request, &req, sizeof(req));
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DXGK] CreateSynchronizationObject dev=0x%x type=%u flags=0x%x -> sync=0x%x share=0x%x\n",
+            req.device, req.info.type, req.info.flags, handle,
+            shared_handle);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiDdDDIDestroySynchronizationObject(TrapFrame &tf) {
+    const auto *user_request =
+        reinterpret_cast<const D3dkmtDestroySynchronizationObject *>(
+            arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtDestroySynchronizationObject req{};
+    std::memcpy(&req, user_request, sizeof(req));
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        for (auto it = g_sync_objects.begin(); it != g_sync_objects.end();
+            ++it) {
+            if (it->handle == req.sync_object) {
+                g_sync_objects.erase(it);
+                found = true;
+                break;
+            }
+        }
+    }
+    return found ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS sys_NtGdiDdDDIShareObjects(TrapFrame &tf) {
+    const uint32_t count = static_cast<uint32_t>(arg_at(tf, 0));
+    const auto *handles =
+        reinterpret_cast<const uint32_t *>(arg_at(tf, 1));
+    const void *attr = reinterpret_cast<const void *>(arg_at(tf, 2));
+    const uint32_t access = static_cast<uint32_t>(arg_at(tf, 3));
+    auto *out = reinterpret_cast<HANDLE *>(arg_at(tf, 4));
+    if (!handles || !out)
+        return STATUS_INVALID_PARAMETER;
+    if (count != 1 && count != 3)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(handles, count * sizeof(uint32_t)) ||
+        !writable_user_buffer(out, sizeof(HANDLE)))
+        return STATUS_ACCESS_VIOLATION;
+    if (attr && !readable_user_buffer(attr, 48))
+        return STATUS_ACCESS_VIOLATION;
+    uint32_t in[3] = {};
+    std::memcpy(in, handles, count * sizeof(uint32_t));
+    if (count == 3) {
+        std::fprintf(stderr,
+            "[DXGK] ShareObjects count=3 unsupported\n");
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    bool found = false;
+    const char *kind = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        for (const auto &o : g_sync_objects) {
+            if (o.handle == in[0] && o.shared &&
+                o.nt_security_sharing) {
+                found = true;
+                kind = "sync";
+                break;
+            }
+        }
+        if (!found) {
+            for (const auto &r : g_resources) {
+                if (r.handle == in[0] && r.shared &&
+                    r.nt_security_sharing) {
+                    found = true;
+                    kind = "res";
+                    break;
+                }
+            }
+        }
+    }
+    if (!found)
+        return STATUS_INVALID_PARAMETER;
+    auto obj = std::make_shared<NtObject>();
+    obj->type = NtObjectType::DxgkSharedObject;
+    const HANDLE handle = ObjectManager::instance().insert(obj, access);
+    std::memcpy(out, &handle, sizeof(handle));
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DXGK] ShareObjects count=1 handle=0x%x kind=%s access=0x%x -> nt=%p\n",
+            in[0], kind, access, reinterpret_cast<void *>(handle));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS destroy_allocation_impl(TrapFrame &tf, bool is_v2) {
+    auto *user_request =
+        reinterpret_cast<D3dkmtDestroyAllocation2 *>(arg_at(tf, 0));
+    if (!user_request)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_request, sizeof(*user_request)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtDestroyAllocation2 req{};
+    std::memcpy(&req, user_request, sizeof(req));
+    if (!is_v2)
+        req.flags = 0;
+    std::vector<uint32_t> handles;
+    if (req.allocation_count > 0) {
+        if (!req.allocation_list ||
+            !readable_user_buffer(req.allocation_list, req.allocation_count * sizeof(uint32_t)))
+            return STATUS_ACCESS_VIOLATION;
+        handles.resize(req.allocation_count);
+        std::memcpy(handles.data(), req.allocation_list,
+            req.allocation_count * sizeof(uint32_t));
+    }
+    if (req.resource == 0 && handles.empty())
+        return STATUS_INVALID_PARAMETER;
+    if (is_v2 && (req.flags & ~kDestroyAllocation2SupportedFlags)) {
+        if (SyscallTable::instance().trace_enabled())
+            std::fprintf(stderr,
+                "[DXGK] DestroyAllocation2 unsupported flags=0x%x\n", req.flags);
+        return STATUS_INVALID_PARAMETER;
+    }
+    struct FreedSlot {
+        uint64_t va;
+        size_t size;
+    };
+    std::vector<FreedSlot> freed;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        bool device_ok = false;
+        for (const auto &d : g_devices) {
+            if (d.handle == req.device) {
+                device_ok = true;
+                break;
+            }
+        }
+        if (!device_ok)
+            return STATUS_INVALID_HANDLE;
+        if (req.resource != 0) {
+            bool resource_ok = false;
+            for (const auto &r : g_resources) {
+                if (r.handle != req.resource)
+                    continue;
+                if (r.device != req.device)
+                    return STATUS_INVALID_HANDLE;
+                resource_ok = true;
+            }
+            for (const auto &a : g_allocations) {
+                if (a.resource != req.resource)
+                    continue;
+                if (a.device != req.device)
+                    return STATUS_INVALID_HANDLE;
+                resource_ok = true;
+            }
+            if (!resource_ok)
+                return STATUS_INVALID_HANDLE;
+        }
+        for (uint32_t h : handles) {
+            bool handle_ok = false;
+            for (const auto &a : g_allocations) {
+                if (a.handle != h)
+                    continue;
+                if (a.device != req.device)
+                    return STATUS_INVALID_HANDLE;
+                handle_ok = true;
+                break;
+            }
+            if (!handle_ok)
+                return STATUS_INVALID_HANDLE;
+        }
+        for (auto it = g_allocations.begin(); it != g_allocations.end();) {
+            bool match = req.resource != 0 && it->resource == req.resource &&
+                it->device == req.device;
+            if (!match && !handles.empty() && it->device == req.device) {
+                for (uint32_t h : handles) {
+                    if (h == it->handle) {
+                        match = true;
+                        break;
+                    }
+                }
+            }
+            if (!match) {
+                ++it;
+                continue;
+            }
+            if (it->owned && it->data_va && it->data_size)
+                freed.push_back({it->data_va, it->data_size});
+            it = g_allocations.erase(it);
+        }
+        if (req.resource != 0) {
+            for (auto it = g_resources.begin(); it != g_resources.end();) {
+                if (it->handle == req.resource && it->device == req.device)
+                    it = g_resources.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
+    for (auto &f : freed) {
+        uint64_t base = f.va;
+        size_t size = f.size;
+        VirtualMemoryManager::instance().free(base, size, 0x8000u);
+    }
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr,
+            "[DXGK] DestroyAllocation%s device=0x%x res=0x%x count=%u freed=%zu\n",
+            is_v2 ? "2" : "", req.device, req.resource, req.allocation_count,
+            freed.size());
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiDdDDIDestroyAllocation(TrapFrame &tf) {
+    return destroy_allocation_impl(tf, false);
+}
+
+NTSTATUS sys_NtGdiDdDDIDestroyAllocation2(TrapFrame &tf) {
+    return destroy_allocation_impl(tf, true);
 }
 
 REGISTER_NT_SYSCALL(NtGdiDdDDIDestroyContext, 0xFFFF,
@@ -1072,10 +2791,22 @@ REGISTER_NT_SYSCALL(NtGdiDdDDIDestroyAllocation, 0xFFFF,
     sys_NtGdiDdDDIDestroyAllocation);
 REGISTER_NT_SYSCALL(NtGdiDdDDIDestroyAllocation2, 0xFFFF,
     sys_NtGdiDdDDIDestroyAllocation2);
+REGISTER_NT_SYSCALL(NtGdiDdDDIConfigureSharedResource, 0xFFFF,
+    sys_NtGdiDdDDIConfigureSharedResource);
+REGISTER_NT_SYSCALL(NtGdiDdDDICreateSynchronizationObject, 0xFFFF,
+    sys_NtGdiDdDDICreateSynchronizationObject);
+REGISTER_NT_SYSCALL(NtGdiDdDDICreateSynchronizationObject2, 0xFFFF,
+    sys_NtGdiDdDDICreateSynchronizationObject);
+REGISTER_NT_SYSCALL(NtGdiDdDDIDestroySynchronizationObject, 0xFFFF,
+    sys_NtGdiDdDDIDestroySynchronizationObject);
+REGISTER_NT_SYSCALL(NtGdiDdDDIShareObjects, 0xFFFF,
+    sys_NtGdiDdDDIShareObjects);
 REGISTER_NT_SYSCALL(NtGdiDdDDILock, 0xFFFF,
     sys_NtGdiDdDDILock);
 REGISTER_NT_SYSCALL(NtGdiDdDDIUnlock, 0xFFFF,
     sys_NtGdiDdDDIUnlock);
+REGISTER_NT_SYSCALL(NtGdiDdDDIPresent, 0xFFFF,
+    sys_NtGdiDdDDIPresent);
 NTSTATUS sys_NtGdiDdDDIRender(TrapFrame &tf) {
     auto *user_request = reinterpret_cast<D3dkmtRender *>(arg_at(tf, 0));
     if (!user_request)
@@ -1087,6 +2818,7 @@ NTSTATUS sys_NtGdiDdDDIRender(TrapFrame &tf) {
     std::memcpy(&req, user_request, sizeof(req));
     D3dkmtDeviceSlot slot{};
     bool found = false;
+    std::vector<uint8_t> cmd_trace;
     {
         std::lock_guard<std::mutex> lock(g_dxgk_mu);
         for (const auto &c : g_contexts) {
@@ -1095,6 +2827,14 @@ NTSTATUS sys_NtGdiDdDDIRender(TrapFrame &tf) {
                 found = true;
                 break;
             }
+        }
+        if (found && SyscallTable::instance().trace_enabled() &&
+            req.command_length > 0 && req.command_length <= 64 &&
+            readable_user_buffer(reinterpret_cast<const void *>(
+                slot.cmd_base + req.command_offset), req.command_length)) {
+            cmd_trace.resize(req.command_length);
+            std::memcpy(cmd_trace.data(), reinterpret_cast<const void *>(
+                slot.cmd_base + req.command_offset), req.command_length);
         }
     }
     if (!found)
@@ -1114,12 +2854,10 @@ NTSTATUS sys_NtGdiDdDDIRender(TrapFrame &tf) {
             req.context, req.command_offset, req.command_length,
             req.allocation_count, req.patch_location_count, req.flags,
             req.private_driver_size);
-        if (req.command_length > 0 && req.command_length <= 64 &&
-            readable_user_buffer(reinterpret_cast<const void *>(slot.cmd_base + req.command_offset), req.command_length)) {
-            const auto *b = reinterpret_cast<const uint8_t *>(slot.cmd_base + req.command_offset);
+        if (!cmd_trace.empty()) {
             std::fprintf(stderr, "[DXGK]   cmd:");
-            for (uint32_t i = 0; i < req.command_length; ++i)
-                std::fprintf(stderr, " %02x", b[i]);
+            for (uint8_t b : cmd_trace)
+                std::fprintf(stderr, " %02x", b);
             std::fprintf(stderr, "\n");
         }
     }
@@ -1130,6 +2868,14 @@ REGISTER_NT_SYSCALL(NtGdiDdDDIGetDeviceState, 0xFFFF,
     sys_NtGdiDdDDIGetDeviceState);
 REGISTER_NT_SYSCALL(NtGdiDdDDIRender, 0xFFFF,
     sys_NtGdiDdDDIRender);
+
+NTSTATUS sys_NtDxgkGetProperties(TrapFrame &tf) {
+    std::fprintf(stderr,
+        "[DXGK] unsupported NtDxgkGetProperties: property payload layout unavailable; data=0x%llx\n",
+        static_cast<unsigned long long>(arg_at(tf, 0)));
+    return STATUS_NOT_IMPLEMENTED;
+}
+REGISTER_NT_SYSCALL(NtDxgkGetProperties, 0xFFFF, sys_NtDxgkGetProperties);
 
 void link_syscalls_win32k_dxgk() {}
 }
