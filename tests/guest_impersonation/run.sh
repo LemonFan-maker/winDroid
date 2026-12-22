@@ -18,17 +18,18 @@ for file in ntdll.dll kernel32.dll KernelBase.dll apisetschema.dll \
     cp "$win/Windows/System32/$file" "$system/$file"
 done
 printf '%s\n' 'LIBRARY ntdll.dll' EXPORTS NtOpenProcessToken NtDuplicateToken \
-    NtQueryInformationToken NtSetInformationThread NtOpenThreadToken NtOpenThreadTokenEx \
+    NtQueryInformationToken NtSetInformationThread NtQueryInformationThread NtOpenThread NtOpenThreadToken NtOpenThreadTokenEx \
     NtImpersonateAnonymousToken \
     NtAdjustPrivilegesToken NtAccessCheck NtAccessCheckByType NtSetSecurityObject NtPrivilegeCheck \
     NtClose NtTerminateProcess NtWriteFile >nt.def
 printf '%s\n' 'LIBRARY KernelBase.dll' EXPORTS CreateThread WaitForSingleObject \
     GetExitCodeThread CloseHandle TlsAlloc TlsSetValue TlsGetValue TlsFree \
-    CheckTokenMembership ImpersonateSelf RevertToSelf OpenThreadToken >base.def
+    CheckTokenMembership ImpersonateSelf RevertToSelf OpenThreadToken \
+    GetThreadPriority SetThreadPriority >base.def
 for dll in base nt; do
     llvm-dlltool -m arm64 -d "$dll.def" -l "$dll.lib"
 done
-clang --target=aarch64-windows-msvc -ffreestanding -fno-stack-protector \
+clang --target=aarch64-windows-msvc -ffixed-x18 -ffreestanding -fno-stack-protector \
     -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Werror -O2 \
     -c "$src/guest.c" -o guest.obj
 lld-link /entry:Entry /subsystem:console /machine:arm64 /nodefaultlib \

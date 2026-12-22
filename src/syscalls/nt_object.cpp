@@ -360,11 +360,21 @@ NTSTATUS sys_NtQueryDirectoryObject(TrapFrame& tf) {
 
 NTSTATUS sys_NtOpenSymbolicLinkObject(TrapFrame& tf) {
     auto* handle_out = reinterpret_cast<HANDLE*>(arg_at(tf, 0));
-    auto* oa = reinterpret_cast<const OBJECT_ATTRIBUTES*>(arg_at(tf, 2));
-    if (!handle_out || !oa || !oa->ObjectName) return STATUS_INVALID_PARAMETER;
+    auto* oa_ptr = reinterpret_cast<const OBJECT_ATTRIBUTES*>(arg_at(tf, 2));
+    if (!handle_out || !oa_ptr) return STATUS_INVALID_PARAMETER;
+    if (!writable_user_buffer(handle_out, sizeof(*handle_out))) return STATUS_ACCESS_VIOLATION;
+    if (!readable_user_buffer(oa_ptr, sizeof(*oa_ptr))) return STATUS_ACCESS_VIOLATION;
+    OBJECT_ATTRIBUTES oa{};
+    std::memcpy(&oa, oa_ptr, sizeof(oa));
+    if (!oa.ObjectName) return STATUS_INVALID_PARAMETER;
 
-    const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa->ObjectName);
-    std::string name = NtVfs::utf16_to_utf8(*ustr);
+    const auto* ustr = reinterpret_cast<const UNICODE_STRING*>(oa.ObjectName);
+    if (!readable_user_buffer(ustr, sizeof(*ustr))) return STATUS_ACCESS_VIOLATION;
+    UNICODE_STRING us{};
+    std::memcpy(&us, ustr, sizeof(us));
+    if (us.Length && !readable_user_buffer(reinterpret_cast<const void*>(us.Buffer), us.Length))
+        return STATUS_ACCESS_VIOLATION;
+    std::string name = NtVfs::utf16_to_utf8(us);
     std::string lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(),
         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -394,14 +404,21 @@ NTSTATUS sys_NtQuerySymbolicLinkObject(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(h);
     if (!obj || obj->type != NtObjectType::SymbolicLink) return STATUS_INVALID_HANDLE;
     if (!target_out) return STATUS_INVALID_PARAMETER;
+    if (!writable_user_buffer(target_out, sizeof(*target_out))) return STATUS_ACCESS_VIOLATION;
+    UNICODE_STRING out{};
+    std::memcpy(&out, target_out, sizeof(out));
+    if (ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len))) return STATUS_ACCESS_VIOLATION;
 
     const ULONG bytes = static_cast<ULONG>(obj->link_target.size() * 2);
+    if (out.Buffer && out.MaximumLength >= bytes && bytes > 0 &&
+        !writable_user_buffer(reinterpret_cast<const void*>(out.Buffer), bytes))
+        return STATUS_ACCESS_VIOLATION;
     if (ret_len) *ret_len = bytes;
-    if (!target_out->Buffer || target_out->MaximumLength < bytes) {
+    if (!out.Buffer || out.MaximumLength < bytes) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    auto* dst = reinterpret_cast<uint16_t*>(target_out->Buffer);
+    auto* dst = reinterpret_cast<uint16_t*>(out.Buffer);
     for (size_t i = 0; i < obj->link_target.size(); ++i) {
         dst[i] = static_cast<uint8_t>(obj->link_target[i]);
     }
@@ -413,6 +430,7 @@ constexpr ULONG token_duplicate = 0x0002;
 constexpr ULONG token_impersonate = 0x0004;
 constexpr ULONG token_query = 0x0008;
 constexpr ULONG token_adjust_privileges = 0x0020;
+constexpr ULONG token_adjust_default = 0x0080;
 constexpr ULONG token_adjust_sessionid = 0x0100;
 constexpr ULONG token_all_access = 0x000f01ff;
 constexpr ULONG access_system_security = 0x01000000;
@@ -518,6 +536,8 @@ NTSTATUS sys_NtDuplicateObject(TrapFrame& tf) {
     const auto desired = static_cast<ULONG>(arg_at(tf, 4));
     const auto options = static_cast<ULONG>(arg_at(tf, 6));
     if (!dst_out && !(options & close_source)) return STATUS_INVALID_PARAMETER;
+    if (dst_out && !writable_user_buffer(dst_out, sizeof(*dst_out)))
+        return STATUS_ACCESS_VIOLATION;
     if (!src_proc || (!dst_proc && !(options & close_source))) {
         if (dst_out) {
             if (!writable_user_buffer(dst_out, sizeof(*dst_out))) return STATUS_ACCESS_VIOLATION;
@@ -669,7 +689,7 @@ NTSTATUS open_process_token(const TrapFrame& tf, size_t out_index, ULONG flags) 
     const bool modeled = is_self && !flags &&
         (!(requested & ~token_all_access) || (requested & ~token_all_access) == maximum_allowed);
     if ((requested & token_adjust_privileges) && !modeled) return STATUS_NOT_SUPPORTED;
-    if (modeled && !writable_user_buffer(out, sizeof(*out))) return STATUS_ACCESS_VIOLATION;
+    if (!writable_user_buffer(out, sizeof(*out))) return STATUS_ACCESS_VIOLATION;
     std::shared_ptr<NtObject> obj;
     if (modeled) {
         obj = process_token();
@@ -806,9 +826,10 @@ NTSTATUS sys_NtAdjustPrivilegesToken(TrapFrame& tf) {
     if (previous) {
         const auto count = static_cast<ULONG>(changed.size());
         const ULONG needed = static_cast<ULONG>(sizeof(ULONG) + sizeof(TokenPrivilege) * changed.size());
+        if (static_cast<ULONG>(arg_at(tf, 3)) >= needed &&
+            !writable_user_buffer(previous, needed)) return STATUS_ACCESS_VIOLATION;
         std::memcpy(length, &needed, sizeof(needed));
         if (static_cast<ULONG>(arg_at(tf, 3)) < needed) return STATUS_BUFFER_TOO_SMALL;
-        if (!writable_user_buffer(previous, needed)) return STATUS_ACCESS_VIOLATION;
         std::memcpy(previous, &count, sizeof(count));
         if (count) std::memcpy(previous + sizeof(count), changed.data(), sizeof(TokenPrivilege) * count);
     }
@@ -839,6 +860,9 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
     ULONG buf_len = static_cast<ULONG>(arg_at(tf, 3));
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 4));
+    auto check_ret_len = [&]() {
+        return !ret_len || writable_user_buffer(ret_len, sizeof(*ret_len));
+    };
 
     if (info_cls == 3) return query_token_privileges(tf);
 
@@ -879,8 +903,10 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
             ULONG sid_total = 0;
             for (const auto& g : tok_model->groups) sid_total += static_cast<ULONG>(g.sid.size());
             const ULONG needed = 8 + count * 16 + sid_total;
+            if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
             if (ret_len) *ret_len = needed;
             if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+            if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
             std::memset(buf, 0, needed);
             std::memcpy(buf, &count, sizeof(count));
             ULONG pos = 8 + count * 16;
@@ -910,8 +936,10 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
         ULONG sid_total = 0;
         for (const auto& g : groups) sid_total += 8 + g.count * 4;
         const ULONG needed = 8 + count * 16 + sid_total;
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = needed;
         if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+        if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
         std::memset(buf, 0, needed);
         const uint32_t group_count = count;
         std::memcpy(buf, &group_count, sizeof(group_count));
@@ -942,28 +970,44 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
                 return STATUS_INVALID_HANDLE;
         }
         const auto* tok_model = tok_obj ? as_token(tok_obj.get()) : nullptr;
-        const bool custom_user_sid = info_cls == 1 && tok_model && !tok_model->user_sid.empty();
+        const std::vector<uint8_t>* custom_sid = nullptr;
+        if (tok_model) {
+            if (info_cls == 1 && !tok_model->user_sid.empty())
+                custom_sid = &tok_model->user_sid;
+            else if (info_cls == 4 && !tok_model->owner_sid.empty())
+                custom_sid = &tok_model->owner_sid;
+            else if (info_cls == 5 && !tok_model->primary_group_sid.empty())
+                custom_sid = &tok_model->primary_group_sid;
+            else if (info_cls == 25 && !tok_model->integrity_sid.empty())
+                custom_sid = &tok_model->integrity_sid;
+        }
         const bool custom_dacl = info_cls == 6 && tok_model && !tok_model->default_dacl.empty();
         const bool integrity = info_cls == 25;
         const bool dacl = info_cls == 6;
         const bool trust = info_cls == 41;
         const ULONG header = info_cls == 1 || integrity ? 16 : 8;
-        const USHORT sid_len = custom_user_sid
-            ? static_cast<USHORT>(tok_model->user_sid.size()) : USHORT{12};
+        const USHORT sid_len = custom_sid
+            ? static_cast<USHORT>(custom_sid->size()) : USHORT{12};
         constexpr USHORT ace_size = 8 + 12;
         constexpr USHORT acl_size = 8 + ace_size;
         const ULONG dacl_len = custom_dacl
             ? static_cast<ULONG>(tok_model->default_dacl.size()) : ULONG{acl_size};
         const ULONG needed = header + (trust ? 0 : dacl ? dacl_len : sid_len);
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = needed;
         if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+        if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
         std::memset(buf, 0, needed);
         if (trust) return STATUS_SUCCESS; // No trust SID
         auto* sid = buf + header;
         const uint64_t ptr = reinterpret_cast<uint64_t>(sid);
         std::memcpy(buf, &ptr, sizeof(ptr));
-        if (custom_user_sid) {
-            std::memcpy(sid, tok_model->user_sid.data(), sid_len);
+        if (custom_sid) {
+            std::memcpy(sid, custom_sid->data(), sid_len);
+            if (integrity) {
+                const ULONG attr = tok_model ? tok_model->integrity_attributes : 0x60;
+                std::memcpy(buf + 8, &attr, sizeof(attr));
+            }
             return STATUS_SUCCESS;
         }
         if (custom_dacl) {
@@ -981,7 +1025,10 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
             std::memcpy(ace + 4, &generic_all, sizeof(generic_all));
             sid = ace + 8;
         }
-        if (integrity) buf[8] = 0x60; // medium integrity
+        if (integrity) {
+            const ULONG attr = tok_model ? tok_model->integrity_attributes : 0x60;
+            std::memcpy(buf + 8, &attr, sizeof(attr));
+        }
         sid[0] = 1;
         sid[1] = 1;
         sid[7] = integrity ? 16 : 5;
@@ -1020,8 +1067,10 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
     }
 
     if (info_cls == 44) {
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = 16;
         if (!buf || buf_len < 16) return STATUS_BUFFER_TOO_SMALL;
+        if (!writable_user_buffer(buf, 16)) return STATUS_ACCESS_VIOLATION;
         std::memset(buf, 0, 16);
         return STATUS_SUCCESS;
     }
@@ -1032,6 +1081,7 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
         if (status != STATUS_SUCCESS) return status;
         const auto* token = as_token(obj.get());
         const ULONG needed = 4;
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = needed;
         if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
         if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
@@ -1045,6 +1095,7 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
         const NTSTATUS status = query_token(arg_at(tf, 0), obj);
         if (status != STATUS_SUCCESS) return status;
         const auto* token = as_token(obj.get());
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = sizeof(uint64_t);
         if (!buf || buf_len < sizeof(uint64_t)) return STATUS_BUFFER_TOO_SMALL;
         if (!writable_user_buffer(buf, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
@@ -1062,6 +1113,7 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
             for (const auto& g : tok_model->restricted_sids) sid_total += static_cast<ULONG>(g.sid.size());
         }
         const ULONG needed = 8 + count * 16 + sid_total;
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = needed;
         if (!buf || buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
         if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
@@ -1085,6 +1137,7 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
     if (info_cls == 31) { // TokenAppContainerSid
         std::shared_ptr<NtObject> obj;
         if (NTSTATUS status = query_token(arg_at(tf, 0), obj); status != STATUS_SUCCESS) return status;
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = sizeof(uint64_t);
         if (!buf || buf_len < sizeof(uint64_t)) return STATUS_BUFFER_TOO_SMALL;
         if (!writable_user_buffer(buf, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
@@ -1096,8 +1149,10 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
     if (info_cls == 12 || info_cls == 18 || info_cls == 20 || info_cls == 26 ||
         info_cls == 27 || info_cls == 29 || info_cls == 32 || info_cls == 34 || info_cls == 42 ||
         info_cls == 46 || info_cls == 48) {
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = 4;
         if (!buf || buf_len < 4) return STATUS_BUFFER_TOO_SMALL;
+        if (!writable_user_buffer(buf, 4)) return STATUS_ACCESS_VIOLATION;
         ULONG val = (info_cls == 12 || info_cls == 18) ? 1u : 0u;
         if (info_cls == 12 || info_cls == 27) {
             std::shared_ptr<NtObject> obj;
@@ -1220,6 +1275,10 @@ NTSTATUS sys_NtDuplicateToken(TrapFrame& tf) {
     dup->origin_id = token->origin_id;
     dup->auth_id = token->auth_id;
     dup->user_sid = token->user_sid;
+    dup->owner_sid = token->owner_sid;
+    dup->primary_group_sid = token->primary_group_sid;
+    dup->integrity_sid = token->integrity_sid;
+    dup->integrity_attributes = token->integrity_attributes;
     dup->default_dacl = token->default_dacl;
     dup->groups = token->groups;
     const bool effective_only = static_cast<BOOLEAN>(arg_at(tf, 3)) != 0;
@@ -1315,6 +1374,10 @@ NTSTATUS sys_NtFilterToken(TrapFrame& tf) {
     dup->origin_id = token->origin_id;
     dup->auth_id = token->auth_id;
     dup->user_sid = token->user_sid;
+    dup->owner_sid = token->owner_sid;
+    dup->primary_group_sid = token->primary_group_sid;
+    dup->integrity_sid = token->integrity_sid;
+    dup->integrity_attributes = token->integrity_attributes;
     dup->default_dacl = token->default_dacl;
     dup->groups = token->groups;
     dup->restricted_sids = token->restricted_sids;
@@ -1345,93 +1408,9 @@ NTSTATUS sys_NtFilterToken(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtSetInformationToken(TrapFrame& tf) {
-    const HANDLE h = arg_at(tf, 0);
-    const ULONG info_cls = static_cast<ULONG>(arg_at(tf, 1));
-    const auto* data = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
-    const ULONG len = static_cast<ULONG>(arg_at(tf, 3));
-
-    if (h == static_cast<HANDLE>(-4) || h == static_cast<HANDLE>(-5) ||
-        h == static_cast<HANDLE>(-6)) {
-        return STATUS_ACCESS_DENIED;
-    }
-    ULONG granted = 0;
-    auto obj = ObjectManager::instance().get(h, &granted);
-    if (!obj) return STATUS_INVALID_HANDLE;
-    auto* token = as_token(obj.get());
-    if (!token) return wrong_object_type;
-
-    if (info_cls == 4 || info_cls == 5) {
-        if (len < sizeof(uint64_t)) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
-        return STATUS_SUCCESS;
-    }
-    if (info_cls == 6) {
-        if (len < sizeof(uint64_t)) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
-        uint64_t acl_va = 0;
-        std::memcpy(&acl_va, data, sizeof(acl_va));
-        if (!acl_va) {
-            token->default_dacl.clear();
-            return STATUS_SUCCESS;
-        }
-        const auto* acl_p = reinterpret_cast<const uint8_t*>(acl_va);
-        if (!readable_user_buffer(acl_p, 8)) return STATUS_ACCESS_VIOLATION;
-        USHORT acl_sz = 0;
-        std::memcpy(&acl_sz, acl_p + 2, sizeof(acl_sz));
-        if (acl_sz < 8 || !readable_user_buffer(acl_p, acl_sz)) return STATUS_ACCESS_VIOLATION;
-        token->default_dacl.assign(acl_p, acl_p + acl_sz);
-        return STATUS_SUCCESS;
-    }
-    if (info_cls == 12) {
-        if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
-        if (!(token_rights(granted) & token_adjust_sessionid)) return STATUS_ACCESS_DENIED;
-        std::memcpy(&token->session_id, data, sizeof(token->session_id));
-        return STATUS_SUCCESS;
-    }
-    if (info_cls == 14) {
-        if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
-        if (!(token_rights(granted) & token_adjust_sessionid)) return STATUS_ACCESS_DENIED;
-        ULONG value = 0;
-        std::memcpy(&value, data, sizeof(value));
-        token->session_reference = value != 0;
-        return STATUS_SUCCESS;
-    }
-    if (info_cls == 16) {
-        if (len > 0 && (!data || !readable_user_buffer(data, len))) return STATUS_ACCESS_VIOLATION;
-        return STATUS_SUCCESS;
-    }
-    if (info_cls == 17) {
-        if (len != sizeof(uint64_t)) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
-        std::memcpy(&token->origin_id, data, sizeof(token->origin_id));
-        return STATUS_SUCCESS;
-    }
-    if (info_cls == 25) {
-        if (len < 16) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
-        return STATUS_SUCCESS;
-    }
-    if (info_cls == 27) {
-        if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
-        ULONG value = 0;
-        std::memcpy(&value, data, sizeof(value));
-        if (value > 7) return STATUS_INVALID_PARAMETER;
-        token->mandatory_policy = value;
-        return STATUS_SUCCESS;
-    }
-
-    if (SyscallTable::instance().trace_enabled()) {
-        std::fprintf(stderr, "[TOKEN] NtSetInformationToken unsupported class=%u len=%u\n",
-            info_cls, len);
-    }
-    return info_cls >= 1 && info_cls <= 49 ? STATUS_NOT_IMPLEMENTED : STATUS_INVALID_INFO_CLASS;
-}
-
 constexpr NTSTATUS unknown_revision = static_cast<NTSTATUS>(0xc0000058u);
+constexpr NTSTATUS invalid_owner = static_cast<NTSTATUS>(0xc000005au);
+constexpr NTSTATUS invalid_primary_group = static_cast<NTSTATUS>(0xc000005bu);
 constexpr NTSTATUS invalid_acl = static_cast<NTSTATUS>(0xc0000077u);
 constexpr NTSTATUS invalid_sid = static_cast<NTSTATUS>(0xc0000078u);
 constexpr NTSTATUS invalid_security_descr = static_cast<NTSTATUS>(0xc0000079u);
@@ -1469,6 +1448,7 @@ bool token_has_sid(const uint8_t* sid, const TokenObject* token = nullptr,
     bool for_deny = false, bool for_owner = false) {
     if (!sid) return false;
     if (!token || (token->user_sid.empty() && token->groups.empty())) {
+        if (for_owner) return same_sid(sid, sid_system) || same_sid(sid, sid_administrators);
         for (const uint8_t* own : {sid_system, sid_everyone, sid_authenticated, sid_administrators}) {
             if (same_sid(sid, own)) return true;
         }
@@ -1494,8 +1474,18 @@ bool token_has_sid(const uint8_t* sid, const TokenObject* token = nullptr,
         }
         return false;
     }
+    if (for_owner) return false;
     for (const uint8_t* own : {sid_everyone, sid_authenticated, sid_administrators}) {
         if (same_sid(sid, own)) return true;
+    }
+    return false;
+}
+
+bool token_primary_group_allowed(const uint8_t* sid, const TokenObject* token) {
+    if (!token || (token->user_sid.empty() && token->groups.empty()))
+        return token_has_sid(sid, nullptr, false, false);
+    for (const auto& g : token->groups) {
+        if (g.sid.size() >= 8 && same_sid(sid, g.sid.data())) return true;
     }
     return false;
 }
@@ -1504,6 +1494,135 @@ const uint8_t* user_sid(uint64_t va) {
     const auto* sid = reinterpret_cast<const uint8_t*>(va);
     if (!readable_user_buffer(sid, 8) || sid[0] != 1 || sid[1] > 15) return nullptr;
     return readable_user_buffer(sid, sid_size(sid)) ? sid : nullptr;
+}
+
+NTSTATUS read_sid_pointer(uint64_t va, const uint8_t*& sid) {
+    sid = nullptr;
+    if (!va) return invalid_sid;
+    const auto* p = reinterpret_cast<const uint8_t*>(va);
+    if (!readable_user_buffer(p, 8)) return STATUS_ACCESS_VIOLATION;
+    if (p[0] != 1 || p[1] > 15) return invalid_sid;
+    if (!readable_user_buffer(p, sid_size(p))) return STATUS_ACCESS_VIOLATION;
+    sid = p;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtSetInformationToken(TrapFrame& tf) {
+    const HANDLE h = arg_at(tf, 0);
+    const ULONG info_cls = static_cast<ULONG>(arg_at(tf, 1));
+    const auto* data = reinterpret_cast<const uint8_t*>(arg_at(tf, 2));
+    const ULONG len = static_cast<ULONG>(arg_at(tf, 3));
+
+    if (h == static_cast<HANDLE>(-4) || h == static_cast<HANDLE>(-5) ||
+        h == static_cast<HANDLE>(-6)) {
+        return STATUS_ACCESS_DENIED;
+    }
+    ULONG granted = 0;
+    auto obj = ObjectManager::instance().get(h, &granted);
+    if (!obj) return STATUS_INVALID_HANDLE;
+    auto* token = as_token(obj.get());
+    if (!token) return wrong_object_type;
+
+    if (info_cls == 4 || info_cls == 5) {
+        if (len < sizeof(uint64_t)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        if (!(token_rights(granted) & token_adjust_default)) return STATUS_ACCESS_DENIED;
+        uint64_t sid_va = 0;
+        std::memcpy(&sid_va, data, sizeof(sid_va));
+        const uint8_t* sid = nullptr;
+        if (NTSTATUS status = read_sid_pointer(sid_va, sid); status != STATUS_SUCCESS)
+            return status;
+        if (info_cls == 4) {
+            if (!token_has_sid(sid, token, false, true)) return invalid_owner;
+            token->owner_sid.assign(sid, sid + sid_size(sid));
+        } else {
+            if (!token_primary_group_allowed(sid, token)) return invalid_primary_group;
+            token->primary_group_sid.assign(sid, sid + sid_size(sid));
+        }
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 6) {
+        if (len < sizeof(uint64_t)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, sizeof(uint64_t))) return STATUS_ACCESS_VIOLATION;
+        uint64_t acl_va = 0;
+        std::memcpy(&acl_va, data, sizeof(acl_va));
+        if (!acl_va) {
+            token->default_dacl.clear();
+            return STATUS_SUCCESS;
+        }
+        const auto* acl_p = reinterpret_cast<const uint8_t*>(acl_va);
+        if (!readable_user_buffer(acl_p, 8)) return STATUS_ACCESS_VIOLATION;
+        USHORT acl_sz = 0;
+        std::memcpy(&acl_sz, acl_p + 2, sizeof(acl_sz));
+        if (acl_sz < 8 || !readable_user_buffer(acl_p, acl_sz)) return STATUS_ACCESS_VIOLATION;
+        token->default_dacl.assign(acl_p, acl_p + acl_sz);
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 12) {
+        if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        if (!(token_rights(granted) & token_adjust_sessionid)) return STATUS_ACCESS_DENIED;
+        std::memcpy(&token->session_id, data, sizeof(token->session_id));
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 14) {
+        if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        if (!(token_rights(granted) & token_adjust_sessionid)) return STATUS_ACCESS_DENIED;
+        ULONG value = 0;
+        std::memcpy(&value, data, sizeof(value));
+        token->session_reference = value != 0;
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 16) {
+        if (len == 0) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        if (!(token_rights(granted) & token_adjust_default)) return STATUS_ACCESS_DENIED;
+        static std::atomic<uint64_t> reported{0};
+        constexpr uint64_t class_bit = uint64_t{1} << 16;
+        if (!(reported.fetch_or(class_bit) & class_bit)) {
+            std::fprintf(stderr, "[ntkernel] NtSetInformationToken class 16 not implemented\n");
+        }
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (info_cls == 17) {
+        if (len != sizeof(uint64_t)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(&token->origin_id, data, sizeof(token->origin_id));
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 25) {
+        if (len < 16) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        if (!(token_rights(granted) & token_adjust_default)) return STATUS_ACCESS_DENIED;
+        uint64_t sid_va = 0;
+        ULONG attributes = 0;
+        std::memcpy(&sid_va, data, sizeof(sid_va));
+        std::memcpy(&attributes, data + 8, sizeof(attributes));
+        const uint8_t* sid = nullptr;
+        if (NTSTATUS status = read_sid_pointer(sid_va, sid); status != STATUS_SUCCESS)
+            return status;
+        if (sid[1] != 1 || std::memcmp(sid + 2, label_authority + 2, 6) != 0)
+            return invalid_sid;
+        token->integrity_sid.assign(sid, sid + sid_size(sid));
+        token->integrity_attributes = attributes;
+        return STATUS_SUCCESS;
+    }
+    if (info_cls == 27) {
+        if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        ULONG value = 0;
+        std::memcpy(&value, data, sizeof(value));
+        if (value > 7) return STATUS_INVALID_PARAMETER;
+        token->mandatory_policy = value;
+        return STATUS_SUCCESS;
+    }
+
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr, "[TOKEN] NtSetInformationToken unsupported class=%u len=%u\n",
+            info_cls, len);
+    }
+    return info_cls >= 1 && info_cls <= 49 ? STATUS_NOT_IMPLEMENTED : STATUS_INVALID_INFO_CLASS;
 }
 
 std::string sid_text(const uint8_t* sid) {
@@ -1615,12 +1734,17 @@ size_t self_relative_sd_size(const uint8_t* data) {
     size_t size = 20;
     for (int i = 0; i < 4; ++i) {
         if (!offsets[i]) continue;
+        const uint8_t* ptr = data + offsets[i];
+        if (!readable_user_buffer(ptr, 8)) return 0;
         size_t end = offsets[i];
         if (i < 2) {
-            end += sid_size(data + offsets[i]);
+            const size_t n = sid_size(ptr);
+            if (!n || !readable_user_buffer(ptr, n)) return 0;
+            end += n;
         } else {
             USHORT acl_size;
-            std::memcpy(&acl_size, data + offsets[i] + 2, sizeof(acl_size));
+            std::memcpy(&acl_size, ptr + 2, sizeof(acl_size));
+            if (acl_size < 8 || !readable_user_buffer(ptr, acl_size)) return 0;
             end += acl_size;
         }
         size = std::max(size, end);
@@ -1638,6 +1762,7 @@ NTSTATUS store_security_descriptor(NtObject& obj, uint64_t va) {
     if (control & 0x8000) {
         const size_t size = self_relative_sd_size(data);
         if (!size) return STATUS_NOT_SUPPORTED;
+        if (!readable_user_buffer(data, size)) return STATUS_ACCESS_VIOLATION;
         obj.security_descriptor.assign(data, data + size);
         return STATUS_SUCCESS;
     }
@@ -1885,18 +2010,91 @@ NTSTATUS sys_NtPrivilegeCheck(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS sys_NtPrivilegedServiceAuditAlarm(TrapFrame& tf) {
-    std::shared_ptr<NtObject> client;
-    if (const NTSTATUS status = query_token(arg_at(tf, 2), client); status != STATUS_SUCCESS)
-        return status;
-    const auto* privs = reinterpret_cast<const uint8_t*>(arg_at(tf, 3));
-    if (privs && !readable_user_buffer(privs, 2 * sizeof(ULONG))) return STATUS_ACCESS_VIOLATION;
+// Auditing is not instrumented; valid calls validate arguments and return success.
+bool has_audit_privilege() {
     auto caller = current_thread_token();
     if (!caller) caller = process_token();
     const auto* tok = as_token(caller.get());
     constexpr ULONG se_audit_privilege = 21;
-    if (!tok || !tok->privileges || !token_has_privilege(*tok, se_audit_privilege, 0))
+    return tok && tok->privileges && token_has_privilege(*tok, se_audit_privilege, 0);
+}
+
+NTSTATUS probe_audit_unicode_string(uint64_t va, bool required, const char* syscall,
+    const char* param) {
+    if (!va) {
+        if (!required) return STATUS_SUCCESS;
+        std::fprintf(stderr, "[ntkernel] %s %s is NULL\n", syscall, param);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(va);
+    if (!readable_user_buffer(bytes, sizeof(UNICODE_STRING))) {
+        std::fprintf(stderr, "[ntkernel] %s %s is unreadable\n", syscall, param);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    UNICODE_STRING us;
+    std::memcpy(&us, bytes, sizeof(us));
+    if (us.Length && (!us.Buffer ||
+        !readable_user_buffer(reinterpret_cast<const void*>(us.Buffer), us.Length))) {
+        std::fprintf(stderr, "[ntkernel] %s %s buffer is unreadable\n", syscall, param);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtPrivilegedServiceAuditAlarm(TrapFrame& tf) {
+    std::shared_ptr<NtObject> client;
+    if (const NTSTATUS status = query_token(arg_at(tf, 2), client); status != STATUS_SUCCESS) {
+        std::fprintf(stderr, "[ntkernel] NtPrivilegedServiceAuditAlarm invalid client token 0x%08x\n",
+            static_cast<unsigned>(status));
+        return status;
+    }
+    const auto* client_tok = as_token(client.get());
+    if (client_tok && client_tok->token_type == TOKEN_IMPERSONATION &&
+        client_tok->level < SECURITY_IDENTIFICATION) {
+        std::fprintf(stderr,
+            "[ntkernel] NtPrivilegedServiceAuditAlarm bad impersonation level %u\n",
+            static_cast<unsigned>(client_tok->level));
+        return STATUS_BAD_IMPERSONATION_LEVEL;
+    }
+    if (!has_audit_privilege()) {
+        std::fprintf(stderr, "[ntkernel] NtPrivilegedServiceAuditAlarm SeAuditPrivilege not held\n");
         return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    if (const NTSTATUS status = probe_audit_unicode_string(arg_at(tf, 0), false,
+        "NtPrivilegedServiceAuditAlarm", "SubsystemName"); status != STATUS_SUCCESS)
+        return status;
+    if (const NTSTATUS status = probe_audit_unicode_string(arg_at(tf, 1), false,
+        "NtPrivilegedServiceAuditAlarm", "ServiceName"); status != STATUS_SUCCESS)
+        return status;
+
+    const auto* privs = reinterpret_cast<const uint8_t*>(arg_at(tf, 3));
+    if (!privs) {
+        std::fprintf(stderr, "[ntkernel] NtPrivilegedServiceAuditAlarm Privileges is NULL\n");
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (reinterpret_cast<uintptr_t>(privs) & 3) {
+        std::fprintf(stderr, "[ntkernel] NtPrivilegedServiceAuditAlarm Privileges misaligned\n");
+        return bad_alignment;
+    }
+    constexpr size_t privilege_set_min = 20; // sizeof(PRIVILEGE_SET)
+    if (!readable_user_buffer(privs, privilege_set_min)) {
+        std::fprintf(stderr, "[ntkernel] NtPrivilegedServiceAuditAlarm Privileges is unreadable\n");
+        return STATUS_ACCESS_VIOLATION;
+    }
+    ULONG count = 0;
+    std::memcpy(&count, privs, sizeof(count));
+    constexpr ULONG privilege_set_max_count = 60;
+    if (count > privilege_set_max_count) {
+        std::fprintf(stderr, "[ntkernel] NtPrivilegedServiceAuditAlarm invalid privilege count %u\n",
+            count);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const size_t privileges_size = 2 * sizeof(ULONG) + sizeof(TokenPrivilege) * size_t{count};
+    if (!readable_user_buffer(privs, privileges_size)) {
+        std::fprintf(stderr,
+            "[ntkernel] NtPrivilegedServiceAuditAlarm Privileges span is unreadable\n");
+        return STATUS_ACCESS_VIOLATION;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1968,8 +2166,14 @@ NTSTATUS sys_NtAccessCheckAndAuditAlarm(TrapFrame& tf) {
         arg_at(tf, 10));
 }
 
-NTSTATUS sys_NtCloseObjectAuditAlarm(TrapFrame& /*tf*/) {
-    return STATUS_SUCCESS;
+NTSTATUS sys_NtCloseObjectAuditAlarm(TrapFrame& tf) {
+    if (!static_cast<BOOLEAN>(arg_at(tf, 2))) return STATUS_SUCCESS;
+    if (!has_audit_privilege()) {
+        std::fprintf(stderr, "[ntkernel] NtCloseObjectAuditAlarm SeAuditPrivilege not held\n");
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    return probe_audit_unicode_string(arg_at(tf, 0), true,
+        "NtCloseObjectAuditAlarm", "SubsystemName");
 }
 
 NTSTATUS create_token_common(const TrapFrame& tf) {
@@ -2073,30 +2277,18 @@ NTSTATUS sys_NtAdjustGroupsToken(TrapFrame& tf) {
 
     std::vector<TokenGroup> changed_prev;
     bool not_all_assigned = false;
-
-    if (reset) {
-        std::lock_guard lk(tok->priv_mu);
-        for (auto& g : tok->groups) {
-            if (g.attr & SE_GROUP_MANDATORY) continue;
-            const ULONG want = (g.attr & SE_GROUP_ENABLED_BY_DEFAULT)
-                ? (g.attr | SE_GROUP_ENABLED) : (g.attr & ~SE_GROUP_ENABLED);
-            if (want != g.attr) {
-                changed_prev.push_back(g);
-                g.attr = want;
-            }
-        }
-    } else {
+    struct ReqGroup {
+        const uint8_t* sid;
+        ULONG attr;
+    };
+    std::vector<ReqGroup> reqs;
+    if (!reset) {
         if (!new_state || !readable_user_buffer(new_state, sizeof(ULONG))) return STATUS_ACCESS_VIOLATION;
         ULONG count = 0;
         std::memcpy(&count, new_state, sizeof(count));
         if (count > 256) return STATUS_INVALID_PARAMETER;
         if (count && !readable_user_buffer(new_state, 8 + size_t{count} * 16))
             return STATUS_ACCESS_VIOLATION;
-        struct ReqGroup {
-            const uint8_t* sid;
-            ULONG attr;
-        };
-        std::vector<ReqGroup> reqs;
         reqs.reserve(count);
         for (ULONG i = 0; i < count; ++i) {
             uint64_t sid_va = 0;
@@ -2107,10 +2299,24 @@ NTSTATUS sys_NtAdjustGroupsToken(TrapFrame& tf) {
             if (!sid) return invalid_sid;
             reqs.push_back({sid, attr});
         }
-        std::lock_guard lk(tok->priv_mu);
+    }
+
+    std::lock_guard lk(tok->priv_mu);
+    std::vector<TokenGroup> next_groups = tok->groups;
+    if (reset) {
+        for (auto& g : next_groups) {
+            if (g.attr & SE_GROUP_MANDATORY) continue;
+            const ULONG want = (g.attr & SE_GROUP_ENABLED_BY_DEFAULT)
+                ? (g.attr | SE_GROUP_ENABLED) : (g.attr & ~SE_GROUP_ENABLED);
+            if (want != g.attr) {
+                changed_prev.push_back(g);
+                g.attr = want;
+            }
+        }
+    } else {
         for (const auto& r : reqs) {
             bool found = false;
-            for (auto& g : tok->groups) {
+            for (auto& g : next_groups) {
                 if (g.sid.size() >= 8 && same_sid(g.sid.data(), r.sid)) {
                     found = true;
                     if ((g.attr & SE_GROUP_MANDATORY) && !(r.attr & SE_GROUP_ENABLED)) {
@@ -2133,10 +2339,15 @@ NTSTATUS sys_NtAdjustGroupsToken(TrapFrame& tf) {
         size_t sid_bytes = 0;
         for (const auto& g : changed_prev) sid_bytes += g.sid.size();
         const ULONG needed = static_cast<ULONG>(8 + changed_prev.size() * 16 + sid_bytes);
+        if (prev_state) {
+            if (buf_len < needed) {
+                if (ret_len) *ret_len = needed;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            if (!writable_user_buffer(prev_state, needed)) return STATUS_ACCESS_VIOLATION;
+        }
         if (ret_len) *ret_len = needed;
         if (prev_state) {
-            if (buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
-            if (!writable_user_buffer(prev_state, needed)) return STATUS_ACCESS_VIOLATION;
             std::memset(prev_state, 0, needed);
             const ULONG cnt = static_cast<ULONG>(changed_prev.size());
             std::memcpy(prev_state, &cnt, sizeof(cnt));
@@ -2150,6 +2361,7 @@ NTSTATUS sys_NtAdjustGroupsToken(TrapFrame& tf) {
             }
         }
     }
+    tok->groups = std::move(next_groups);
     return not_all_assigned ? static_cast<NTSTATUS>(0x00000106u) : STATUS_SUCCESS;
 }
 
@@ -2172,72 +2384,376 @@ NTSTATUS sys_NtAccessCheckByTypeAndAuditAlarm(TrapFrame& tf) {
         arg_at(tf, 15));
 }
 
-NTSTATUS sys_NtQuerySecurityObject(TrapFrame& tf) {
-    ULONG granted = 0;
-    auto obj = ObjectManager::instance().get(arg_at(tf, 0), &granted);
-    if (obj && obj->type == NtObjectType::CmApi) return STATUS_NOT_SUPPORTED;
-    auto info = static_cast<ULONG>(arg_at(tf, 1));
-    auto* sd = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
-    ULONG len = static_cast<ULONG>(arg_at(tf, 3));
-    auto* len_needed = reinterpret_cast<ULONG*>(arg_at(tf, 4));
-    struct Relative {
-        USHORT revision, control;
-        ULONG owner, group, sacl, dacl;
-    } header{1, 0x8004, 0, 0, 0, 0};
-    static_assert(sizeof(header) == 20);
-    ULONG needed = sizeof(header);
-    // The RPC runtime inherits its endpoint ACL from the object directory. Keep
-    // directory rights separate from the generic rights mapped on child ports.
-    struct Ace {
-        uint8_t type, flags;
-        USHORT size;
-        ULONG mask;
-        uint8_t sid[sizeof(sid_system)];
+constexpr ULONG owner_info = 0x00000001u;
+constexpr ULONG group_info = 0x00000002u;
+constexpr ULONG dacl_info = 0x00000004u;
+constexpr ULONG sacl_info = 0x00000008u;
+constexpr ULONG label_info = 0x00000010u;
+constexpr ULONG attribute_info = 0x00000020u;
+constexpr ULONG scope_info = 0x00000040u;
+constexpr ULONG trust_label_info = 0x00000080u;
+constexpr ULONG access_filter_info = 0x00000100u;
+constexpr ULONG backup_info = 0x00010000u;
+constexpr ULONG security_info_all = 0xF00101FFu;
+constexpr USHORT sd_self_relative = 0x8000u;
+constexpr USHORT sd_dacl_present = 0x0004u;
+constexpr USHORT sd_sacl_present = 0x0010u;
+
+struct SdParts {
+    std::vector<uint8_t> owner;
+    std::vector<uint8_t> group;
+    std::vector<uint8_t> sacl;
+    std::vector<uint8_t> dacl;
+    bool sacl_present = false;
+    bool dacl_present = false;
+    USHORT control = 0;
+};
+
+bool valid_acl_memory(const uint8_t* data, size_t limit) {
+    if (limit < 8 || (data[0] != 2 && data[0] != 4)) return false;
+    USHORT size = 0;
+    USHORT count = 0;
+    std::memcpy(&size, data + 2, sizeof(size));
+    std::memcpy(&count, data + 4, sizeof(count));
+    if (size < 8 || size > limit) return false;
+    size_t offset = 8;
+    for (USHORT i = 0; i < count; ++i) {
+        if (offset + 4 > size) return false;
+        USHORT ace_size = 0;
+        std::memcpy(&ace_size, data + offset + 2, sizeof(ace_size));
+        if (ace_size < 8 || offset + ace_size > size) return false;
+        offset += ace_size;
+    }
+    return true;
+}
+
+NTSTATUS parse_stored_sd_parts(const std::vector<uint8_t>& bytes, SdParts& parts) {
+    if (bytes.size() < 20 || bytes[0] != 1) return invalid_security_descr;
+    USHORT control = 0;
+    std::memcpy(&control, bytes.data() + 2, sizeof(control));
+    if (!(control & sd_self_relative)) return invalid_security_descr;
+    parts.control = control;
+    ULONG offsets[4] = {};
+    std::memcpy(offsets, bytes.data() + 4, sizeof(offsets));
+    for (int i = 0; i < 4; ++i) {
+        if (!offsets[i]) continue;
+        if (offsets[i] < 20 || offsets[i] >= bytes.size()) return invalid_security_descr;
+        const uint8_t* data = bytes.data() + offsets[i];
+        const size_t avail = bytes.size() - offsets[i];
+        if (i < 2) {
+            if (!valid_sid(data, avail)) return invalid_sid;
+            const size_t n = sid_size(data);
+            (i == 0 ? parts.owner : parts.group).assign(data, data + n);
+        } else {
+            if (!valid_acl_memory(data, avail)) return invalid_acl;
+            USHORT size = 0;
+            std::memcpy(&size, data + 2, sizeof(size));
+            (i == 2 ? parts.sacl : parts.dacl).assign(data, data + size);
+        }
+    }
+    parts.sacl_present = (control & sd_sacl_present) || !parts.sacl.empty();
+    parts.dacl_present = (control & sd_dacl_present) || !parts.dacl.empty();
+    return STATUS_SUCCESS;
+}
+
+std::vector<uint8_t> single_ace_acl(const uint8_t* sid, ULONG mask, uint8_t type) {
+    const size_t sid_len = sid_size(sid);
+    const USHORT ace_size = static_cast<USHORT>(8 + sid_len);
+    const USHORT acl_size = static_cast<USHORT>(8 + ace_size);
+    std::vector<uint8_t> acl(acl_size, 0);
+    acl[0] = 2;
+    std::memcpy(acl.data() + 2, &acl_size, sizeof(acl_size));
+    const USHORT count = 1;
+    std::memcpy(acl.data() + 4, &count, sizeof(count));
+    uint8_t* ace = acl.data() + 8;
+    ace[0] = type;
+    std::memcpy(ace + 2, &ace_size, sizeof(ace_size));
+    std::memcpy(ace + 4, &mask, sizeof(mask));
+    std::memcpy(ace + 8, sid, sid_len);
+    return acl;
+}
+
+std::vector<uint8_t> rpc_control_acl() {
+    constexpr size_t sid_len = sizeof(sid_system);
+    constexpr USHORT ace_size = static_cast<USHORT>(8 + sid_len);
+    constexpr USHORT acl_size = static_cast<USHORT>(8 + 2 * ace_size);
+    static_assert(ace_size == 20 && acl_size == 48);
+    std::vector<uint8_t> acl(acl_size, 0);
+    acl[0] = 2;
+    std::memcpy(acl.data() + 2, &acl_size, sizeof(acl_size));
+    const USHORT count = 2;
+    std::memcpy(acl.data() + 4, &count, sizeof(count));
+    auto write_ace = [&](size_t offset, uint8_t flags, ULONG mask) {
+        uint8_t* ace = acl.data() + offset;
+        ace[0] = 0;
+        ace[1] = flags;
+        std::memcpy(ace + 2, &ace_size, sizeof(ace_size));
+        std::memcpy(ace + 4, &mask, sizeof(mask));
+        std::memcpy(ace + 8, sid_system, sid_len);
     };
-    struct AclData {
-        USHORT revision, size, count, reserved;
-        Ace directory, child;
-    } acl{2, sizeof(AclData), 2, 0, {0, 0, sizeof(Ace), directory_all_access, {}},
-        {0, 0x09, sizeof(Ace), 0x10000000, {}}}; // OBJECT_INHERIT | INHERIT_ONLY, GENERIC_ALL
-    static_assert(sizeof(AclData) == 48);
-    if (obj && obj->type == NtObjectType::Directory && !strcasecmp(obj->name.c_str(), "\\RPC Control")) {
-        if (info & ~0x17u) {
-            std::fprintf(stderr, "[ntkernel] unsupported RPC directory security info=0x%x\n", info);
+    write_ace(8, 0x00, directory_all_access);
+    write_ace(8 + ace_size, 0x09, 0x10000000u); // OBJECT_INHERIT | INHERIT_ONLY, GENERIC_ALL
+    return acl;
+}
+
+NTSTATUS filter_sacl(const std::vector<uint8_t>& src, const bool (&wanted)[256],
+    std::vector<uint8_t>& out) {
+    if (src.size() < 8 || !valid_acl_memory(src.data(), src.size())) return invalid_acl;
+    USHORT count = 0;
+    std::memcpy(&count, src.data() + 4, sizeof(count));
+    std::vector<const uint8_t*> aces;
+    std::vector<USHORT> sizes;
+    size_t total = 8;
+    size_t offset = 8;
+    for (USHORT i = 0; i < count; ++i) {
+        USHORT ace_size = 0;
+        std::memcpy(&ace_size, src.data() + offset + 2, sizeof(ace_size));
+        if (wanted[src[offset]]) {
+            aces.push_back(src.data() + offset);
+            sizes.push_back(ace_size);
+            total += ace_size;
+        }
+        offset += ace_size;
+    }
+    if (total > 0xffff) return invalid_acl;
+    out.assign(total, 0);
+    out[0] = src[0];
+    const USHORT size = static_cast<USHORT>(total);
+    const USHORT kept = static_cast<USHORT>(aces.size());
+    std::memcpy(out.data() + 2, &size, sizeof(size));
+    std::memcpy(out.data() + 4, &kept, sizeof(kept));
+    size_t dst = 8;
+    for (size_t i = 0; i < aces.size(); ++i) {
+        std::memcpy(out.data() + dst, aces[i], sizes[i]);
+        dst += sizes[i];
+    }
+    return STATUS_SUCCESS;
+}
+
+std::vector<uint8_t> assemble_sd(const SdParts& parts) {
+    size_t total = 20 + parts.owner.size() + parts.group.size();
+    if (parts.sacl_present) total += parts.sacl.size();
+    if (parts.dacl_present) total += parts.dacl.size();
+    std::vector<uint8_t> out(total, 0);
+    out[0] = 1;
+    USHORT control = static_cast<USHORT>(parts.control | sd_self_relative);
+    control = static_cast<USHORT>(control & ~(sd_sacl_present | sd_dacl_present));
+    if (parts.sacl_present) control = static_cast<USHORT>(control | sd_sacl_present);
+    if (parts.dacl_present) control = static_cast<USHORT>(control | sd_dacl_present);
+    std::memcpy(out.data() + 2, &control, sizeof(control));
+    ULONG offsets[4] = {};
+    ULONG offset = 20;
+    auto append = [&](const std::vector<uint8_t>& part, int slot) {
+        if (slot < 2) {
+            if (part.empty()) return;
+        } else if (slot == 2) {
+            if (!parts.sacl_present || part.empty()) return;
+        } else {
+            if (!parts.dacl_present || part.empty()) return;
+        }
+        offsets[slot] = offset;
+        std::memcpy(out.data() + offset, part.data(), part.size());
+        offset += static_cast<ULONG>(part.size());
+    };
+    append(parts.owner, 0);
+    append(parts.group, 1);
+    append(parts.sacl, 2);
+    append(parts.dacl, 3);
+    std::memcpy(out.data() + 4, offsets, sizeof(offsets));
+    return out;
+}
+
+USHORT stored_control_for(USHORT control, bool have_owner, bool have_group, bool have_sacl,
+    bool have_dacl) {
+    USHORT result = static_cast<USHORT>(control & ~sd_self_relative);
+    constexpr USHORT dacl_bits = 0x0004u | 0x0008u | 0x0100u | 0x0400u | 0x1000u;
+    constexpr USHORT sacl_bits = 0x0010u | 0x0020u | 0x0200u | 0x0800u | 0x2000u;
+    if (!have_dacl) result = static_cast<USHORT>(result & ~dacl_bits);
+    if (!have_sacl) result = static_cast<USHORT>(result & ~sacl_bits);
+    if (!have_owner) result = static_cast<USHORT>(result & ~0x0001u);
+    if (!have_group) result = static_cast<USHORT>(result & ~0x0002u);
+    return result;
+}
+
+bool caller_has_security_privilege() {
+    auto caller = current_thread_token();
+    if (!caller) caller = process_token();
+    const auto* token = as_token(caller.get());
+    return token && token->privileges && token_has_privilege(*token, 8, 0);
+}
+
+ULONG query_object_rights(const NtObject* obj, ULONG granted) {
+    if (obj && obj->type == NtObjectType::Token) return token_rights(granted);
+    if (obj && obj->type == NtObjectType::Directory) return map_directory_access(granted);
+    ULONG mapped = granted;
+    if (mapped & maximum_allowed) mapped |= 0x001f0003u;
+    if (mapped & generic_bits) mapped |= read_control;
+    return mapped & ~generic_bits;
+}
+
+NTSTATUS sys_NtQuerySecurityObject(TrapFrame& tf) {
+    const HANDLE handle = arg_at(tf, 0);
+    ULONG granted = 0;
+    auto obj = ObjectManager::instance().get(handle, &granted);
+    if (!obj) {
+        if (handle != NT_CURRENT_PROCESS && handle != NT_CURRENT_THREAD)
+            return STATUS_INVALID_HANDLE;
+        granted = 0x001f0003u;
+    } else if (obj->type == NtObjectType::CmApi) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    const ULONG info = static_cast<ULONG>(arg_at(tf, 1));
+    auto* sd = reinterpret_cast<uint8_t*>(arg_at(tf, 2));
+    const ULONG len = static_cast<ULONG>(arg_at(tf, 3));
+    auto* len_needed = reinterpret_cast<ULONG*>(arg_at(tf, 4));
+    if (info & ~security_info_all) {
+        std::fprintf(stderr, "[ntkernel] NtQuerySecurityObject invalid security info=0x%x\n", info);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const bool rpc = obj && obj->type == NtObjectType::Directory &&
+        !strcasecmp(obj->name.c_str(), "\\RPC Control");
+    if (rpc && (info & ~0x17u)) {
+        std::fprintf(stderr, "[ntkernel] unsupported RPC directory security info=0x%x\n", info);
+        return STATUS_NOT_SUPPORTED;
+    }
+    const ULONG mapped_granted = query_object_rights(obj.get(), granted);
+    ULONG required = read_control;
+    if (info & (sacl_info | backup_info)) required |= access_system_security;
+    if ((mapped_granted & required) != required) return STATUS_ACCESS_DENIED;
+    if ((info & (sacl_info | backup_info)) && !caller_has_security_privilege()) {
+        std::fprintf(stderr, "[ntkernel] NtQuerySecurityObject SeSecurityPrivilege not held\n");
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
+
+    SdParts out_parts;
+    if (obj && !obj->security_descriptor.empty()) {
+        SdParts src;
+        const NTSTATUS parsed = parse_stored_sd_parts(obj->security_descriptor, src);
+        if (parsed != STATUS_SUCCESS) return parsed;
+        const bool include_owner = (info & (owner_info | backup_info)) != 0;
+        const bool include_group = (info & (group_info | backup_info)) != 0;
+        const bool include_dacl = (info & (dacl_info | backup_info)) != 0;
+        const bool include_full_sacl = (info & (sacl_info | backup_info)) != 0;
+        bool wanted[256] = {};
+        if (info & label_info) wanted[0x11] = true;
+        if (info & attribute_info) wanted[0x12] = true;
+        if (info & scope_info) wanted[0x13] = true;
+        if (info & trust_label_info) wanted[0x14] = true;
+        if (info & access_filter_info) wanted[0x15] = true;
+        const bool has_special = (info & (label_info | attribute_info | scope_info |
+            trust_label_info | access_filter_info)) != 0;
+        const bool include_sacl = include_full_sacl || has_special;
+        if (include_owner) out_parts.owner = src.owner;
+        if (include_group) out_parts.group = src.group;
+        if (include_dacl) {
+            out_parts.dacl_present = src.dacl_present;
+            out_parts.dacl = src.dacl;
+        }
+        if (include_sacl) {
+            if (include_full_sacl) {
+                out_parts.sacl_present = src.sacl_present;
+                out_parts.sacl = src.sacl;
+            } else if (has_special && src.sacl_present) {
+                out_parts.sacl_present = true;
+                if (!src.sacl.empty()) {
+                    std::vector<uint8_t> filtered;
+                    const NTSTATUS status = filter_sacl(src.sacl, wanted, filtered);
+                    if (status != STATUS_SUCCESS) return status;
+                    out_parts.sacl = std::move(filtered);
+                }
+            }
+        }
+        out_parts.control = stored_control_for(src.control, !out_parts.owner.empty(),
+            !out_parts.group.empty(), out_parts.sacl_present, out_parts.dacl_present);
+    } else if (rpc) {
+        // The RPC runtime inherits its endpoint ACL from the object directory. Keep
+        // directory rights separate from the generic rights mapped on child ports.
+        if (info & owner_info) out_parts.owner.assign(sid_system, sid_system + sizeof(sid_system));
+        if (info & group_info) out_parts.group.assign(sid_system, sid_system + sizeof(sid_system));
+        if (info & dacl_info) {
+            out_parts.dacl_present = true;
+            out_parts.dacl = rpc_control_acl();
+        }
+    } else if (obj && obj->type == NtObjectType::Token) {
+        if (info & (attribute_info | scope_info | trust_label_info | access_filter_info)) {
+            std::fprintf(stderr,
+                "[ntkernel] NtQuerySecurityObject unsupported token security info=0x%x\n", info);
             return STATUS_NOT_SUPPORTED;
         }
-        if (!(granted & read_control)) return STATUS_ACCESS_DENIED;
-        if (!len_needed) return STATUS_ACCESS_VIOLATION;
-        header.control = 0x8000;
-        if (info & 1) { header.owner = needed; needed += sizeof(sid_system); }
-        if (info & 2) { header.group = needed; needed += sizeof(sid_system); }
-        if (info & 4) {
-            header.control |= 4;
-            header.dacl = needed;
-            needed += sizeof(acl);
+        const auto* token = as_token(obj.get());
+        const bool include_owner = (info & (owner_info | backup_info)) != 0;
+        const bool include_group = (info & (group_info | backup_info)) != 0;
+        const bool include_dacl = (info & (dacl_info | backup_info)) != 0;
+        const bool include_label = (info & (label_info | sacl_info | backup_info)) != 0;
+        if (include_owner) {
+            if (token->owner_sid.empty()) {
+                out_parts.owner.assign(sid_system, sid_system + sizeof(sid_system));
+            } else {
+                if (!valid_sid(token->owner_sid.data(), token->owner_sid.size()))
+                    return invalid_sid;
+                out_parts.owner = token->owner_sid;
+            }
+        }
+        if (include_group) {
+            if (token->primary_group_sid.empty()) {
+                out_parts.group.assign(sid_system, sid_system + sizeof(sid_system));
+            } else {
+                if (!valid_sid(token->primary_group_sid.data(), token->primary_group_sid.size()))
+                    return invalid_sid;
+                out_parts.group = token->primary_group_sid;
+            }
+        }
+        if (include_dacl) {
+            out_parts.dacl_present = true;
+            if (token->default_dacl.empty()) {
+                out_parts.dacl = single_ace_acl(sid_system, token_all_access, 0);
+            } else {
+                if (!valid_acl_memory(token->default_dacl.data(), token->default_dacl.size()))
+                    return invalid_acl;
+                out_parts.dacl = token->default_dacl;
+            }
+        }
+        if (include_label) {
+            static constexpr uint8_t medium_label[] = {1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0};
+            const uint8_t* label_sid = medium_label;
+            if (!token->integrity_sid.empty()) {
+                if (!valid_sid(token->integrity_sid.data(), token->integrity_sid.size()) ||
+                    token->integrity_sid[1] != 1 ||
+                    std::memcmp(token->integrity_sid.data() + 2, label_authority + 2, 6) != 0)
+                    return invalid_sid;
+                label_sid = token->integrity_sid.data();
+            }
+            out_parts.sacl_present = true;
+            out_parts.sacl = single_ace_acl(label_sid, 1, 0x11);
+        }
+    } else {
+        if (info & (sacl_info | backup_info | label_info | attribute_info | scope_info |
+            trust_label_info | access_filter_info)) {
+            const unsigned type = obj ? static_cast<unsigned>(obj->type) : 63u;
+            std::fprintf(stderr,
+                "[ntkernel] NtQuerySecurityObject unsupported security info=0x%x type=%u\n",
+                info, type);
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (info & owner_info) out_parts.owner.assign(sid_system, sid_system + sizeof(sid_system));
+        if (info & group_info) out_parts.group.assign(sid_system, sid_system + sizeof(sid_system));
+        if (info & dacl_info) {
+            constexpr ULONG generic_all_access = 0x001f01ffu;
+            out_parts.dacl_present = true;
+            out_parts.dacl = single_ace_acl(sid_system, generic_all_access, 0);
         }
     }
-    if (len_needed) {
-        if (!writable_user_buffer(len_needed, sizeof(*len_needed))) return STATUS_ACCESS_VIOLATION;
-        *len_needed = needed;
-    }
-    if (obj && !obj->security_descriptor.empty()) {
-        const ULONG stored = static_cast<ULONG>(obj->security_descriptor.size());
-        if (len_needed) *len_needed = stored;
-        if (!sd || len < stored) return STATUS_BUFFER_TOO_SMALL;
-        if (!writable_user_buffer(sd, stored)) return STATUS_ACCESS_VIOLATION;
-        std::memcpy(sd, obj->security_descriptor.data(), stored);
-        return STATUS_SUCCESS;
-    }
+
+    const std::vector<uint8_t> output = assemble_sd(out_parts);
+    if (rpc && !len_needed) return STATUS_ACCESS_VIOLATION;
+    if (len_needed && !writable_user_buffer(len_needed, sizeof(*len_needed)))
+        return STATUS_ACCESS_VIOLATION;
+    const ULONG needed = static_cast<ULONG>(output.size());
+    if (sd && len >= needed && !writable_user_buffer(sd, needed))
+        return STATUS_ACCESS_VIOLATION;
+    if (len_needed) *len_needed = needed;
     if (!sd || len < needed) return STATUS_BUFFER_TOO_SMALL;
-    if (!writable_user_buffer(sd, needed)) return STATUS_ACCESS_VIOLATION;
-    std::memcpy(sd, &header, sizeof(header));
-    if (header.owner) std::memcpy(sd + header.owner, sid_system, sizeof(sid_system));
-    if (header.group) std::memcpy(sd + header.group, sid_system, sizeof(sid_system));
-    if (header.dacl) {
-        std::memcpy(acl.directory.sid, sid_system, sizeof(sid_system));
-        std::memcpy(acl.child.sid, sid_system, sizeof(sid_system));
-        std::memcpy(sd + header.dacl, &acl, sizeof(acl));
-    }
+    std::memcpy(sd, output.data(), needed);
     return STATUS_SUCCESS;
 }
 
@@ -2248,15 +2764,24 @@ NTSTATUS sys_NtSetSecurityObject(TrapFrame& tf) {
     auto obj = ObjectManager::instance().get(handle, &granted);
     if (obj && obj->type == NtObjectType::CmApi) return STATUS_NOT_SUPPORTED;
     if (!obj && handle != NT_CURRENT_PROCESS && handle != NT_CURRENT_THREAD) return STATUS_INVALID_HANDLE;
-    if (obj && obj->type == NtObjectType::Token) {
-        ULONG needed = 0;
-        if (info & 0x04u) needed |= 0x00040000u; // WRITE_DAC
-        if (info & 0x13u) needed |= 0x00080000u; // WRITE_OWNER
-        if (info & 0x08u) needed |= 0x01000000u; // ACCESS_SYSTEM_SECURITY
-        if ((token_rights(granted) & needed) != needed) return STATUS_ACCESS_DENIED;
-        return store_security_descriptor(*obj, arg_at(tf, 2));
-    }
-    if (obj && (obj->type == NtObjectType::Event || obj->type == NtObjectType::Key)) {
+    if (obj && (obj->type == NtObjectType::Token || obj->type == NtObjectType::Event ||
+        obj->type == NtObjectType::Key)) {
+        if (info & ~security_info_all) {
+            std::fprintf(stderr, "[ntkernel] NtSetSecurityObject invalid security info=0x%x\n",
+                info);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (obj->type == NtObjectType::Token) {
+            ULONG needed = 0;
+            if (info & (dacl_info | attribute_info | 0x20000000u | 0x80000000u))
+                needed |= write_dac;
+            if (info & (owner_info | group_info | label_info)) needed |= write_owner;
+            if (info & (sacl_info | scope_info | 0x10000000u | 0x40000000u))
+                needed |= access_system_security;
+            if (info & backup_info) needed |= write_dac | write_owner | access_system_security;
+            if ((token_rights(granted) & needed) != needed) return STATUS_ACCESS_DENIED;
+            return store_security_descriptor(*obj, arg_at(tf, 2));
+        }
         return store_security_descriptor(*obj, arg_at(tf, 2));
     }
     if (!readable_user_buffer(reinterpret_cast<const void*>(arg_at(tf, 2)), 20)) return STATUS_ACCESS_VIOLATION;
@@ -2477,9 +3002,10 @@ NTSTATUS write_package_security_attributes(bool want_sysappid, bool want_pkg,
     }
     needed = align8(needed);
     ULONG needed_u32 = static_cast<ULONG>(needed);
+    if (buf && buf_len >= needed_u32 && !writable_user_buffer(buf, needed_u32))
+        return STATUS_ACCESS_VIOLATION;
     std::memcpy(ret_len, &needed_u32, sizeof(needed_u32));
     if (!buf || buf_len < needed_u32) return STATUS_BUFFER_TOO_SMALL;
-    if (!writable_user_buffer(buf, needed_u32)) return STATUS_ACCESS_VIOLATION;
 
     std::memset(buf, 0, needed_u32);
     const uint64_t base_va = reinterpret_cast<uint64_t>(buf);
@@ -2548,8 +3074,18 @@ NTSTATUS sys_NtQuerySecurityAttributesToken(TrapFrame& tf) {
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 3));
     const ULONG buf_len = static_cast<ULONG>(arg_at(tf, 4));
     auto* ret_len = reinterpret_cast<ULONG*>(arg_at(tf, 5));
-    if (num_req && (!attrs_req || !readable_user_buffer(attrs_req, num_req * sizeof(UNICODE_STRING))))
-        return STATUS_ACCESS_VIOLATION;
+    if (num_req) {
+        if (!attrs_req ||
+            !readable_user_buffer(attrs_req, size_t{num_req} * sizeof(UNICODE_STRING)))
+            return STATUS_ACCESS_VIOLATION;
+        for (ULONG i = 0; i < num_req; ++i) {
+            UNICODE_STRING u{};
+            std::memcpy(&u, attrs_req + i, sizeof(u));
+            if (u.Length && (!u.Buffer ||
+                !readable_user_buffer(reinterpret_cast<const void*>(u.Buffer), u.Length)))
+                return STATUS_ACCESS_VIOLATION;
+        }
+    }
 
     bool want_sysappid = (num_req == 0);
     bool want_pkg = (num_req == 0);
@@ -2577,10 +3113,15 @@ NTSTATUS sys_NtQueryObject(TrapFrame& tf) {
         if ((ret_len && !writable_user_buffer(ret_len, sizeof(*ret_len))) ||
             (buf && len && !writable_user_buffer(buf, len))) return STATUS_ACCESS_VIOLATION;
     }
+    auto check_ret_len = [&]() {
+        return !ret_len || writable_user_buffer(ret_len, sizeof(*ret_len));
+    };
     if (cls == 0) { // ObjectBasicInformation
         constexpr ULONG kNeeded = 56;
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = kNeeded;
         if (!buf || len < kNeeded) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!writable_user_buffer(buf, kNeeded)) return STATUS_ACCESS_VIOLATION;
         std::memset(buf, 0, kNeeded);
         uint32_t access = 0x001F0003u, handles = 1, ptrs = 1;
         if (has_grant) {
@@ -2606,8 +3147,10 @@ NTSTATUS sys_NtQueryObject(TrapFrame& tf) {
         }
         const ULONG str_bytes = static_cast<ULONG>(name.size() * sizeof(char16_t));
         ULONG needed = static_cast<ULONG>(sizeof(UNICODE_STRING)) + str_bytes + 2;
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = needed;
         if (!buf || len < needed) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
         std::memset(buf, 0, sizeof(UNICODE_STRING));
         auto* us = reinterpret_cast<UNICODE_STRING*>(buf);
         auto* dst = buf + sizeof(UNICODE_STRING);
@@ -2650,8 +3193,10 @@ NTSTATUS sys_NtQueryObject(TrapFrame& tf) {
         const ULONG name_chars = static_cast<ULONG>(std::strlen(type_name));
         const ULONG name_bytes = name_chars * 2;
         const ULONG needed = sizeof(OBJECT_TYPE_INFORMATION) + name_bytes + 2;
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = needed;
         if (!buf || len < needed) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
         std::memset(buf, 0, sizeof(OBJECT_TYPE_INFORMATION));
         auto* info = reinterpret_cast<OBJECT_TYPE_INFORMATION*>(buf);
         auto* dst = reinterpret_cast<char16_t*>(buf + sizeof(OBJECT_TYPE_INFORMATION));
@@ -2668,11 +3213,13 @@ NTSTATUS sys_NtQueryObject(TrapFrame& tf) {
     }
 
     if (cls == 4) { // ObjectHandleFlagInformation
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
         if (ret_len) *ret_len = 2;
         if (!buf || len < 2) return STATUS_INFO_LENGTH_MISMATCH;
         bool inherit = false, protect = false;
         if (!ObjectManager::instance().get_handle_flags(h, inherit, protect))
             return STATUS_INVALID_HANDLE;
+        if (!writable_user_buffer(buf, 2)) return STATUS_ACCESS_VIOLATION;
         buf[0] = inherit ? 1 : 0;
         buf[1] = protect ? 1 : 0;
         return STATUS_SUCCESS;
@@ -2878,7 +3425,8 @@ std::vector<uint8_t> serialize_token_blob(const TokenObject& tok, ULONG granted_
     wire.mandatory_policy = tok.mandatory_policy;
     wire.origin_id = tok.origin_id;
     std::vector<uint8_t> blob(sizeof(wire) + tok.user_sid.size() +
-        sizeof(TokenPrivilege) * privs.size() + grp_bytes + 4 + tok.default_dacl.size());
+        sizeof(TokenPrivilege) * privs.size() + grp_bytes + 4 + tok.default_dacl.size() +
+        12 + tok.owner_sid.size() + tok.primary_group_sid.size() + tok.integrity_sid.size() + 4);
     std::memcpy(blob.data(), &wire, sizeof(wire));
     size_t off = sizeof(wire);
     if (!tok.user_sid.empty()) {
@@ -2903,7 +3451,25 @@ std::vector<uint8_t> serialize_token_blob(const TokenObject& tok, ULONG granted_
     uint32_t dacl_len = static_cast<uint32_t>(tok.default_dacl.size());
     std::memcpy(blob.data() + off, &dacl_len, 4);
     off += 4;
-    if (dacl_len) std::memcpy(blob.data() + off, tok.default_dacl.data(), dacl_len);
+    if (dacl_len) {
+        std::memcpy(blob.data() + off, tok.default_dacl.data(), dacl_len);
+        off += dacl_len;
+    }
+    auto write_sid = [&](const std::vector<uint8_t>& sid) {
+        uint32_t len = static_cast<uint32_t>(sid.size());
+        std::memcpy(blob.data() + off, &len, 4);
+        off += 4;
+        if (len) {
+            std::memcpy(blob.data() + off, sid.data(), len);
+            off += len;
+        }
+    };
+    write_sid(tok.owner_sid);
+    write_sid(tok.primary_group_sid);
+    write_sid(tok.integrity_sid);
+    uint32_t attrs = tok.integrity_attributes;
+    std::memcpy(blob.data() + off, &attrs, 4);
+    off += 4;
     return blob;
 }
 
@@ -2950,12 +3516,38 @@ std::shared_ptr<TokenObject> deserialize_token_blob(const uint8_t* data, size_t 
         p += glen;
         tok->groups.push_back(std::move(g));
     }
+    bool dacl_ok = false;
     if (static_cast<size_t>(end - p) >= 4) {
         uint32_t dacl_len = 0;
         std::memcpy(&dacl_len, p, 4);
         p += 4;
         if (dacl_len <= 4096 && static_cast<size_t>(end - p) >= dacl_len) {
             if (dacl_len) tok->default_dacl.assign(p, p + dacl_len);
+            p += dacl_len;
+            dacl_ok = true;
+        }
+    }
+    if (dacl_ok && static_cast<size_t>(end - p) >= 16) {
+        const uint8_t* q = p;
+        auto read_sid = [&](std::vector<uint8_t>& out) {
+            if (static_cast<size_t>(end - q) < 4) return false;
+            uint32_t len = 0;
+            std::memcpy(&len, q, 4);
+            q += 4;
+            if (len > 128 || static_cast<size_t>(end - q) < len) return false;
+            if (len) out.assign(q, q + len);
+            q += len;
+            return true;
+        };
+        std::vector<uint8_t> owner, primary, integrity;
+        if (read_sid(owner) && read_sid(primary) && read_sid(integrity) &&
+            static_cast<size_t>(end - q) >= 4) {
+            uint32_t attrs = 0;
+            std::memcpy(&attrs, q, 4);
+            tok->owner_sid = std::move(owner);
+            tok->primary_group_sid = std::move(primary);
+            tok->integrity_sid = std::move(integrity);
+            tok->integrity_attributes = attrs;
         }
     }
     if (out_granted) *out_granted = wire.granted_access;

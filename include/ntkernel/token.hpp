@@ -64,6 +64,10 @@ struct TokenObject final : NtObject {
     uint64_t origin_id = 0;
     uint64_t auth_id = SYSTEM_TOKEN_MODIFIED_ID;
     std::vector<uint8_t> user_sid;
+    std::vector<uint8_t> owner_sid;
+    std::vector<uint8_t> primary_group_sid;
+    std::vector<uint8_t> integrity_sid;
+    ULONG integrity_attributes = 0x60;
     std::vector<uint8_t> default_dacl;
     std::vector<TokenGroup> groups;
     std::vector<TokenGroup> restricted_sids;

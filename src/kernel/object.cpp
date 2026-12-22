@@ -23,14 +23,14 @@ NtObject::~NtObject() {
     if (thread_owns_mem && thread_exited) {
         if (thread_stack_limit != 0 && thread_stack_base > thread_stack_limit) {
             auto guard = PendingUserWrite::revoke(thread_stack_limit, thread_stack_base - thread_stack_limit);
-            ::munmap(reinterpret_cast<void*>(thread_stack_limit),
+            host_munmap(reinterpret_cast<void*>(thread_stack_limit),
                 static_cast<size_t>(thread_stack_base - thread_stack_limit));
             thread_stack_limit = 0;
             thread_stack_base = 0;
         }
         if (thread_teb_va != 0) {
             auto guard = PendingUserWrite::revoke(thread_teb_va, 8192);
-            ::munmap(reinterpret_cast<void*>(thread_teb_va), 8192);
+            host_munmap(reinterpret_cast<void*>(thread_teb_va), 8192);
             thread_teb_va = 0;
         }
     }
@@ -146,6 +146,7 @@ bool ObjectManager::close(HANDLE h) {
             obj->type != NtObjectType::WaitCompletionPacket &&
             obj->type != NtObjectType::IoCompletion &&
             obj->type != NtObjectType::WorkerFactory &&
+            obj->type != NtObjectType::Section &&
             !(obj->session_sync_id && (obj->type == NtObjectType::Event ||
                 obj->type == NtObjectType::Mutant))) return true;
         if (std::any_of(table_.begin(), table_.end(),
@@ -257,6 +258,9 @@ const char* ObjectManager::type_name(NtObjectType type) {
     case NtObjectType::ReserveObject: return "UserApcReserve";
     case NtObjectType::CmApi: return "Key";
     case NtObjectType::Pipe: return "File";
+    case NtObjectType::CompositionSurface: return "CompositionSurface";
+    case NtObjectType::CompositionResource: return "CompositionResource";
+    case NtObjectType::DxgkSharedObject: return "DxgkSharedObject";
     }
     return "Object";
 }

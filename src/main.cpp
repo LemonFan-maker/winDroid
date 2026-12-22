@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -342,7 +343,7 @@ int main(int argc, char** argv) {
             if (!ec) try_rel_win_path(abs_root, abs_exe);
         }
     }
-    auto load_child_state = [](int fd, std::string* out_cwd, std::vector<uint8_t>* out_env) {
+    auto load_child_state = [](int fd, std::string* out_cwd, std::vector<uint8_t>* out_env) -> bool {
         auto read_exact = [](int rfd, void* dst, size_t len) -> bool {
             auto* p = static_cast<uint8_t*>(dst);
             size_t got = 0;
@@ -357,31 +358,66 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        (void)::lseek(fd, 0, SEEK_SET);
-        ChildLaunchHeader hdr{};
-        if (!read_exact(fd, &hdr, sizeof(hdr)) || hdr.magic != kChildLaunchMagic ||
-            hdr.token_len > 65536 || hdr.cwd_len > 4096 || hdr.env_len > 65536) {
-            return;
+        if (::lseek(fd, 0, SEEK_SET) < 0) {
+            std::fprintf(stderr, "[ntkernel][ERROR] child state seek failed\n");
+            return false;
         }
+        ChildLaunchHeader hdr{};
+        if (!read_exact(fd, &hdr, sizeof(hdr))) {
+            std::fprintf(stderr, "[ntkernel][ERROR] child state header truncated\n");
+            return false;
+        }
+        if (hdr.magic != kChildLaunchMagic || hdr.token_len > 65536 ||
+            hdr.cwd_len > 4096 || hdr.env_len > 65536 ||
+            (hdr.env_len != 0 && (hdr.env_len < 4 || (hdr.env_len & 1u)))) {
+            std::fprintf(stderr,
+                "[ntkernel][ERROR] invalid child state header magic=0x%x token=%u cwd=%u env=%u\n",
+                hdr.magic, hdr.token_len, hdr.cwd_len, hdr.env_len);
+            return false;
+        }
+        std::vector<uint8_t> token_bytes;
         if (hdr.token_len) {
-            std::vector<uint8_t> tok_blob(hdr.token_len);
-            if (read_exact(fd, tok_blob.data(), tok_blob.size())) {
-                init_process_token_from_blob(tok_blob.data(), tok_blob.size());
+            token_bytes.resize(hdr.token_len);
+            if (!read_exact(fd, token_bytes.data(), token_bytes.size())) {
+                std::fprintf(stderr, "[ntkernel][ERROR] child state token truncated\n");
+                return false;
+            }
+            if (!deserialize_token_blob(token_bytes.data(), token_bytes.size())) {
+                std::fprintf(stderr, "[ntkernel][ERROR] child state token invalid\n");
+                return false;
             }
         }
-        if (hdr.cwd_len && out_cwd) {
-            out_cwd->resize(hdr.cwd_len);
-            if (!read_exact(fd, out_cwd->data(), out_cwd->size())) out_cwd->clear();
+        std::string cwd;
+        if (hdr.cwd_len) {
+            cwd.resize(hdr.cwd_len);
+            if (!read_exact(fd, cwd.data(), cwd.size())) {
+                std::fprintf(stderr, "[ntkernel][ERROR] child state cwd truncated\n");
+                return false;
+            }
         }
-        if (hdr.env_len && out_env) {
-            out_env->resize(hdr.env_len);
-            if (!read_exact(fd, out_env->data(), out_env->size())) out_env->clear();
+        std::vector<uint8_t> env;
+        if (hdr.env_len) {
+            env.resize(hdr.env_len);
+            if (!read_exact(fd, env.data(), env.size())) {
+                std::fprintf(stderr, "[ntkernel][ERROR] child state environment truncated\n");
+                return false;
+            }
         }
+        if (!token_bytes.empty())
+            init_process_token_from_blob(token_bytes.data(), token_bytes.size());
+        if (out_cwd) *out_cwd = std::move(cwd);
+        if (out_env) *out_env = std::move(env);
+        return true;
     };
     std::string child_cwd;
     std::vector<uint8_t> child_env;
     if (child_state_fd >= 0) {
-        load_child_state(child_state_fd, &child_cwd, &child_env);
+        if (!load_child_state(child_state_fd, &child_cwd, &child_env)) {
+            if (child_state_fd >= 0) ::close(child_state_fd);
+            if (child_ready_fd >= 0) ::close(child_ready_fd);
+            if (child_go_fd >= 0) ::close(child_go_fd);
+            return 1;
+        }
         if (child_go_fd < 0) {
             ::close(child_state_fd);
             child_state_fd = -1;
@@ -453,22 +489,39 @@ int main(int argc, char** argv) {
         start_child_vm_server(child_ctrl_fd);
     }
     if (child_ready_fd >= 0) {
-        uint64_t ready_info[2] = {
+        const uint64_t tid = static_cast<uint64_t>(::syscall(SYS_gettid));
+        uint64_t ready_info[4] = {
             reinterpret_cast<uint64_t>(ctx.peb),
             ctx.peb ? ctx.peb->ProcessParameters : 0,
+            reinterpret_cast<uint64_t>(ctx.teb),
+            tid,
         };
+        bool ready_ok = tid != 0 && ready_info[0] != 0 && ready_info[1] != 0 &&
+            ready_info[2] != 0;
         const auto* p = reinterpret_cast<const uint8_t*>(ready_info);
         size_t sent = 0;
-        while (sent < sizeof(ready_info)) {
+        while (ready_ok && sent < sizeof(ready_info)) {
             ssize_t n = ::write(child_ready_fd, p + sent, sizeof(ready_info) - sent);
             if (n < 0) {
                 if (errno == EINTR) continue;
+                ready_ok = false;
+                break;
+            }
+            if (n == 0) {
+                ready_ok = false;
                 break;
             }
             sent += static_cast<size_t>(n);
         }
         ::close(child_ready_fd);
         child_ready_fd = -1;
+        if (!ready_ok) {
+            std::fprintf(stderr, "[ntkernel][ERROR] child ready handshake write failed\n");
+            stop_child_vm_server();
+            if (child_state_fd >= 0) ::close(child_state_fd);
+            if (child_go_fd >= 0) ::close(child_go_fd);
+            return 1;
+        }
     }
     if (child_go_fd >= 0) {
         char go = 0;
@@ -484,7 +537,12 @@ int main(int argc, char** argv) {
             std::_Exit(0);
         }
         if (child_state_fd >= 0) {
-            load_child_state(child_state_fd, nullptr, nullptr);
+            if (!load_child_state(child_state_fd, nullptr, nullptr)) {
+                ::close(child_state_fd);
+                child_state_fd = -1;
+                stop_child_vm_server();
+                std::_Exit(1);
+            }
             ::close(child_state_fd);
             child_state_fd = -1;
         }

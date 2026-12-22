@@ -38,6 +38,9 @@ enum class NtObjectType {
     ReserveObject,
     CmApi,
     Pipe,
+    CompositionSurface,
+    CompositionResource,
+    DxgkSharedObject,
 };
 
 struct NtObject;
@@ -56,6 +59,7 @@ struct IoCompletionPacket {
     NTSTATUS status = STATUS_SUCCESS;
     uint64_t information = 0;
     std::shared_ptr<NtObject> wait_packet{};
+    uint64_t wait_association = 0;
 };
 
 struct FileLocation {
@@ -106,12 +110,19 @@ struct NtObject {
     std::mutex child_ctrl_mu;
     uint64_t child_peb_va = 0;
     uint64_t child_params_va = 0;
+    uint64_t child_teb_va = 0;
+    int child_main_tid = -1;
     std::string child_host_exe;
     std::string child_cmdline;
     std::string child_cwd;
     std::vector<uint8_t> child_env;
     std::vector<uint8_t> child_token_blob;
     std::shared_ptr<NtObject> owner_process;
+    LONG process_base_priority = 8;
+    bool process_break_on_termination = false;
+    uint32_t process_handle_checking_mode = 0;
+    uint64_t process_console_host = 0;
+    uint32_t process_mitigation[20] = {};
     bool thread_is_local = false;
     bool thread_owns_mem = false;
     bool thread_suspended = false;
@@ -120,6 +131,10 @@ struct NtObject {
     bool thread_skip_attach = false;
     uint32_t thread_suspend_count = 0;
     int thread_tid = -1;
+    std::mutex thread_info_mu;
+    LONG thread_base_priority = 0;
+    bool thread_hidden_from_debugger = false;
+    std::vector<uint16_t> thread_name;
     NTSTATUS thread_exit_status = STATUS_PENDING;
     uint64_t thread_teb_va = 0;
     uint64_t thread_stack_base = 0;
@@ -131,12 +146,18 @@ struct NtObject {
     std::atomic<uint32_t> iocp_alpc_sources{0};
     std::atomic<uint32_t> iocp_wait_sources{0};
     std::vector<std::weak_ptr<NtObject>> event_wait_packets;
+    std::vector<std::weak_ptr<NtObject>> iocp_alpc_wait_packets;
     std::shared_ptr<NtObject> wf_iocp;
     HANDLE wf_process_handle = 0;
     uint64_t wf_start_routine = 0;
     uint64_t wf_start_parameter = 0;
     uint32_t wf_max_threads = 4;
     uint32_t wf_min_threads = 0;
+    uint32_t wf_binding_count = 0;
+    uint32_t wf_flags = 0;
+    uint32_t wf_soft_max_threads = 0;
+    uint32_t wf_callback_type = 0;
+    uint64_t wf_idle_timeout = 0;
     uint64_t wf_stack_reserve = 0;
     uint64_t wf_stack_commit = 0;
     uint32_t wf_pending_releases = 0;
@@ -145,6 +166,7 @@ struct NtObject {
     bool wf_paused = false;
     bool wf_shutdown = false;
     bool timer_armed = false;
+    bool timer2_compat = false;
     std::chrono::nanoseconds timer_period{};
     std::chrono::steady_clock::time_point timer_deadline{};
     bool close_fd_on_destroy = true;
@@ -156,10 +178,15 @@ struct NtObject {
 
 std::mutex& global_sync_mutex();
 std::condition_variable& global_sync_cv();
+std::mutex& child_lifecycle_mutex();
+bool poll_child_process(NtObject& proc);
+std::shared_ptr<NtObject> find_child_process_by_pid(uint64_t pid);
+std::shared_ptr<NtObject> find_child_thread_by_ids(uint64_t pid, uint64_t tid);
 void post_io_completion(const std::shared_ptr<NtObject>& queue, IoCompletionPacket packet,
     uint64_t teb);
 bool signal_local_event(const std::shared_ptr<NtObject>& event, uint64_t teb,
     LONG* previous = nullptr);
+NTSTATUS signal_sync_event(const std::shared_ptr<NtObject>& event, uint64_t teb);
 void notify_all_sync_waiters();
 std::shared_ptr<NtObject> current_guest_thread_object();
 void complete_local_thread_waits(const std::shared_ptr<NtObject>& thread, uint64_t teb);

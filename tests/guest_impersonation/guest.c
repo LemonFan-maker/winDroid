@@ -9,6 +9,8 @@ NT(NtOpenProcessToken, H, U, H*);
 NT(NtDuplicateToken, H, U, const void*, U, U, H*);
 NT(NtQueryInformationToken, H, U, void*, U, U*);
 NT(NtSetInformationThread, H, U, const void*, U);
+NT(NtQueryInformationThread, H, U, void*, U, U*);
+NT(NtOpenThread, H*, U, void*, void*);
 NT(NtOpenThreadToken, H, U, U, H*);
 NT(NtOpenThreadTokenEx, H, U, U, U, H*);
 NT(NtImpersonateAnonymousToken, H);
@@ -31,6 +33,8 @@ NT(CheckTokenMembership, H, const void*, U*);
 NT(ImpersonateSelf, U);
 NT(RevertToSelf, void);
 NT(OpenThreadToken, H, U, U, H*);
+NT(GetThreadPriority, H);
+NT(SetThreadPriority, H, int);
 __declspec(dllimport) void* TlsGetValue(U);
 
 static const H self = (H)-2;
@@ -44,7 +48,12 @@ static const U anonymous = 0xc00000a6;
 static const U bad_type = 0xc00000a8;
 static const U bad_class = 0xc0000003;
 static const U bad_length = 0xc0000004;
+static const U bad_pointer = 0xc0000005;
+static const U misaligned = 0x80000002u;
+static const U buffer_too_small = 0xc0000023;
+static const U not_implemented = 0xc0000002;
 static const U unsupported = 0xc00000bb;
+static const U terminating = 0xc000004bu;
 
 static void say(const char* text, U len) {
     H io[2];
@@ -88,6 +97,20 @@ static U worker(void* arg) {
     (void)arg;
     H token = 0;
     return NtOpenThreadToken(self, 8, 0, &token);
+}
+
+static volatile U live_stop;
+
+static U live_worker(void* arg) {
+    (void)arg;
+    while (!live_stop) {}
+    return 0;
+}
+
+static uint8_t* current_teb(void) {
+    uint8_t* teb;
+    __asm__ volatile("mov %0, x18" : "=r"(teb));
+    return teb;
 }
 
 static void impersonation(void) {
@@ -220,6 +243,767 @@ static void tls(void) {
     U value = 1;
     CHECK(NtSetInformationThread(self, 0x7f, &value, sizeof(value)) == bad_class);
     SAY("[PASS] ThreadZeroTlsCell clears static and expansion slots");
+}
+
+static void thread_set_info(void) {
+    typedef struct {
+        U status;
+        U pad;
+        H teb;
+        H pid;
+        H tid;
+        H affinity;
+        int32_t priority;
+        int32_t base_priority;
+    } ThreadBasic;
+    ThreadBasic basic = {0};
+    U basic_len = 0;
+    CHECK(sizeof(basic) == 48);
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic_len == sizeof(basic));
+    CHECK(basic.status == 0x103u && basic.teb == (H)current_teb());
+    CHECK(basic.teb != 0 && basic.affinity == 1);
+    CHECK(basic.priority == 8 && basic.base_priority == 0);
+
+    U basic_buf[12];
+    for (U i = 0; i < 12; ++i) basic_buf[i] = 0xa5a5a5a5u;
+    U query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(0, 0x7f, basic_buf, sizeof(basic_buf),
+        &query_ret) == bad_class);
+    CHECK(query_ret == 0xdeadbeefu);
+    CHECK(NtQueryInformationThread(0, 0, 0, 0, 0) == bad_length);
+    CHECK(NtQueryInformationThread(0, 0, basic_buf, sizeof(basic_buf),
+        &query_ret) == bad_handle);
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 0, basic_buf, sizeof(basic_buf) - 1,
+        &query_ret) == bad_length);
+    CHECK(query_ret == 0xdeadbeefu && basic_buf[0] == 0xa5a5a5a5u);
+    U basic_over[13];
+    for (U i = 0; i < 13; ++i) basic_over[i] = 0xa5a5a5a5u;
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 0, basic_over, sizeof(basic_over),
+        &query_ret) == bad_length);
+    CHECK(query_ret == 0xdeadbeefu && basic_over[0] == 0xa5a5a5a5u);
+    CHECK(NtQueryInformationThread(self, 0, 0, sizeof(basic_buf),
+        &query_ret) == bad_pointer);
+    CHECK(query_ret == 0xdeadbeefu);
+    CHECK(NtQueryInformationThread(self, 0, (void*)0x100, sizeof(basic_buf),
+        &query_ret) == bad_pointer);
+    CHECK(NtQueryInformationThread(self, 0, (void*)((uint8_t*)basic_buf + 1),
+        sizeof(basic_buf), &query_ret) == misaligned);
+    CHECK(query_ret == 0xdeadbeefu && basic_buf[0] == 0xa5a5a5a5u);
+    CHECK(NtQueryInformationThread(self, 0, (void*)((uint8_t*)basic_buf + 2),
+        0, &query_ret) == bad_length);
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 0, basic_buf, sizeof(basic_buf),
+        (U*)1) == bad_pointer);
+    CHECK(NtQueryInformationThread(self, 0, basic_buf, sizeof(basic_buf),
+        0) == 0);
+    CHECK(((ThreadBasic*)basic_buf)->priority == 8);
+
+    U times_buf[8];
+    for (U i = 0; i < 8; ++i) times_buf[i] = 0xa5a5a5a5u;
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 1, times_buf, sizeof(times_buf),
+        &query_ret));
+    CHECK(query_ret == sizeof(times_buf));
+    for (U i = 0; i < 8; ++i) CHECK(times_buf[i] == 0);
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 1, times_buf, sizeof(times_buf) - 1,
+        &query_ret) == bad_length);
+    CHECK(query_ret == 0xdeadbeefu);
+    U times_over[9];
+    for (U i = 0; i < 9; ++i) times_over[i] = 0xa5a5a5a5u;
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 1, times_over, sizeof(times_over),
+        &query_ret) == bad_length);
+    CHECK(query_ret == 0xdeadbeefu && times_over[0] == 0xa5a5a5a5u);
+    CHECK(NtQueryInformationThread(self, 1, (void*)((uint8_t*)times_buf + 1),
+        sizeof(times_buf), &query_ret) == misaligned);
+    CHECK(NtQueryInformationThread(self, 1, 0, sizeof(times_buf),
+        &query_ret) == bad_pointer);
+    CHECK(NtQueryInformationThread(self, 1, times_buf, sizeof(times_buf),
+        (U*)1) == bad_pointer);
+    CHECK(query_ret == 0xdeadbeefu);
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(0, 1, times_buf, sizeof(times_buf),
+        &query_ret) == bad_handle);
+    CHECK(query_ret == 0xdeadbeefu);
+
+    U start_buf[2] = {0xa5a5a5a5u, 0xa5a5a5a5u};
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 9, start_buf, sizeof(start_buf),
+        &query_ret));
+    CHECK(query_ret == sizeof(start_buf));
+    CHECK(start_buf[0] == 0 && start_buf[1] == 0);
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(0, 9, start_buf, sizeof(start_buf),
+        &query_ret) == bad_handle);
+    CHECK(query_ret == 0xdeadbeefu && start_buf[0] == 0 && start_buf[1] == 0);
+    start_buf[0] = 0xa5a5a5a5u;
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 9, start_buf, sizeof(start_buf) - 1,
+        &query_ret) == bad_length);
+    CHECK(query_ret == 0xdeadbeefu);
+    U start_over[3] = {0xa5a5a5a5u, 0xa5a5a5a5u, 0xa5a5a5a5u};
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 9, start_over, sizeof(start_over),
+        &query_ret) == bad_length);
+    CHECK(query_ret == 0xdeadbeefu && start_over[0] == 0xa5a5a5a5u);
+    CHECK(NtQueryInformationThread(self, 9, (void*)((uint8_t*)start_buf + 1),
+        sizeof(start_buf), &query_ret) == misaligned);
+    CHECK(NtQueryInformationThread(self, 9, 0, sizeof(start_buf),
+        &query_ret) == bad_pointer);
+    CHECK(NtQueryInformationThread(self, 9, (void*)0x100, sizeof(start_buf),
+        &query_ret) == bad_pointer);
+    CHECK(NtQueryInformationThread(self, 9, start_buf, sizeof(start_buf),
+        (U*)1) == bad_pointer);
+    CHECK(query_ret == 0xdeadbeefu && start_buf[0] == 0xa5a5a5a5u);
+
+    U last_buf = 0xa5a5a5a5u;
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(0x7ffc, 12, &last_buf, sizeof(last_buf),
+        &query_ret));
+    CHECK(last_buf == 1 && query_ret == sizeof(last_buf));
+    last_buf = 0xccccccccu;
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(0, 12, &last_buf, sizeof(last_buf) - 1,
+        &query_ret) == bad_length);
+    CHECK(last_buf == 0xccccccccu && query_ret == 0xdeadbeefu);
+    CHECK(NtQueryInformationThread(0, 12, &last_buf, sizeof(last_buf) + 1,
+        &query_ret) == bad_length);
+    CHECK(last_buf == 0xccccccccu && query_ret == 0xdeadbeefu);
+    CHECK(NtQueryInformationThread(0, 12, &last_buf, 0,
+        &query_ret) == bad_length);
+    CHECK(NtQueryInformationThread(0, 12, 0, 0, &query_ret) == bad_length);
+    CHECK(NtQueryInformationThread(0, 12, (void*)((uint8_t*)&last_buf + 1),
+        sizeof(last_buf), &query_ret) == misaligned);
+    CHECK(last_buf == 0xccccccccu && query_ret == 0xdeadbeefu);
+    CHECK(NtQueryInformationThread(0, 12, 0, sizeof(last_buf),
+        &query_ret) == bad_pointer);
+    CHECK(NtQueryInformationThread(0, 12, &last_buf, sizeof(last_buf),
+        (U*)1) == bad_pointer);
+    CHECK(last_buf == 0xccccccccu);
+    CHECK(!NtQueryInformationThread(0, 12, &last_buf, sizeof(last_buf), 0));
+    CHECK(last_buf == 1);
+
+    U priority = 0;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    priority = -2;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic_len == sizeof(basic));
+    CHECK(basic.priority == 6 && basic.base_priority == -2);
+    priority = -15;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 1 && basic.base_priority == -15);
+    priority = -16;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 1 && basic.base_priority == -16);
+    priority = 15;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 15 && basic.base_priority == 15);
+    priority = 16;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 15 && basic.base_priority == 16);
+    priority = 15;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 15 && basic.base_priority == 15);
+    priority = -3;
+    CHECK(NtSetInformationThread(self, 3, &priority, sizeof(priority)) == invalid);
+    priority = 3;
+    CHECK(NtSetInformationThread(self, 3, &priority, sizeof(priority)) == invalid);
+    priority = 17;
+    CHECK(NtSetInformationThread(self, 3, &priority, sizeof(priority)) == invalid);
+    priority = 0x80000000u;
+    CHECK(NtSetInformationThread(self, 3, &priority, sizeof(priority)) == invalid);
+    basic.priority = 0;
+    basic.base_priority = 0;
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic), &basic_len));
+    CHECK(basic_len == sizeof(basic));
+    CHECK(basic.priority == 15 && basic.base_priority == 15);
+    priority = 0;
+    CHECK(NtSetInformationThread(self, 3, &priority, 8) == bad_length);
+    CHECK(NtSetInformationThread(self, 3, 0, sizeof(priority)) == bad_pointer);
+    CHECK(NtSetInformationThread(0x7ffc, 3, &priority, sizeof(priority)) == bad_handle);
+
+    B flag = 0;
+    CHECK(!NtSetInformationThread(self, 17, 0, 0));
+    CHECK(!NtSetInformationThread(self, 17, &flag, 0));
+    CHECK(NtSetInformationThread(self, 17, &flag, 1) == bad_length);
+    CHECK(NtSetInformationThread(0x7ffc, 17, 0, 0) == bad_handle);
+
+    B hidden = 0xa5;
+    U ret = 0x5a5a5a5au;
+    CHECK(!NtQueryInformationThread(self, 17, &hidden, sizeof(hidden), &ret));
+    CHECK(hidden == 1 && ret == sizeof(B));
+    hidden = 0xa5;
+    ret = 0x5a5a5a5au;
+    CHECK(NtQueryInformationThread(self, 17, &hidden, 0, &ret) == bad_length);
+    CHECK(hidden == 0xa5 && ret == 0x5a5a5a5au);
+    CHECK(NtQueryInformationThread(self, 17, &hidden, 4, &ret) ==
+        bad_length);
+    CHECK(hidden == 0xa5 && ret == 0x5a5a5a5au);
+    hidden = 0xa5;
+    ret = 0x5a5a5a5au;
+    CHECK(NtQueryInformationThread(0x7ffc, 17, &hidden, 4, &ret) ==
+        bad_length);
+    CHECK(hidden == 0xa5 && ret == 0x5a5a5a5au);
+    hidden = 0xa5;
+    CHECK(NtQueryInformationThread(self, 17, &hidden, 0, (U*)1) ==
+        bad_pointer);
+    CHECK(hidden == 0xa5);
+    CHECK(NtQueryInformationThread(self, 17, 0, sizeof(B), &ret) ==
+        bad_length);
+    CHECK(ret == 0x5a5a5a5au);
+    CHECK(NtQueryInformationThread(self, 17, (void*)1, sizeof(B), &ret) ==
+        bad_pointer);
+    CHECK(ret == 0x5a5a5a5au);
+    CHECK(NtQueryInformationThread(self, 17, &hidden, sizeof(B),
+        (U*)1) == bad_pointer);
+    hidden = 0xa5;
+    ret = 0x5a5a5a5au;
+    CHECK(NtQueryInformationThread(0x7ffc, 17, &hidden, sizeof(B), &ret) ==
+        bad_handle);
+    CHECK(hidden == 0xa5 && ret == 0x5a5a5a5au);
+    CHECK(NtQueryInformationThread(0, 17, &hidden, sizeof(B), &ret) ==
+        bad_handle);
+    CHECK(hidden == 0xa5 && ret == 0x5a5a5a5au);
+    H nonlocal = 0;
+    struct {
+        H pid;
+        H tid;
+    } system_thread = {1, 1};
+    CHECK(!NtOpenThread(&nonlocal, 0x40, 0, &system_thread) && nonlocal);
+    ThreadBasic nonlocal_basic = {0};
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(nonlocal, 0, &nonlocal_basic,
+        sizeof(nonlocal_basic), &basic_len));
+    CHECK(basic_len == sizeof(nonlocal_basic));
+    CHECK(nonlocal_basic.status == 0x103u && nonlocal_basic.teb == 0);
+    CHECK(nonlocal_basic.pid == 1 && nonlocal_basic.tid == 1);
+    CHECK(nonlocal_basic.affinity == 1 && nonlocal_basic.priority == 8 &&
+        nonlocal_basic.base_priority == 0);
+    U remote_times[8];
+    for (U i = 0; i < 8; ++i) remote_times[i] = 0xa5a5a5a5u;
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(nonlocal, 1, remote_times,
+        sizeof(remote_times), &query_ret));
+    CHECK(query_ret == sizeof(remote_times));
+    for (U i = 0; i < 8; ++i) CHECK(remote_times[i] == 0);
+    U remote_start[2] = {0xa5a5a5a5u, 0xa5a5a5a5u};
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(nonlocal, 9, remote_start,
+        sizeof(remote_start), &query_ret));
+    CHECK(query_ret == sizeof(remote_start));
+    CHECK(remote_start[0] == 0 && remote_start[1] == 0);
+    hidden = 0xa5;
+    ret = 0x5a5a5a5au;
+    CHECK(NtQueryInformationThread(nonlocal, 17, &hidden, sizeof(hidden),
+        &ret) == unsupported);
+    CHECK(hidden == 0xa5 && ret == 0x5a5a5a5au);
+    priority = 0;
+    CHECK(NtSetInformationThread(nonlocal, 3, &priority, sizeof(priority)) ==
+        unsupported);
+    CHECK(NtSetInformationThread(nonlocal, 17, 0, 0) == unsupported);
+    CHECK(!NtClose(nonlocal));
+    hidden = 0;
+    CHECK(!NtQueryInformationThread(self, 17, &hidden, sizeof(hidden), 0));
+    CHECK(hidden == 1);
+
+    H query_token = 0;
+    CHECK(!NtOpenProcessToken((H)-1, 8, &query_token) && query_token);
+    hidden = 0xa5;
+    ret = 0x5a5a5a5au;
+    CHECK(NtQueryInformationThread(query_token, 17, &hidden, sizeof(hidden),
+        &ret) == wrong_type);
+    CHECK(hidden == 0xa5 && ret == 0x5a5a5a5au);
+    priority = 0;
+    CHECK(NtSetInformationThread(query_token, 3, &priority, sizeof(priority)) ==
+        wrong_type);
+    CHECK(NtSetInformationThread(query_token, 17, 0, 0) == wrong_type);
+    basic.priority = 0;
+    basic.base_priority = 0;
+    basic_len = 0;
+    CHECK(NtQueryInformationThread(query_token, 0, &basic, sizeof(basic),
+        &basic_len) == wrong_type);
+    CHECK(basic.priority == 0 && basic.base_priority == 0);
+    basic_len = 0;
+    CHECK(NtQueryInformationThread(0, 0, &basic, sizeof(basic),
+        &basic_len) == bad_handle);
+    U times_type[8] = {0};
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(query_token, 1, times_type,
+        sizeof(times_type), &query_ret) == wrong_type);
+    U start_type[2] = {0, 0};
+    query_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(query_token, 9, start_type,
+        sizeof(start_type), &query_ret) == wrong_type);
+    CHECK(query_ret == 0xdeadbeefu);
+    last_buf = 0xccccccccu;
+    query_ret = 0xdeadbeefu;
+    CHECK(!NtQueryInformationThread(query_token, 12, &last_buf,
+        sizeof(last_buf), &query_ret));
+    CHECK(last_buf == 1 && query_ret == sizeof(last_buf));
+
+    typedef struct {
+        uint16_t length;
+        uint16_t max;
+        U pad;
+        const void* buffer;
+    } ThreadName;
+    typedef struct {
+        ThreadName hdr;
+        uint16_t data[8];
+    } NameQuery;
+    static const uint16_t name[] = {0x45, 0x78, 0x70};
+    ThreadName tn = {6, 6, 0, name};
+    CHECK(sizeof(tn) == 16);
+    CHECK(sizeof(NameQuery) == 32);
+    CHECK(!NtSetInformationThread(self, 38, &tn, sizeof(tn)));
+    U name_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 38, 0, 0, &name_ret) ==
+        buffer_too_small);
+    CHECK(name_ret == 22);
+    uint8_t short_name[20];
+    for (U i = 0; i < sizeof(short_name); ++i) short_name[i] = 0xab;
+    name_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 38, short_name, sizeof(short_name),
+        &name_ret) == buffer_too_small);
+    CHECK(name_ret == 22);
+    for (U i = 0; i < sizeof(short_name); ++i)
+        CHECK(short_name[i] == 0xab);
+    NameQuery qn;
+    for (U i = 0; i < sizeof(qn); ++i) ((uint8_t*)&qn)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 38, &qn, 22, &name_ret));
+    CHECK(name_ret == 22);
+    CHECK(qn.hdr.length == 6 && qn.hdr.max == 6);
+    CHECK(qn.hdr.buffer == (const void*)qn.data);
+    for (U i = 0; i < 3; ++i) CHECK(qn.data[i] == name[i]);
+    for (U i = 22; i < sizeof(qn); ++i)
+        CHECK(((const uint8_t*)&qn)[i] == 0xab);
+    for (U i = 0; i < sizeof(qn); ++i) ((uint8_t*)&qn)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 38, &qn, sizeof(qn), &name_ret));
+    CHECK(name_ret == 22);
+    CHECK(qn.hdr.length == 6 && qn.hdr.max == 6);
+    CHECK(qn.hdr.buffer == (const void*)qn.data);
+    for (U i = 0; i < 3; ++i) CHECK(qn.data[i] == name[i]);
+    for (U i = 22; i < sizeof(qn); ++i)
+        CHECK(((const uint8_t*)&qn)[i] == 0xab);
+    CHECK(NtQueryInformationThread(0x7ffc, 38, &qn, sizeof(qn), &name_ret) ==
+        bad_handle);
+    CHECK(NtQueryInformationThread(0, 38, &qn, sizeof(qn), &name_ret) ==
+        bad_handle);
+    CHECK(NtQueryInformationThread(query_token, 38, &qn, sizeof(qn),
+        &name_ret) == wrong_type);
+    for (U i = 0; i < sizeof(qn); ++i) ((uint8_t*)&qn)[i] = 0xab;
+    CHECK(NtQueryInformationThread(self, 38, &qn, sizeof(qn), (U*)1) ==
+        bad_pointer);
+    CHECK(((const uint8_t*)&qn)[0] == 0xab);
+    H nonlocal_name = 0;
+    CHECK(!NtOpenThread(&nonlocal_name, 0x40, 0, &system_thread) &&
+        nonlocal_name);
+    for (U i = 0; i < sizeof(qn); ++i) ((uint8_t*)&qn)[i] = 0xab;
+    name_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(nonlocal_name, 38, &qn, sizeof(qn),
+        &name_ret) == unsupported);
+    CHECK(((const uint8_t*)&qn)[0] == 0xab && name_ret == 0xdeadbeefu);
+    CHECK(NtSetInformationThread(query_token, 38, &tn, sizeof(tn)) ==
+        wrong_type);
+    CHECK(NtSetInformationThread(nonlocal_name, 38, &tn, sizeof(tn)) ==
+        unsupported);
+    CHECK(!NtClose(nonlocal_name));
+    tn.length = 0;
+    tn.max = 0;
+    tn.buffer = 0;
+    CHECK(!NtSetInformationThread(self, 38, &tn, sizeof(tn)));
+    for (U i = 0; i < sizeof(qn); ++i) ((uint8_t*)&qn)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 38, &qn, 16, &name_ret));
+    CHECK(name_ret == 16);
+    CHECK(qn.hdr.length == 0 && qn.hdr.max == 0);
+    CHECK(qn.hdr.buffer == (const void*)qn.data);
+    for (U i = 16; i < sizeof(qn); ++i)
+        CHECK(((const uint8_t*)&qn)[i] == 0xab);
+    name_ret = 0xdeadbeefu;
+    CHECK(NtQueryInformationThread(self, 38, 0, 0, &name_ret) ==
+        buffer_too_small);
+    CHECK(name_ret == 16);
+    tn.length = 4;
+    tn.max = 1;
+    tn.buffer = name;
+    CHECK(NtSetInformationThread(self, 38, &tn, sizeof(tn)) == invalid);
+    tn.length = 1;
+    tn.max = 2;
+    CHECK(NtSetInformationThread(self, 38, &tn, sizeof(tn)) == invalid);
+    tn.length = 4;
+    tn.max = 4;
+    tn.buffer = 0;
+    CHECK(NtSetInformationThread(self, 38, &tn, sizeof(tn)) == bad_pointer);
+    tn.buffer = (const void*)0x10;
+    CHECK(NtSetInformationThread(self, 38, &tn, sizeof(tn)) == bad_pointer);
+    tn.buffer = name;
+    CHECK(NtSetInformationThread(self, 38, &tn, 8) == bad_length);
+    CHECK(NtSetInformationThread(self, 38, &tn, 24) == bad_length);
+    CHECK(!NtSetInformationThread(self, 38, &tn, sizeof(tn)));
+    CHECK(NtSetInformationThread(0x7ffc, 38, &tn, sizeof(tn)) == bad_handle);
+
+    U ticket[2] = {0x11223344u, 0x55667788u};
+    typedef struct {
+        U thread_id;
+        U creation_time_low;
+        U flags;
+        U reserved2;
+    } Ticket;
+    typedef struct {
+        Ticket value;
+        U tail;
+    } TicketQuery;
+    CHECK(sizeof(Ticket) == 16 && sizeof(TicketQuery) == 20);
+    CHECK(!NtSetInformationThread(self, 44, ticket, sizeof(ticket)));
+    uint8_t* teb = current_teb();
+    CHECK(teb != 0);
+    for (U i = 0; i < 4; ++i) {
+        CHECK(teb[0x2b8 + i] == (uint8_t)(ticket[0] >> (i * 8)));
+        CHECK(teb[0x2bc + i] == (uint8_t)(ticket[1] >> (i * 8)));
+    }
+    TicketQuery tq;
+    for (U i = 0; i < sizeof(tq); ++i) ((uint8_t*)&tq)[i] = 0xa5;
+    U ticket_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 44, &tq, 16, &ticket_ret));
+    CHECK(ticket_ret == 16);
+    CHECK(tq.value.thread_id == ticket[0]);
+    CHECK(tq.value.creation_time_low == ticket[1]);
+    CHECK(tq.value.flags == 1 && tq.value.reserved2 == 0);
+    CHECK(tq.tail == 0xa5a5a5a5u);
+    for (U i = 0; i < sizeof(tq); ++i) ((uint8_t*)&tq)[i] = 0xa5;
+    ticket_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 44, &tq, sizeof(tq), &ticket_ret));
+    CHECK(ticket_ret == 16);
+    CHECK(tq.value.thread_id == ticket[0]);
+    CHECK(tq.value.creation_time_low == ticket[1]);
+    CHECK(tq.value.flags == 1 && tq.value.reserved2 == 0);
+    CHECK(tq.tail == 0xa5a5a5a5u);
+    for (U i = 0; i < sizeof(tq); ++i) ((uint8_t*)&tq)[i] = 0xa5;
+    ticket_ret = 0;
+    CHECK(NtQueryInformationThread(self, 44, &tq, 8, &ticket_ret) ==
+        bad_length);
+    CHECK(((const uint8_t*)&tq)[0] == 0xa5 && tq.tail == 0xa5a5a5a5u);
+    CHECK(NtQueryInformationThread(self, 44, 0, 16, &ticket_ret) ==
+        bad_pointer);
+    CHECK(NtQueryInformationThread(self, 44, &tq, 16, (U*)1) ==
+        bad_pointer);
+    CHECK(((const uint8_t*)&tq)[0] == 0xa5 && tq.tail == 0xa5a5a5a5u);
+    CHECK(NtQueryInformationThread(0x7ffc, 44, &tq, 16, &ticket_ret) ==
+        bad_handle);
+    CHECK(NtQueryInformationThread(0, 44, &tq, 16, &ticket_ret) ==
+        bad_handle);
+    CHECK(NtQueryInformationThread(query_token, 44, &tq, 16, &ticket_ret) ==
+        wrong_type);
+    CHECK(NtSetInformationThread(self, 44, ticket, 4) == bad_length);
+    CHECK(NtSetInformationThread(self, 44, ticket, 16) == bad_length);
+    CHECK(NtSetInformationThread(self, 44, 0, sizeof(ticket)) == bad_pointer);
+    CHECK(NtSetInformationThread(0x7ffc, 44, ticket, sizeof(ticket)) == bad_handle);
+    CHECK(NtSetInformationThread(0, 44, ticket, sizeof(ticket)) == bad_handle);
+    U zero_ticket[2] = {0, 0};
+    CHECK(!NtSetInformationThread(self, 44, zero_ticket, sizeof(zero_ticket)));
+    for (U i = 0; i < sizeof(tq); ++i) ((uint8_t*)&tq)[i] = 0xa5;
+    ticket_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 44, &tq, 16, &ticket_ret));
+    CHECK(ticket_ret == 16);
+    CHECK(tq.value.thread_id == 0 && tq.value.creation_time_low == 0);
+    CHECK(tq.value.flags == 1 && tq.value.reserved2 == 0);
+    CHECK(tq.tail == 0xa5a5a5a5u);
+    for (U i = 0; i < 8; ++i) CHECK(teb[0x2b8 + i] == 0);
+    H token = 0;
+    CHECK(!NtOpenProcessToken((H)-1, 8, &token) && token);
+    CHECK(NtSetInformationThread(token, 44, ticket, sizeof(ticket)) ==
+        wrong_type);
+    CHECK(!NtClose(token));
+    H remote = 0;
+    struct {
+        H pid;
+        H tid;
+    } remote_thread = {1, 1};
+    CHECK(!NtOpenThread(&remote, 0x40, 0, &remote_thread) && remote);
+    CHECK(NtSetInformationThread(remote, 44, ticket, sizeof(ticket)) ==
+        invalid);
+    CHECK(NtQueryInformationThread(remote, 44, &tq, 16, &ticket_ret) ==
+        invalid);
+    CHECK(!NtClose(remote));
+    U worker_tid = 0;
+    H thread = CreateThread(0, 0, worker, 0, 0, &worker_tid);
+    U code = 0;
+    CHECK(thread && !WaitForSingleObject(thread, 0xffffffff));
+    CHECK(GetExitCodeThread(thread, &code) && code == no_token);
+    CHECK(worker_tid != 0);
+    ThreadBasic dead = {0};
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(thread, 0, &dead, sizeof(dead), &basic_len));
+    CHECK(basic_len == sizeof(dead) && dead.status == no_token);
+    CHECK(dead.pid != 0 && dead.tid == worker_tid && dead.teb != 0);
+    CHECK(dead.affinity == 1 && dead.priority == 8 && dead.base_priority == 0);
+    U dead_times[8];
+    for (U i = 0; i < 8; ++i) dead_times[i] = 0xa5a5a5a5u;
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(thread, 1, dead_times, sizeof(dead_times),
+        &query_ret));
+    CHECK(query_ret == sizeof(dead_times));
+    for (U i = 0; i < 8; ++i) CHECK(dead_times[i] == 0);
+    U dead_start[2] = {0xa5a5a5a5u, 0xa5a5a5a5u};
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(thread, 9, dead_start,
+        sizeof(dead_start), &query_ret));
+    CHECK(query_ret == sizeof(dead_start));
+    CHECK(dead_start[0] != 0 || dead_start[1] != 0);
+    B dead_hidden = 0xa5;
+    U dead_ret = 0x5a5a5a5au;
+    CHECK(NtQueryInformationThread(thread, 17, &dead_hidden,
+        sizeof(dead_hidden), &dead_ret) == terminating);
+    CHECK(dead_hidden == 0xa5 && dead_ret == 0x5a5a5a5au);
+    priority = 1;
+    CHECK(NtSetInformationThread(thread, 3, &priority, sizeof(priority)) ==
+        terminating);
+    CHECK(NtSetInformationThread(thread, 17, 0, 0) == terminating);
+    ThreadName dead_tn = {4, 4, 0, name};
+    CHECK(NtSetInformationThread(thread, 38, &dead_tn, sizeof(dead_tn)) ==
+        terminating);
+    NameQuery dead_q;
+    for (U i = 0; i < sizeof(dead_q); ++i) ((uint8_t*)&dead_q)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(thread, 38, &dead_q, sizeof(dead_q),
+        &name_ret));
+    CHECK(name_ret == 16 && dead_q.hdr.length == 0 && dead_q.hdr.max == 0);
+    CHECK(((const uint8_t*)&dead_q)[16] == 0xab);
+    CHECK(NtSetInformationThread(thread, 44, ticket, sizeof(ticket)) ==
+        invalid);
+    CHECK(NtQueryInformationThread(thread, 44, &tq, 16, &ticket_ret) ==
+        invalid);
+    CHECK(CloseHandle(thread));
+    live_stop = 0;
+    H live = CreateThread(0, 0, live_worker, 0, 0, 0);
+    CHECK(live);
+    H live_other = CreateThread(0, 0, live_worker, 0, 0, 0);
+    CHECK(live_other && live_other != live);
+    last_buf = 0xa5a5a5a5u;
+    query_ret = 0;
+    CHECK(!NtQueryInformationThread(live, 12, &last_buf, sizeof(last_buf),
+        &query_ret));
+    CHECK(last_buf == 0 && query_ret == sizeof(last_buf));
+    CHECK(NtSetInformationThread(live, 44, ticket, sizeof(ticket)) ==
+        invalid);
+    for (U i = 0; i < sizeof(tq); ++i) ((uint8_t*)&tq)[i] = 0xa5;
+    CHECK(NtQueryInformationThread(live, 44, &tq, 16, &ticket_ret) ==
+        invalid);
+    CHECK(((const uint8_t*)&tq)[0] == 0xa5 && tq.tail == 0xa5a5a5a5u);
+    priority = 1;
+    CHECK(!NtSetInformationThread(live, 3, &priority, sizeof(priority)));
+    ThreadBasic live_basic = {0}, other_basic = {0};
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(live, 0, &live_basic, sizeof(live_basic),
+        &basic_len));
+    CHECK(live_basic.status == 0x103u && live_basic.tid != 0 &&
+        live_basic.teb != 0 && live_basic.affinity == 1);
+    CHECK(live_basic.priority == 9 && live_basic.base_priority == 1);
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(live_other, 0, &other_basic,
+        sizeof(other_basic), &basic_len));
+    CHECK(other_basic.status == 0x103u && other_basic.tid != 0 &&
+        other_basic.tid != live_basic.tid && other_basic.teb != 0 &&
+        other_basic.affinity == 1);
+    CHECK(other_basic.priority == 8 && other_basic.base_priority == 0);
+    basic.priority = 0;
+    basic.base_priority = 0;
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 15 && basic.base_priority == 15);
+    CHECK(!NtSetInformationThread(live, 17, 0, 0));
+    B live_hidden = 0, other_hidden = 0xa5;
+    ret = 0;
+    CHECK(!NtQueryInformationThread(live, 17, &live_hidden, sizeof(live_hidden),
+        &ret));
+    CHECK(live_hidden == 1 && ret == sizeof(B));
+    ret = 0;
+    CHECK(!NtQueryInformationThread(live_other, 17, &other_hidden,
+        sizeof(other_hidden), &ret));
+    CHECK(other_hidden == 0 && ret == sizeof(B));
+    static const uint16_t live_name[] = {0x53, 0x69, 0x62};
+    ThreadName live_tn = {6, 6, 0, live_name};
+    CHECK(!NtSetInformationThread(live, 38, &live_tn, sizeof(live_tn)));
+    NameQuery live_q, other_q, self_q;
+    for (U i = 0; i < sizeof(live_q); ++i) ((uint8_t*)&live_q)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(live, 38, &live_q, 22, &name_ret));
+    CHECK(name_ret == 22);
+    CHECK(live_q.hdr.length == 6 && live_q.hdr.max == 6);
+    CHECK(live_q.hdr.buffer == (const void*)live_q.data);
+    for (U i = 0; i < 3; ++i) CHECK(live_q.data[i] == live_name[i]);
+    for (U i = 0; i < sizeof(other_q); ++i) ((uint8_t*)&other_q)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(live_other, 38, &other_q, 16, &name_ret));
+    CHECK(name_ret == 16);
+    CHECK(other_q.hdr.length == 0 && other_q.hdr.max == 0);
+    CHECK(other_q.hdr.buffer == (const void*)other_q.data);
+    for (U i = 0; i < sizeof(self_q); ++i) ((uint8_t*)&self_q)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 38, &self_q, 20, &name_ret));
+    CHECK(name_ret == 20);
+    CHECK(self_q.hdr.length == 4 && self_q.hdr.max == 4);
+    CHECK(self_q.hdr.buffer == (const void*)self_q.data);
+    CHECK(self_q.data[0] == name[0] && self_q.data[1] == name[1]);
+    live_stop = 1;
+    CHECK(!WaitForSingleObject(live, 0xffffffff));
+    CHECK(!WaitForSingleObject(live_other, 0xffffffff));
+    for (U i = 0; i < sizeof(live_q); ++i) ((uint8_t*)&live_q)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(live, 38, &live_q, 22, &name_ret));
+    CHECK(name_ret == 22 && live_q.hdr.length == 6 && live_q.hdr.max == 6);
+    for (U i = 0; i < 3; ++i) CHECK(live_q.data[i] == live_name[i]);
+    CHECK(CloseHandle(live) && CloseHandle(live_other));
+    CHECK(!NtClose(query_token));
+
+    U slot[6] = {0};
+    CHECK(NtSetInformationThread(self, 57, slot, sizeof(slot)) == not_implemented);
+
+    priority = 0;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 8 && basic.base_priority == 0);
+    CHECK(GetThreadPriority((H)-2) == 0);
+    CHECK(SetThreadPriority((H)-2, 2));
+    CHECK(GetThreadPriority((H)-2) == 2);
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 10 && basic.base_priority == 2);
+    CHECK(!SetThreadPriority((H)-2, 3));
+    CHECK(GetThreadPriority((H)-2) == 2);
+    CHECK(SetThreadPriority((H)-2, 15));
+    CHECK(GetThreadPriority((H)-2) == 15);
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 15 && basic.base_priority == 16);
+    CHECK(SetThreadPriority((H)-2, -15));
+    CHECK((int)GetThreadPriority((H)-2) == -15);
+    basic.priority = 0;
+    basic.base_priority = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.priority == 1 && basic.base_priority == -16);
+    CHECK(SetThreadPriority((H)-2, -2));
+    CHECK((int)GetThreadPriority((H)-2) == -2);
+    CHECK(SetThreadPriority((H)-2, 0));
+    CHECK(GetThreadPriority((H)-2) == 0);
+
+    ThreadBasic self_basic = {0};
+    U self_len = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &self_basic, sizeof(self_basic),
+        &self_len));
+    CHECK(self_len == sizeof(self_basic) && self_basic.pid != 0 &&
+        self_basic.tid != 0);
+    CHECK(self_basic.status == 0x103u && self_basic.teb != 0 &&
+        self_basic.affinity == 1);
+    struct {
+        H pid;
+        H tid;
+    } self_cid = {self_basic.pid, self_basic.tid};
+    H self_open = 0;
+    CHECK(!NtOpenThread(&self_open, 0x40, 0, &self_cid) && self_open);
+    priority = 1;
+    CHECK(!NtSetInformationThread(self_open, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(self, 0, &basic, sizeof(basic), &basic_len));
+    CHECK(basic.priority == 9 && basic.base_priority == 1);
+    priority = -1;
+    CHECK(!NtSetInformationThread(self, 3, &priority, sizeof(priority)));
+    basic.priority = 0;
+    basic.base_priority = 0;
+    basic_len = 0;
+    CHECK(!NtQueryInformationThread(self_open, 0, &basic, sizeof(basic),
+        &basic_len));
+    CHECK(basic.status == 0x103u && basic.affinity == 1 &&
+        basic.teb == self_basic.teb && basic.pid == self_basic.pid &&
+        basic.tid == self_basic.tid);
+    CHECK(basic.priority == 7 && basic.base_priority == -1);
+    static const uint16_t self_name[] = {0x41, 0x42};
+    ThreadName self_tn = {4, 4, 0, self_name};
+    CHECK(!NtSetInformationThread(self_open, 38, &self_tn, sizeof(self_tn)));
+    for (U i = 0; i < sizeof(self_q); ++i) ((uint8_t*)&self_q)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(self, 38, &self_q, 20, &name_ret));
+    CHECK(name_ret == 20 && self_q.hdr.length == 4 && self_q.hdr.max == 4);
+    CHECK(self_q.hdr.buffer == (const void*)self_q.data);
+    CHECK(self_q.data[0] == self_name[0] && self_q.data[1] == self_name[1]);
+    static const uint16_t self_name2[] = {0x43, 0x44};
+    ThreadName self_tn2 = {4, 4, 0, self_name2};
+    CHECK(!NtSetInformationThread(self, 38, &self_tn2, sizeof(self_tn2)));
+    for (U i = 0; i < sizeof(self_q); ++i) ((uint8_t*)&self_q)[i] = 0xab;
+    name_ret = 0;
+    CHECK(!NtQueryInformationThread(self_open, 38, &self_q, 20, &name_ret));
+    CHECK(name_ret == 20 && self_q.hdr.length == 4 && self_q.hdr.max == 4);
+    CHECK(self_q.hdr.buffer == (const void*)self_q.data);
+    CHECK(self_q.data[0] == self_name2[0] && self_q.data[1] == self_name2[1]);
+    U open_ticket[2] = {0x10203040u, 0x50607080u};
+    CHECK(!NtSetInformationThread(self_open, 44, open_ticket,
+        sizeof(open_ticket)));
+    for (U i = 0; i < 4; ++i) {
+        CHECK(teb[0x2b8 + i] == (uint8_t)(open_ticket[0] >> (i * 8)));
+        CHECK(teb[0x2bc + i] == (uint8_t)(open_ticket[1] >> (i * 8)));
+    }
+    for (U i = 0; i < sizeof(tq); ++i) ((uint8_t*)&tq)[i] = 0xa5;
+    ticket_ret = 0;
+    CHECK(!NtQueryInformationThread(self_open, 44, &tq, 16, &ticket_ret));
+    CHECK(ticket_ret == 16);
+    CHECK(tq.value.thread_id == open_ticket[0]);
+    CHECK(tq.value.creation_time_low == open_ticket[1]);
+    CHECK(tq.value.flags == 1 && tq.value.reserved2 == 0);
+    CHECK(tq.tail == 0xa5a5a5a5u);
+    CHECK(!NtSetInformationThread(self_open, 44, zero_ticket,
+        sizeof(zero_ticket)));
+    for (U i = 0; i < 8; ++i) CHECK(teb[0x2b8 + i] == 0);
+    priority = 0;
+    CHECK(!NtSetInformationThread(self_open, 3, &priority, sizeof(priority)));
+    CHECK(GetThreadPriority((H)-2) == 0);
+    CHECK(!NtClose(self_open));
+    SAY("[PASS] Thread base priority, hide, name, ticket and shared slot validation");
 }
 
 static const B sid_system[] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
@@ -393,6 +1177,7 @@ static void access(void) {
 void Entry(void) {
     impersonation();
     tls();
+    thread_set_info();
     access();
     NtTerminateProcess((H)-1, 0);
 }

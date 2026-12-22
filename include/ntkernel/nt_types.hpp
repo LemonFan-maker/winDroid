@@ -296,7 +296,9 @@ struct TEB {
     PVOID ProcessEnvironmentBlock;
     ULONG LastErrorValue;
     ULONG CountOfOwnedCriticalSections;
-    uint8_t Reserved[0x1258 - 0x70];
+    uint8_t ReservedBeforeTicket[0x2B8 - 0x70];
+    uint8_t WorkingOnBehalfTicket[8];
+    uint8_t Reserved[0x1258 - 0x2C0];
     UNICODE_STRING StaticUnicodeString;
     char16_t StaticUnicodeBuffer[261];
     uint8_t ReservedTail[0x1800 - 0x1268 - sizeof(StaticUnicodeBuffer)];
@@ -305,6 +307,7 @@ static_assert(offsetof(TEB, NtTib) == 0x00);
 static_assert(offsetof(TEB, ClientId) == 0x40);
 static_assert(offsetof(TEB, ProcessEnvironmentBlock) == 0x60);
 static_assert(offsetof(TEB, LastErrorValue) == 0x68);
+static_assert(offsetof(TEB, WorkingOnBehalfTicket) == 0x2B8);
 static_assert(offsetof(TEB, StaticUnicodeString) == 0x1258);
 static_assert(offsetof(TEB, StaticUnicodeBuffer) == 0x1268);
 static_assert(sizeof(TEB) == 0x1800);
