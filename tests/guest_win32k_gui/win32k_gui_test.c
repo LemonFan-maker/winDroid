@@ -947,7 +947,7 @@ static void check_get_class_info_ex(HANDLE out, uint8_t* teb) {
     *last_error = 0x1234u;
     got = NtUserGetClassInfoEx_raw(0x123456789abcull, (uint64_t)&us_missing,
         (uint64_t)info, (uint64_t)&menu_out, 0, 0, 0, 0, 0, 0, 0, 0);
-    if (got != 0 || *last_error != 1410u || menu_out != 0x5555555555555555ull ||
+    if (got != 0 || *last_error != 1411u || menu_out != 0x5555555555555555ull ||
         info[0] != 0xA5A5A5A5A5A5A5A5ull) {
         fail_test(out, "GetClassInfoEx miss LastError/output mismatch", 183);
     }

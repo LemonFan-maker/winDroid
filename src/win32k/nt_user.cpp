@@ -281,15 +281,18 @@ std::string read_settext_lparam(uint64_t lparam) {
 std::string prop_key_from_arg(uint64_t key_arg) {
     if (key_arg == 0) return {};
     std::string s;
-    if (key_arg <= 0xFFFFULL) {
-        s = lookup_global_atom(static_cast<uint16_t>(key_arg));
-        if (!s.empty()) return s;
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "#%u", static_cast<unsigned int>(key_arg));
-        return buf;
+    if (key_arg <= 0x1FFFFULL) {
+        const uint16_t atom = static_cast<uint16_t>(key_arg & 0xFFFFu);
+        s = lookup_global_atom(atom);
+        if (s.empty()) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "#%u", static_cast<unsigned int>(atom));
+            return buf;
+        }
+    } else {
+        s = read_unicode_string_or_atom(key_arg);
+        if (s.empty()) s = read_utf16_raw_va(key_arg, 256);
     }
-    s = read_unicode_string_or_atom(key_arg);
-    if (s.empty()) s = read_utf16_raw_va(key_arg, 256);
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
@@ -1397,10 +1400,8 @@ NTSTATUS sys_NtUserGetClassInfoEx(TrapFrame& tf) {
     std::string cname = read_unicode_string_or_atom(cname_va);
     const auto* cls = Win32kState::instance().find_window_class(cname);
     if (!cls) {
-        // Public win32k contract: a miss reports ERROR_CLASS_DOES_NOT_EXIST
-        // through the TEB LastErrorValue so user32 can attempt a versioned
-        // class registration before giving up.
-        return user_failure(tf, 1410, STATUS_SUCCESS);
+        // ERROR_CLASS_DOES_NOT_EXIST
+        return user_failure(tf, 1411, STATUS_SUCCESS);
     }
 
     auto* wcx = reinterpret_cast<GuestWNDCLASSEXW*>(wcx_va);
@@ -3389,7 +3390,13 @@ NTSTATUS sys_NtUserSetProp(TrapFrame& tf) {
 }
 
 NTSTATUS sys_NtUserSetProp2(TrapFrame& tf) {
-    return sys_NtUserSetProp(tf);
+    auto* win = Win32kState::instance().get_window(arg_at(tf, 0));
+    const uint64_t key_arg = arg_at(tf, 1);
+    std::string key = prop_key_from_arg(key_arg);
+    if (!win || key.empty()) return 0;
+    if (key_arg > 0xFFFFULL) add_global_atom(key);
+    win->props[key] = arg_at(tf, 2);
+    return 1;
 }
 
 NTSTATUS sys_NtUserInitThreadCoreMessagingIocp2(TrapFrame& tf) {

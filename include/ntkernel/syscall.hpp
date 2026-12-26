@@ -85,6 +85,7 @@ bool is_local_guest_thread(uint32_t tid);
 NTSTATUS spawn_worker_guest_thread(uint64_t start_routine, uint64_t start_param,
     uint64_t caller_teb_va, size_t stack_reserve, size_t stack_commit);
 std::string lookup_global_atom(uint16_t atom);
+uint16_t add_global_atom(const std::string& name);
 NTSTATUS wait_for_objects_timeout_ms(ULONG count, const HANDLE* handles,
     bool wait_all, uint32_t timeout_ms);
 NTSTATUS wait_for_objects_timeout_ms(ULONG count,

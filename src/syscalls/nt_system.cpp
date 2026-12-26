@@ -843,4 +843,21 @@ std::string lookup_global_atom(uint16_t atom) {
     if (it == g_atom_by_id.end()) return {};
     return lower_atom_key(it->second);
 }
+
+uint16_t add_global_atom(const std::string& name) {
+    std::string key = lower_atom_key(name);
+    if (key.empty()) return 0;
+    std::lock_guard<std::mutex> lk(g_atom_mu);
+    auto it = g_atom_by_name.find(key);
+    if (it != g_atom_by_name.end()) {
+        ++g_atom_refs[it->second];
+        return it->second;
+    }
+    uint16_t id = g_next_atom++;
+    if (g_next_atom == 0xFFFFu) g_next_atom = 0xC100u;
+    g_atom_by_name[key] = id;
+    g_atom_by_id[id] = name;
+    g_atom_refs[id] = 1;
+    return id;
+}
 }
