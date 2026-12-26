@@ -199,6 +199,24 @@ void sigsegv_handler(int sig, siginfo_t* info, void* uctx) {
         uint32_t prev = *reinterpret_cast<const uint32_t*>(pc - 4);
         std::fprintf(stderr, "                  [pc-4]=0x%08x [pc]=0x%08x\n", prev, insn);
     }
+    uint64_t fp = uc->uc_mcontext.regs[29];
+    const uint64_t sp = uc->uc_mcontext.sp;
+    if (fp >= sp && fp < sp + 0x200000 && (fp & 7) == 0) {
+        std::fprintf(stderr, "                  bt=[");
+        for (int depth = 0; depth < 12; ++depth) {
+            if (fp < sp || fp >= sp + 0x200000 || (fp & 7) != 0) break;
+            const auto* frame = reinterpret_cast<const uint64_t*>(fp);
+            const uint64_t next_fp = frame[0];
+            const uint64_t ret_pc = frame[1];
+            if (!ret_pc) break;
+            std::fprintf(stderr, "%s0x%llx", depth ? " <- " : "",
+                static_cast<unsigned long long>(ret_pc));
+            if (next_fp <= fp) break;
+            fp = next_fp;
+        }
+        std::fprintf(stderr, "]\n");
+    }
+    dump_recent_syscalls();
 #else
     (void)sig; (void)info; (void)uctx;
 #endif

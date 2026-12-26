@@ -80,6 +80,7 @@ struct KernelLaunchConfig {
 KernelLaunchConfig& kernel_launch_config();
 
 void register_builtin_syscalls();
+void dump_recent_syscalls();
 bool is_local_guest_thread(uint32_t tid);
 NTSTATUS spawn_worker_guest_thread(uint64_t start_routine, uint64_t start_param,
     uint64_t caller_teb_va, size_t stack_reserve, size_t stack_commit);

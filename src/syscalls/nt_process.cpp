@@ -2138,7 +2138,22 @@ NTSTATUS sys_NtSetInformationProcess(TrapFrame& tf) {
         std::vector<TlsAction> actions(cnt);
         std::vector<THREAD_TLS_INFORMATION> entries(cnt);
         std::memcpy(entries.data(), buf + 16, cnt * sizeof(THREAD_TLS_INFORMATION));
-        const std::vector<TEB*> live_tebs = local_guest_tebs(caller_teb);
+        const std::vector<TEB*> all_tebs = local_guest_tebs(caller_teb);
+        std::vector<TEB*> live_tebs;
+        live_tebs.reserve(all_tebs.size());
+        const bool require_vec = (header.OperationType == 0) || (header.TlsIndex > 0);
+        for (TEB* teb : all_tebs) {
+            if (!teb) continue;
+            const uint64_t vec = reinterpret_cast<uint64_t>(teb->ThreadLocalStoragePointer);
+            const uint64_t sentinel = reinterpret_cast<uint64_t>(&teb->ThreadLocalStoragePointer);
+            if (require_vec && (vec == 0 || vec == sentinel)) continue;
+            live_tebs.push_back(teb);
+        }
+        if (live_tebs.size() > cnt) {
+            std::fprintf(stderr,
+                "[TLS] WARN op=%u idx=%u cnt=%zu live_with_tls=%zu total_live=%zu\n",
+                header.OperationType, header.TlsIndex, cnt, live_tebs.size(), all_tebs.size());
+        }
         for (size_t idx = 0; idx < cnt; ++idx) {
             TEB* teb = (idx < live_tebs.size()) ? live_tebs[idx] : nullptr;
             auto& action = actions[idx];

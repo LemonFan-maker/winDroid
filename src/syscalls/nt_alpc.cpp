@@ -112,7 +112,7 @@ NTSTATUS connect_port_common(TrapFrame& tf, bool is_secure) {
         auto sec = ObjectManager::instance().get(view.SectionHandle);
         if (sec && sec->fd >= 0) {
             size_t sz = view.ViewSize ? view.ViewSize : 65536;
-            void* mapped = host_mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED,
+            void* mapped = mmap_win_va(sz, PROT_READ | PROT_WRITE, MAP_SHARED,
                 sec->fd, static_cast<off_t>(view.SectionOffset));
             if (mapped != MAP_FAILED) {
                 view.ViewBase = reinterpret_cast<PVOID>(mapped);

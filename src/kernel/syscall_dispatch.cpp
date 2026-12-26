@@ -5,6 +5,40 @@
 #include <unistd.h>
 
 namespace ntkernel {
+namespace {
+struct RecentSyscall {
+    uint16_t ssn = 0;
+    uint64_t a0 = 0;
+    uint64_t a1 = 0;
+    uint64_t a2 = 0;
+    uint64_t a3 = 0;
+    uint64_t ret = 0;
+    uint64_t lr = 0;
+    bool valid = false;
+};
+
+constexpr size_t kRecentSyscalls = 16;
+thread_local RecentSyscall g_recent_syscalls[kRecentSyscalls];
+thread_local size_t g_recent_syscall_idx = 0;
+}
+
+void dump_recent_syscalls() {
+    std::fprintf(stderr, "                  recent syscalls:\n");
+    for (size_t i = 0; i < kRecentSyscalls; ++i) {
+        const auto& e = g_recent_syscalls[(g_recent_syscall_idx + i) % kRecentSyscalls];
+        if (!e.valid) continue;
+        std::fprintf(stderr,
+            "                    ssn=0x%04x (0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0x%llx lr=0x%llx\n",
+            e.ssn,
+            static_cast<unsigned long long>(e.a0),
+            static_cast<unsigned long long>(e.a1),
+            static_cast<unsigned long long>(e.a2),
+            static_cast<unsigned long long>(e.a3),
+            static_cast<unsigned long long>(e.ret),
+            static_cast<unsigned long long>(e.lr));
+    }
+}
+
 SyscallTable::SyscallTable() {
     for (auto& slot : fast_handlers_) {
         slot.store(nullptr, std::memory_order_relaxed);
@@ -77,21 +111,26 @@ NTSTATUS SyscallTable::dispatch(TrapFrame& tf) {
         }
     }
 
-    if (!trace_enabled_) return fn(tf);
-
     const uint16_t ssn = tf.ssn;
     const unsigned long long args[] = {
         tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5], tf.x[6], tf.x[7],
     };
     const auto lr = static_cast<unsigned long long>(tf.x[30]);
     NTSTATUS st = fn(tf);
+    const auto result = static_cast<unsigned long long>(tf.preserve_x0 ? tf.x[0] : st);
+    g_recent_syscalls[g_recent_syscall_idx % kRecentSyscalls] = {
+        ssn, args[0], args[1], args[2], args[3], result, lr, true,
+    };
+    ++g_recent_syscall_idx;
+
+    if (!trace_enabled_) return st;
+
     std::string resolved = "<unknown>";
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = ssn_to_name_.find(ssn);
         if (it != ssn_to_name_.end()) resolved = it->second;
     }
-    const auto result = static_cast<unsigned long long>(tf.preserve_x0 ? tf.x[0] : st);
     std::fprintf(stderr,
         "[ntkernel][TRACE] %s (SSN=0x%04x) "
         "(0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx, 0x%llx) "
