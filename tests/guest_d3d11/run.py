@@ -53,6 +53,9 @@ expected_swap_backbuffer = 1
 expected_swap_rtv = 0x00000000
 expected_swap_rtv_ptr = 1
 expected_swap_clear = 0x00000000
+expected_swap_present = 0x00000000
+expected_readback_map = 0x00000000
+expected_readback_pixel = 0xffff0000
 expected_swap_for_hwnd = 0x00000000
 expected_swap_chain1 = 1
 expected_swap_for_comp = 0x00000000
@@ -227,6 +230,9 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
         swap_rtv_hr = int(fields["SwapRtv"], 16)
         swap_rtv_ptr = int(fields["SwapRtvPtr"])
         swap_clear_hr = int(fields["SwapClear"], 16)
+        swap_present_hr = int(fields["SwapPresent"], 16)
+        readback_map_hr = int(fields["ReadbackMap"], 16)
+        readback_pixel = int(fields["ReadbackPixel"], 16)
         swap_for_hwnd_hr = int(fields["SwapForHwnd"], 16)
         swap_chain1 = int(fields["SwapChain1"])
         swap_for_comp_hr = int(fields["SwapForComposition"], 16)
@@ -361,18 +367,29 @@ with tempfile.TemporaryDirectory(prefix="wd-d3d11-") as tmp:
           f"SwapFactory=0x{swap_factory_hr:08x} SwapCreate=0x{swap_create_hr:08x} "
           f"SwapChain={swap_chain} SwapGetBuffer=0x{swap_getbuffer_hr:08x} "
           f"SwapBackBuffer={swap_backbuffer} SwapRtv=0x{swap_rtv_hr:08x} "
-          f"SwapRtvPtr={swap_rtv_ptr} SwapClear=0x{swap_clear_hr:08x}")
+          f"SwapRtvPtr={swap_rtv_ptr} SwapClear=0x{swap_clear_hr:08x} "
+          f"SwapPresent=0x{swap_present_hr:08x}")
     if (swap_window, swap_device_hr, swap_factory_hr, swap_create_hr,
             swap_chain, swap_getbuffer_hr, swap_backbuffer, swap_rtv_hr,
-            swap_rtv_ptr, swap_clear_hr) != (
+            swap_rtv_ptr, swap_clear_hr, swap_present_hr) != (
             expected_swap_window, expected_swap_device, expected_swap_factory,
             expected_swap_create, expected_swap_chain, expected_swap_getbuffer,
             expected_swap_backbuffer, expected_swap_rtv, expected_swap_rtv_ptr,
-            expected_swap_clear):
-        print("FAIL swapchain windowed allocation and clear path")
+            expected_swap_clear, expected_swap_present):
+        print("FAIL swapchain windowed allocation, clear and present path")
         ok = False
     else:
-        print("PASS swapchain windowed allocation and clear path")
+        print("PASS swapchain windowed allocation, clear and present path")
+    print(f"EXPECTED ReadbackMap=0x{expected_readback_map:08x} "
+          f"ReadbackPixel=0x{expected_readback_pixel:08x}")
+    print(f"OBSERVED ReadbackMap=0x{readback_map_hr:08x} "
+          f"ReadbackPixel=0x{readback_pixel:08x}")
+    if (readback_map_hr, readback_pixel) != (
+            expected_readback_map, expected_readback_pixel):
+        print("FAIL WARP Clear+Copy+Flush+Map pixel readback")
+        ok = False
+    else:
+        print("PASS WARP Clear+Copy+Flush+Map pixel readback")
     print(f"EXPECTED SwapForHwnd=0x{expected_swap_for_hwnd:08x} "
           f"SwapChain1={expected_swap_chain1} "
           f"SwapForComposition=0x{expected_swap_for_comp:08x} "

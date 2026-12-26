@@ -3,6 +3,8 @@
 #include "ntkernel/vm.hpp"
 #include "ntkernel/win32k.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -141,6 +143,13 @@ struct D3dddiSynchronizationObjectInfo2 {
         struct {
             uint64_t fence_value;
         } fence;
+        struct {
+            uint64_t initial_fence_value;
+            void *fence_value_cpu_va;
+            uint64_t fence_value_gpu_va;
+            uint32_t engine_affinity;
+            uint32_t padding;
+        } monitored_fence;
         struct {
             uint32_t reserved[16];
         } reserved;
@@ -718,7 +727,7 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     const char *unsupported = nullptr;
     switch (request.type) {
     case kQueryUmdPrivate:
-        unsupported = "UMD driver-private payload has no public layout for this software adapter";
+        required = 8;
         break;
     case kQueryUmdDriverName:
         required = sizeof(D3dkmtUmdFilenameInfo);
@@ -773,6 +782,9 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     case 22u: // KMTQAITYPE_WDDM_1_3_CAPS
         required = 4;
         break;
+    case 24u: // KMTQAITYPE_WDDM_2_0_CAPS
+        required = 4;
+        break;
     case 68u: // temp discovery probe
         required = 1;
         break;
@@ -803,6 +815,12 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
     if (request.type == kQueryRegistry) {
         log_query_registry(request);
         return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (request.type == kQueryUmdPrivate) {
+        const uint32_t out[3] = {2u, 0x3200u, 1u};
+        const size_t n = request.data_size >= 12 ? 12 : 8;
+        std::memcpy(request.data, out, n);
+        return STATUS_SUCCESS;
     }
     if (request.type == kQueryUmdDriverName) {
         D3dkmtUmdFilenameInfo info{};
@@ -864,6 +882,9 @@ NTSTATUS query_adapter_info(D3dkmtQueryAdapterInfo &request) {
         std::memcpy(request.data, &is_xbox, sizeof(is_xbox));
     } else if (request.type == 22u) { // KMTQAITYPE_WDDM_1_3_CAPS
         const uint32_t caps = 0x20u;
+        std::memcpy(request.data, &caps, sizeof(caps));
+    } else if (request.type == 24u) { // KMTQAITYPE_WDDM_2_0_CAPS
+        const uint32_t caps = 0x33u;
         std::memcpy(request.data, &caps, sizeof(caps));
     } else if (request.type == 68u) { // KMTQAITYPE_PARAVIRTUALIZATION_RENDER
         const uint8_t val = 0;
@@ -1146,11 +1167,36 @@ NTSTATUS sys_NtGdiDdDDIEscape(TrapFrame &tf) {
             req.private_driver_data, req.private_driver_data_size);
         return STATUS_ACCESS_VIOLATION;
     }
-    if (SyscallTable::instance().trace_enabled())
+    if (req.private_driver_data_size == 16) {
+        uint32_t words[4]{};
+        std::memcpy(words, req.private_driver_data, sizeof(words));
+        if (words[0] == 1u) {
+            words[2] = 0u;
+            words[3] = 1u;
+            std::memcpy(req.private_driver_data, words, sizeof(words));
+        }
+    } else if (req.private_driver_data_size == 56) {
+        uint32_t words[14]{};
+        std::memcpy(words, req.private_driver_data, sizeof(words));
+        if (words[0] == 0u && words[1] == 0u) {
+            words[7] = 1u;
+            std::memcpy(req.private_driver_data, words, sizeof(words));
+        }
+    }
+    if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr,
             "[DXGK] Escape adapter=0x%x device=0x%x type=%u flags=0x%x size=%u ctx=0x%x\n",
             req.adapter, req.device, req.type, req.flags,
             req.private_driver_data_size, req.context);
+        if (req.private_driver_data && req.private_driver_data_size > 0 &&
+            req.private_driver_data_size <= 64) {
+            const auto *p = static_cast<const uint8_t *>(req.private_driver_data);
+            std::fprintf(stderr, "[DXGK]   esc:");
+            for (uint32_t i = 0; i < req.private_driver_data_size; ++i)
+                std::fprintf(stderr, " %02x", p[i]);
+            std::fprintf(stderr, "\n");
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1337,6 +1383,7 @@ struct D3dkmtSynchronizationObjectSlot {
     uint32_t device = 0;
     uint32_t type = 0;
     uint32_t shared_handle = 0;
+    uint64_t fence_va = 0;
     bool shared = false;
     bool nt_security_sharing = false;
 };
@@ -1882,7 +1929,9 @@ NTSTATUS sys_NtGdiDdDDIPresent(TrapFrame &tf) {
                 static_cast<unsigned long long>(req.window));
             return STATUS_INVALID_HANDLE;
         }
-        if (req.vidpn_source_id != 0) {
+        if (req.vidpn_source_id != 0 &&
+            ((flags & kPresentRestrictVidPnSource) ||
+            req.vidpn_source_id != 0xffffffffu)) {
             std::fprintf(stderr,
                 "[DXGK] Present unsupported window VidPnSourceId=%u\n",
                 req.vidpn_source_id);
@@ -1946,7 +1995,9 @@ NTSTATUS sys_NtGdiDdDDIPresent(TrapFrame &tf) {
                     return STATUS_INVALID_HANDLE;
                 }
             }
-            if (pht.flags != 0 || pht.rotation != 1 || pht.color_space != 0) {
+            constexpr uint32_t kFlipTokenCompSurfaceNotifiedEarly = 1u << 25;
+            if ((pht.flags & ~kFlipTokenCompSurfaceNotifiedEarly) != 0 ||
+                pht.rotation != 1 || pht.color_space != 0) {
                 std::fprintf(stderr,
                     "[DXGK] Present unsupported RedirectedFlip token flags=0x%x rotation=%u colorspace=%u\n",
                     pht.flags, pht.rotation, pht.color_space);
@@ -2386,23 +2437,30 @@ NTSTATUS sys_NtGdiDdDDIGetDeviceState(TrapFrame &tf) {
             return STATUS_INVALID_HANDLE;
         }
     }
-    if (req.state_type != 1u) {
-        if (req.state_type >= 2u && req.state_type <= 6u) {
-            std::fprintf(stderr,
-                "[DXGK] GetDeviceState unsupported state_type=%u\n",
-                req.state_type);
-            return STATUS_NOT_SUPPORTED;
-        }
-        std::fprintf(stderr,
-            "[DXGK] GetDeviceState invalid state_type=%u\n",
-            req.state_type);
-        return STATUS_INVALID_PARAMETER;
+    if (req.state_type == 1u) {
+        const uint32_t active = 1u; // D3DKMT_DEVICEEXECUTION_ACTIVE
+        std::memcpy(reinterpret_cast<uint8_t *>(user_request) +
+            offsetof(D3dkmtGetDeviceState, state.state_value),
+            &active, sizeof(active));
+        return STATUS_SUCCESS;
     }
-    const uint32_t active = 1u; // D3DKMT_DEVICEEXECUTION_ACTIVE
-    std::memcpy(reinterpret_cast<uint8_t *>(user_request) +
-        offsetof(D3dkmtGetDeviceState, state.state_value),
-        &active, sizeof(active));
-    return STATUS_SUCCESS;
+    if (req.state_type == 3u) {
+        const uint32_t reset_state = 0u; // D3DKMT_DEVICERESET_STATE
+        std::memcpy(reinterpret_cast<uint8_t *>(user_request) +
+            offsetof(D3dkmtGetDeviceState, state.state_value),
+            &reset_state, sizeof(reset_state));
+        return STATUS_SUCCESS;
+    }
+    if (req.state_type >= 2u && req.state_type <= 6u) {
+        std::fprintf(stderr,
+            "[DXGK] GetDeviceState unsupported state_type=%u\n",
+            req.state_type);
+        return STATUS_NOT_SUPPORTED;
+    }
+    std::fprintf(stderr,
+        "[DXGK] GetDeviceState invalid state_type=%u\n",
+        req.state_type);
+    return STATUS_INVALID_PARAMETER;
 }
 
 NTSTATUS sys_NtGdiDdDDIConfigureSharedResource(TrapFrame &tf) {
@@ -2454,6 +2512,7 @@ NTSTATUS sys_NtGdiDdDDICreateSynchronizationObject(TrapFrame &tf) {
     constexpr uint32_t kMutex = 1;
     constexpr uint32_t kSemaphore = 2;
     constexpr uint32_t kFence = 3;
+    constexpr uint32_t kMonitoredFence = 5;
     constexpr uint32_t kFlagShared = 1u << 0;
     constexpr uint32_t kFlagNtSecuritySharing = 1u << 1;
     constexpr uint32_t kFlagCrossAdapter = 1u << 2;
@@ -2495,14 +2554,18 @@ NTSTATUS sys_NtGdiDdDDICreateSynchronizationObject(TrapFrame &tf) {
             req.info.u.semaphore.initial_count >
                 req.info.u.semaphore.max_count)
             return STATUS_INVALID_PARAMETER;
-    } else if (req.info.type == kFence) {
+    } else if (req.info.type == kFence || req.info.type == kMonitoredFence) {
     } else {
         std::fprintf(stderr,
             "[DXGK] CreateSynchronizationObject unsupported type=%u\n",
             req.info.type);
         return STATUS_NOT_IMPLEMENTED;
     }
-    const uint32_t unsupported_flags = info_flags & kUnsupportedFlags;
+    const uint32_t monitored_allowed = req.info.type == kMonitoredFence
+        ? (kFlagNoSignalMaxValueOnTdr | kFlagNoGPUAccess | kFlagSignalByKmd |
+            kFlagUnwaitCpuWaitersOnlyOnDestroy | kFlagNoSignal | kFlagNoWait)
+        : 0u;
+    const uint32_t unsupported_flags = info_flags & (kUnsupportedFlags & ~monitored_allowed);
     if (unsupported_flags) {
         if (unsupported_flags & (kFlagTopOfPipeline | kFlagNoSignal |
                 kFlagNoWait | kFlagNoSignalMaxValueOnTdr | kFlagNoGPUAccess |
@@ -2512,6 +2575,16 @@ NTSTATUS sys_NtGdiDdDDICreateSynchronizationObject(TrapFrame &tf) {
             "[DXGK] CreateSynchronizationObject unsupported flags=0x%x type=%u\n",
             unsupported_flags, req.info.type);
         return STATUS_NOT_IMPLEMENTED;
+    }
+    uint64_t fence_va = 0;
+    if (req.info.type == kMonitoredFence) {
+        size_t sz = 0x1000;
+        NTSTATUS alloc_st = VirtualMemoryManager::instance().allocate(
+            fence_va, sz, 0x3000u, 0x04u);
+        if (alloc_st != STATUS_SUCCESS)
+            return alloc_st;
+        std::memcpy(reinterpret_cast<void *>(fence_va),
+            &req.info.u.monitored_fence.initial_fence_value, sizeof(uint64_t));
     }
     uint32_t handle = 0;
     uint32_t shared_handle = 0;
@@ -2525,8 +2598,13 @@ NTSTATUS sys_NtGdiDdDDICreateSynchronizationObject(TrapFrame &tf) {
                 break;
             }
         }
-        if (!device_ok)
+        if (!device_ok) {
+            if (fence_va) {
+                size_t sz = 0;
+                VirtualMemoryManager::instance().free(fence_va, sz, 0x8000u);
+            }
             return STATUS_INVALID_HANDLE;
+        }
         for (;;) {
             handle = g_next_sync_object++;
             bool used = false;
@@ -2559,9 +2637,15 @@ NTSTATUS sys_NtGdiDdDDICreateSynchronizationObject(TrapFrame &tf) {
         slot.device = req.device;
         slot.type = req.info.type;
         slot.shared_handle = shared_handle;
+        slot.fence_va = fence_va;
         slot.shared = shared;
         slot.nt_security_sharing = nt_security_sharing;
         g_sync_objects.push_back(slot);
+    }
+    if (req.info.type == kMonitoredFence) {
+        req.info.u.monitored_fence.fence_value_cpu_va =
+            reinterpret_cast<void *>(fence_va);
+        req.info.u.monitored_fence.fence_value_gpu_va = fence_va;
     }
     req.info.shared_handle = legacy_shared ? shared_handle : 0;
     req.sync_object = handle;
@@ -2585,16 +2669,22 @@ NTSTATUS sys_NtGdiDdDDIDestroySynchronizationObject(TrapFrame &tf) {
     D3dkmtDestroySynchronizationObject req{};
     std::memcpy(&req, user_request, sizeof(req));
     bool found = false;
+    uint64_t fence_va = 0;
     {
         std::lock_guard<std::mutex> lock(g_dxgk_mu);
         for (auto it = g_sync_objects.begin(); it != g_sync_objects.end();
             ++it) {
             if (it->handle == req.sync_object) {
+                fence_va = it->fence_va;
                 g_sync_objects.erase(it);
                 found = true;
                 break;
             }
         }
+    }
+    if (fence_va) {
+        size_t sz = 0;
+        VirtualMemoryManager::instance().free(fence_va, sz, 0x8000u);
     }
     return found ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
@@ -2839,6 +2929,36 @@ NTSTATUS sys_NtGdiDdDDIRender(TrapFrame &tf) {
     }
     if (!found)
         return STATUS_INVALID_HANDLE;
+    if (req.command_length >= 24 && req.command_offset <= slot.cmd_size &&
+        req.command_length <= slot.cmd_size - req.command_offset) {
+        const auto *cmd_ptr = reinterpret_cast<const uint8_t *>(
+            slot.cmd_base + req.command_offset);
+        if (readable_user_buffer(cmd_ptr, 24) &&
+            std::memcmp(cmd_ptr, "SYNC", 4) == 0) {
+            HANDLE ev1 = 0;
+            std::memcpy(&ev1, cmd_ptr + 8, sizeof(ev1));
+            auto ev = ObjectManager::instance().get(ev1);
+            if (ev && ev->type == NtObjectType::Event)
+                signal_sync_event(ev, tf.x[18]);
+        }
+    }
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr,
+            "[DXGK] Render ctx=0x%x off=%u cmd_len=%u allocs=%u patches=%u flags=0x%x pdd=%u in_cmd=%p/%u in_alloc=%p/%u in_patch=%p/%u bcast=%u pht=0x%llx\n",
+            req.context, req.command_offset, req.command_length,
+            req.allocation_count, req.patch_location_count, req.flags,
+            req.private_driver_size, req.new_command_buffer,
+            req.new_command_buffer_size, req.new_allocation_list,
+            req.new_allocation_list_size, req.new_patch_location_list,
+            req.new_patch_location_size, req.broadcast_context_count,
+            static_cast<unsigned long long>(req.present_history_token));
+        if (!cmd_trace.empty()) {
+            std::fprintf(stderr, "[DXGK]   cmd:");
+            for (uint8_t b : cmd_trace)
+                std::fprintf(stderr, " %02x", b);
+            std::fprintf(stderr, "\n");
+        }
+    }
     req.new_command_buffer = reinterpret_cast<void *>(slot.cmd_base);
     req.new_command_buffer_size = static_cast<uint32_t>(slot.cmd_size);
     req.new_allocation_list = reinterpret_cast<void *>(slot.alloc_base);
@@ -2848,19 +2968,6 @@ NTSTATUS sys_NtGdiDdDDIRender(TrapFrame &tf) {
     req.queued_buffer_count = 0u;
     req.new_command_buffer_va = slot.cmd_base;
     std::memcpy(user_request, &req, sizeof(req));
-    if (SyscallTable::instance().trace_enabled()) {
-        std::fprintf(stderr,
-            "[DXGK] Render ctx=0x%x off=%u cmd_len=%u allocs=%u patches=%u flags=0x%x pdd=%u\n",
-            req.context, req.command_offset, req.command_length,
-            req.allocation_count, req.patch_location_count, req.flags,
-            req.private_driver_size);
-        if (!cmd_trace.empty()) {
-            std::fprintf(stderr, "[DXGK]   cmd:");
-            for (uint8_t b : cmd_trace)
-                std::fprintf(stderr, " %02x", b);
-            std::fprintf(stderr, "\n");
-        }
-    }
     return STATUS_SUCCESS;
 }
 
@@ -2868,6 +2975,362 @@ REGISTER_NT_SYSCALL(NtGdiDdDDIGetDeviceState, 0xFFFF,
     sys_NtGdiDdDDIGetDeviceState);
 REGISTER_NT_SYSCALL(NtGdiDdDDIRender, 0xFFFF,
     sys_NtGdiDdDDIRender);
+
+struct D3dkmtCreatePagingQueue {
+    uint32_t device;
+    int32_t priority;
+    uint32_t paging_queue;
+    uint32_t sync_object;
+    void *fence_value_cpu_va;
+    uint32_t physical_adapter_index;
+    uint32_t pad0;
+};
+static_assert(sizeof(D3dkmtCreatePagingQueue) == 32);
+
+struct D3dddiDestroyPagingQueue {
+    uint32_t paging_queue;
+};
+static_assert(sizeof(D3dddiDestroyPagingQueue) == 4);
+
+struct D3dkmtPagingQueueSlot {
+    uint32_t handle = 0;
+    uint32_t device = 0;
+    uint32_t sync_object = 0;
+    uint64_t fence_va = 0;
+};
+std::vector<D3dkmtPagingQueueSlot> g_paging_queues;
+uint32_t g_next_paging_queue = 0x8001u;
+
+NTSTATUS sys_NtGdiDdDDICreatePagingQueue(TrapFrame &tf) {
+    auto *user_req = reinterpret_cast<D3dkmtCreatePagingQueue *>(arg_at(tf, 0));
+    if (!user_req)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_req, sizeof(*user_req)) ||
+        !writable_user_buffer(user_req, sizeof(*user_req)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtCreatePagingQueue req{};
+    std::memcpy(&req, user_req, sizeof(req));
+    if (req.physical_adapter_index != 0)
+        return STATUS_INVALID_PARAMETER;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        bool ok = false;
+        for (const auto &d : g_devices) {
+            if (d.handle == req.device) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok)
+            return STATUS_INVALID_HANDLE;
+    }
+    uint64_t fence_va = 0;
+    size_t fence_sz = 0x1000;
+    NTSTATUS st = VirtualMemoryManager::instance().allocate(
+        fence_va, fence_sz, 0x3000u, 0x04u);
+    if (st != STATUS_SUCCESS)
+        return st;
+    std::memset(reinterpret_cast<void *>(fence_va), 0, sizeof(uint64_t));
+    uint32_t pq_handle = 0;
+    uint32_t sync_handle = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        pq_handle = g_next_paging_queue++;
+        sync_handle = g_next_sync_object++;
+        g_paging_queues.push_back({pq_handle, req.device, sync_handle, fence_va});
+    }
+    req.paging_queue = pq_handle;
+    req.sync_object = sync_handle;
+    req.fence_value_cpu_va = reinterpret_cast<void *>(fence_va);
+    std::memcpy(user_req, &req, sizeof(req));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiDdDDIDestroyPagingQueue(TrapFrame &tf) {
+    const auto *user_req =
+        reinterpret_cast<const D3dddiDestroyPagingQueue *>(arg_at(tf, 0));
+    if (!user_req)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_req, sizeof(*user_req)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dddiDestroyPagingQueue req{};
+    std::memcpy(&req, user_req, sizeof(req));
+    uint64_t fence_va = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        auto it = g_paging_queues.begin();
+        for (; it != g_paging_queues.end(); ++it) {
+            if (it->handle == req.paging_queue)
+                break;
+        }
+        if (it == g_paging_queues.end())
+            return STATUS_INVALID_HANDLE;
+        fence_va = it->fence_va;
+        g_paging_queues.erase(it);
+    }
+    if (fence_va) {
+        size_t sz = 0;
+        VirtualMemoryManager::instance().free(fence_va, sz, 0x8000u);
+    }
+    return STATUS_SUCCESS;
+}
+
+struct D3dkmtCreateContextVirtual {
+    uint32_t device;
+    uint32_t node_ordinal;
+    uint32_t engine_affinity;
+    uint32_t flags;
+    void *private_driver_data;
+    uint32_t private_driver_size;
+    uint32_t client_hint;
+    uint32_t context;
+    uint32_t pad0;
+};
+static_assert(sizeof(D3dkmtCreateContextVirtual) == 40);
+
+NTSTATUS sys_NtGdiDdDDICreateContextVirtual(TrapFrame &tf) {
+    auto *user_req = reinterpret_cast<D3dkmtCreateContextVirtual *>(arg_at(tf, 0));
+    if (!user_req)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_req, sizeof(*user_req)) ||
+        !writable_user_buffer(user_req, sizeof(*user_req)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtCreateContextVirtual req{};
+    std::memcpy(&req, user_req, sizeof(req));
+    if (req.private_driver_size > 0 &&
+        (!req.private_driver_data ||
+        !readable_user_buffer(req.private_driver_data, req.private_driver_size)))
+        return STATUS_ACCESS_VIOLATION;
+    uint32_t handle = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        bool ok = false;
+        for (const auto &d : g_devices) {
+            if (d.handle == req.device) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok)
+            return STATUS_INVALID_HANDLE;
+        handle = g_next_context++;
+        g_contexts.push_back({handle, 0, 0, 0, 0, 0, 0, req.device});
+    }
+    req.context = handle;
+    std::memcpy(user_req, &req, sizeof(req));
+    if (SyscallTable::instance().trace_enabled())
+        std::fprintf(stderr, "[DXGK] CreateContextVirtual device=0x%x node=%u -> ctx=0x%x\n",
+            req.device, req.node_ordinal, handle);
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtGdiDdDDICreatePagingQueue, 0xFFFF,
+    sys_NtGdiDdDDICreatePagingQueue);
+REGISTER_NT_SYSCALL(NtGdiDdDDIDestroyPagingQueue, 0xFFFF,
+    sys_NtGdiDdDDIDestroyPagingQueue);
+REGISTER_NT_SYSCALL(NtGdiDdDDICreateContextVirtual, 0xFFFF,
+    sys_NtGdiDdDDICreateContextVirtual);
+
+std::condition_variable g_dxgk_cv;
+
+uint64_t find_sync_fence_va_locked(uint32_t handle) {
+    for (const auto &o : g_sync_objects) {
+        if (o.handle == handle)
+            return o.fence_va;
+    }
+    for (const auto &pq : g_paging_queues) {
+        if (pq.sync_object == handle)
+            return pq.fence_va;
+    }
+    return 0;
+}
+
+bool valid_sync_handle_locked(uint32_t handle) {
+    for (const auto &o : g_sync_objects) {
+        if (o.handle == handle)
+            return true;
+    }
+    for (const auto &pq : g_paging_queues) {
+        if (pq.sync_object == handle)
+            return true;
+    }
+    return false;
+}
+
+void update_fence_value(uint64_t fence_va, uint64_t value) {
+    if (!fence_va)
+        return;
+    auto *p = reinterpret_cast<std::atomic<uint64_t> *>(fence_va);
+    uint64_t cur = p->load(std::memory_order_acquire);
+    while (cur < value &&
+        !p->compare_exchange_weak(cur, value, std::memory_order_release,
+            std::memory_order_acquire)) {}
+}
+
+struct D3dkmtSignalSyncFromGpu2 {
+    uint32_t object_count;
+    uint32_t pad0;
+    const uint32_t *object_handles;
+    uint32_t flags;
+    uint32_t broadcast_context_count;
+    const uint32_t *broadcast_contexts;
+    union {
+        uint64_t fence_value;
+        HANDLE cpu_event_handle;
+        const uint64_t *monitored_fence_values;
+        uint64_t reserved[8];
+    } u;
+};
+static_assert(sizeof(D3dkmtSignalSyncFromGpu2) == 96);
+
+struct D3dkmtSignalSyncFromCpu {
+    uint32_t device;
+    uint32_t object_count;
+    const uint32_t *object_handles;
+    const uint64_t *fence_values;
+    uint32_t flags;
+    uint32_t pad0;
+};
+static_assert(sizeof(D3dkmtSignalSyncFromCpu) == 32);
+
+struct D3dkmtWaitSyncFromCpu {
+    uint32_t device;
+    uint32_t object_count;
+    const uint32_t *object_handles;
+    const uint64_t *fence_values;
+    HANDLE async_event;
+    uint32_t flags;
+    uint32_t pad0;
+};
+static_assert(sizeof(D3dkmtWaitSyncFromCpu) == 40);
+
+NTSTATUS sys_NtGdiDdDDISignalSynchronizationObjectFromGpu2(TrapFrame &tf) {
+    const auto *user_req =
+        reinterpret_cast<const D3dkmtSignalSyncFromGpu2 *>(arg_at(tf, 0));
+    if (!user_req)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_req, sizeof(*user_req)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtSignalSyncFromGpu2 req{};
+    std::memcpy(&req, user_req, sizeof(req));
+    if (req.flags & 0x2u) {
+        auto ev = ObjectManager::instance().get(req.u.cpu_event_handle);
+        if (ev && ev->type == NtObjectType::Event)
+            signal_sync_event(ev, tf.x[18]);
+        return STATUS_SUCCESS;
+    }
+    if (req.object_count == 0)
+        return STATUS_SUCCESS;
+    if (!req.object_handles ||
+        !readable_user_buffer(req.object_handles, req.object_count * sizeof(uint32_t)))
+        return STATUS_ACCESS_VIOLATION;
+    std::vector<uint32_t> handles(req.object_count);
+    std::memcpy(handles.data(), req.object_handles, req.object_count * sizeof(uint32_t));
+    std::vector<uint64_t> values(req.object_count, req.u.fence_value);
+    if (req.u.monitored_fence_values &&
+        readable_user_buffer(req.u.monitored_fence_values,
+            req.object_count * sizeof(uint64_t))) {
+        std::memcpy(values.data(), req.u.monitored_fence_values,
+            req.object_count * sizeof(uint64_t));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        for (uint32_t i = 0; i < req.object_count; ++i) {
+            if (!valid_sync_handle_locked(handles[i]))
+                return STATUS_INVALID_HANDLE;
+            update_fence_value(find_sync_fence_va_locked(handles[i]), values[i]);
+        }
+    }
+    g_dxgk_cv.notify_all();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiDdDDISignalSynchronizationObjectFromCpu(TrapFrame &tf) {
+    const auto *user_req =
+        reinterpret_cast<const D3dkmtSignalSyncFromCpu *>(arg_at(tf, 0));
+    if (!user_req)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_req, sizeof(*user_req)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtSignalSyncFromCpu req{};
+    std::memcpy(&req, user_req, sizeof(req));
+    if (req.object_count == 0)
+        return STATUS_SUCCESS;
+    if (!req.object_handles || !req.fence_values ||
+        !readable_user_buffer(req.object_handles, req.object_count * sizeof(uint32_t)) ||
+        !readable_user_buffer(req.fence_values, req.object_count * sizeof(uint64_t)))
+        return STATUS_ACCESS_VIOLATION;
+    std::vector<uint32_t> handles(req.object_count);
+    std::vector<uint64_t> values(req.object_count);
+    std::memcpy(handles.data(), req.object_handles, req.object_count * sizeof(uint32_t));
+    std::memcpy(values.data(), req.fence_values, req.object_count * sizeof(uint64_t));
+    {
+        std::lock_guard<std::mutex> lock(g_dxgk_mu);
+        for (uint32_t i = 0; i < req.object_count; ++i) {
+            if (!valid_sync_handle_locked(handles[i]))
+                return STATUS_INVALID_HANDLE;
+            update_fence_value(find_sync_fence_va_locked(handles[i]), values[i]);
+        }
+    }
+    g_dxgk_cv.notify_all();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(TrapFrame &tf) {
+    const auto *user_req =
+        reinterpret_cast<const D3dkmtWaitSyncFromCpu *>(arg_at(tf, 0));
+    if (!user_req)
+        return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(user_req, sizeof(*user_req)))
+        return STATUS_ACCESS_VIOLATION;
+    D3dkmtWaitSyncFromCpu req{};
+    std::memcpy(&req, user_req, sizeof(req));
+    if (req.object_count == 0)
+        return STATUS_SUCCESS;
+    if (!req.object_handles || !req.fence_values ||
+        !readable_user_buffer(req.object_handles, req.object_count * sizeof(uint32_t)) ||
+        !readable_user_buffer(req.fence_values, req.object_count * sizeof(uint64_t)))
+        return STATUS_ACCESS_VIOLATION;
+    std::vector<uint32_t> handles(req.object_count);
+    std::vector<uint64_t> values(req.object_count);
+    std::memcpy(handles.data(), req.object_handles, req.object_count * sizeof(uint32_t));
+    std::memcpy(values.data(), req.fence_values, req.object_count * sizeof(uint64_t));
+    const bool wait_any = (req.flags & 0x1u) != 0;
+    std::unique_lock<std::mutex> lock(g_dxgk_mu);
+    auto satisfied = [&] {
+        bool any = false;
+        bool all = true;
+        for (uint32_t i = 0; i < req.object_count; ++i) {
+            uint64_t fva = find_sync_fence_va_locked(handles[i]);
+            uint64_t cur = fva ? reinterpret_cast<std::atomic<uint64_t> *>(fva)->load(
+                std::memory_order_acquire) : values[i];
+            if (cur >= values[i]) any = true;
+            else all = false;
+        }
+        return wait_any ? any : all;
+    };
+    for (uint32_t i = 0; i < req.object_count; ++i) {
+        if (!valid_sync_handle_locked(handles[i]))
+            return STATUS_INVALID_HANDLE;
+    }
+    if (!satisfied()) {
+        g_dxgk_cv.wait_for(lock, std::chrono::milliseconds(50), satisfied);
+    }
+    lock.unlock();
+    if (req.async_event) {
+        auto ev = ObjectManager::instance().get(req.async_event);
+        if (ev && ev->type == NtObjectType::Event)
+            signal_sync_event(ev, tf.x[18]);
+    }
+    return STATUS_SUCCESS;
+}
+
+REGISTER_NT_SYSCALL(NtGdiDdDDISignalSynchronizationObjectFromGpu2, 0xFFFF,
+    sys_NtGdiDdDDISignalSynchronizationObjectFromGpu2);
+REGISTER_NT_SYSCALL(NtGdiDdDDISignalSynchronizationObjectFromCpu, 0xFFFF,
+    sys_NtGdiDdDDISignalSynchronizationObjectFromCpu);
+REGISTER_NT_SYSCALL(NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 0xFFFF,
+    sys_NtGdiDdDDIWaitForSynchronizationObjectFromCpu);
 
 NTSTATUS sys_NtDxgkGetProperties(TrapFrame &tf) {
     std::fprintf(stderr,

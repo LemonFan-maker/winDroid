@@ -418,10 +418,58 @@ void Entry(void) {
             chr = 0;
         }
         line("SwapClear=", (U)chr);
-        // Present is omitted: WARP device removal is a separate dxgk bug.
+        HRESULT phr = (HRESULT)0x80004005u;
+        if (chr >= 0) {
+            typedef HRESULT (*PresentFn)(void *, U, U);
+            phr = ((PresentFn)svtbl[8])(swapchain, 0, 0);
+        }
+        line("SwapPresent=", (U)phr);
         release(rtv);
         release(buf);
     }
+    struct Tex2dDesc {
+        U w, h, mip, arr, fmt, sc, sq, usage, bind, cpu, misc;
+    };
+    struct MappedSubresource {
+        void *data;
+        U row_pitch;
+        U depth_pitch;
+    };
+    HRESULT rb_map_hr = (HRESULT)0x80004005u;
+    U rb_pixel = 0;
+    if (swap_device && swap_context) {
+        void **dvt = *(void ***)swap_device;
+        void **cvt = *(void ***)swap_context;
+        struct Tex2dDesc rt_desc = {16, 16, 1, 1, 87, 1, 0, 0, 0x20, 0, 0};
+        struct Tex2dDesc st_desc = {16, 16, 1, 1, 87, 1, 0, 3, 0, 0x20000, 0};
+        void *rt_tex = 0, *st_tex = 0, *rb_rtv = 0;
+        typedef HRESULT (*CreateTexFn)(void *, const struct Tex2dDesc *, void *, void **);
+        typedef HRESULT (*CreateRtvFn)(void *, void *, void *, void **);
+        typedef void (*ClearRtvFn)(void *, void *, const float *);
+        typedef void (*CopyResFn)(void *, void *, void *);
+        typedef void (*FlushFn)(void *);
+        typedef HRESULT (*MapFn)(void *, void *, U, U, U, struct MappedSubresource *);
+        typedef void (*UnmapFn)(void *, void *, U);
+        if (((CreateTexFn)dvt[5])(swap_device, &rt_desc, 0, &rt_tex) >= 0 &&
+            ((CreateTexFn)dvt[5])(swap_device, &st_desc, 0, &st_tex) >= 0 &&
+            ((CreateRtvFn)dvt[9])(swap_device, rt_tex, 0, &rb_rtv) >= 0) {
+            const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+            ((ClearRtvFn)cvt[50])(swap_context, rb_rtv, red);
+            ((CopyResFn)cvt[47])(swap_context, st_tex, rt_tex);
+            ((FlushFn)cvt[111])(swap_context);
+            struct MappedSubresource mapped = {0, 0, 0};
+            rb_map_hr = ((MapFn)cvt[14])(swap_context, st_tex, 0, 1, 0, &mapped);
+            if (rb_map_hr >= 0 && mapped.data) {
+                rb_pixel = *(volatile U *)mapped.data;
+                ((UnmapFn)cvt[15])(swap_context, st_tex, 0);
+            }
+        }
+        release(rb_rtv);
+        release(st_tex);
+        release(rt_tex);
+    }
+    line("ReadbackMap=", (U)rb_map_hr);
+    line("ReadbackPixel=", rb_pixel);
     release(swapchain);
     release(swap_factory);
     release(swap_context);

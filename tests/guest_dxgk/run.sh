@@ -33,7 +33,12 @@ printf '%s\n' 'LIBRARY win32u.dll' EXPORTS \
   NtGdiDdDDIConfigureSharedResource \
   NtGdiDdDDICreateSynchronizationObject \
   NtGdiDdDDIDestroySynchronizationObject NtGdiDdDDIShareObjects \
-  NtCreateCompositionSurfaceHandle \
+  NtGdiDdDDICreatePagingQueue NtGdiDdDDIDestroyPagingQueue \
+  NtGdiDdDDICreateContextVirtual \
+  NtGdiDdDDISignalSynchronizationObjectFromGpu2 \
+  NtGdiDdDDISignalSynchronizationObjectFromCpu \
+  NtGdiDdDDIWaitForSynchronizationObjectFromCpu \
+  NtCreateCompositionSurfaceHandle NtNotifyPresentToCompositionSurface \
   NtUserCreateWindowEx NtUserDestroyWindow NtUserRegisterClassExWOW \
   NtUserShowWindow >"$tmp/win32u.def"
 llvm-dlltool -m arm64 -d "$tmp/ntdll.def" -l "$tmp/ntdll.lib"

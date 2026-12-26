@@ -600,6 +600,13 @@ NT(NtGdiDdDDIDestroyContext, 0xffff, struct DestroyContext *)
 NT(NtGdiDdDDICreateAllocation, 0xffff, struct CreateAllocation *)
 NT(NtGdiDdDDIPresent, 0xffff, struct Present *)
 NT(NtCreateCompositionSurfaceHandle, 0xffff, H, U, H *)
+NT(NtNotifyPresentToCompositionSurface, 0xffff, H, const uint64_t *)
+NT(NtGdiDdDDICreatePagingQueue, 0xffff, void *)
+NT(NtGdiDdDDIDestroyPagingQueue, 0xffff, const void *)
+NT(NtGdiDdDDICreateContextVirtual, 0xffff, void *)
+NT(NtGdiDdDDISignalSynchronizationObjectFromGpu2, 0xffff, const void *)
+NT(NtGdiDdDDISignalSynchronizationObjectFromCpu, 0xffff, const void *)
+NT(NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 0xffff, const void *)
 NT(NtGdiDdDDIDestroyAllocation, 0xffff, struct DestroyAllocation *)
 NT(NtGdiDdDDIDestroyAllocation2, 0xffff, struct DestroyAllocation2 *)
 NT(NtGdiDdDDILock, 0xffff, struct Lock *)
@@ -3082,12 +3089,29 @@ void Entry(void) {
         }
     }
 
+    U umd_priv[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
+    query.adapter = open.adapter;
+    query.type = KMTQAITYPE_UMDRIVERPRIVATE;
+    query.data = umd_priv;
+    query.data_size = 4;
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0xc0000023u);
+    query.data_size = 8;
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(umd_priv[0] == 2u && umd_priv[1] == 0x3200u && umd_priv[2] == 0xffffffffu);
+    query.data_size = 12;
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(umd_priv[0] == 2u && umd_priv[1] == 0x3200u && umd_priv[2] == 1u);
+    U wddm20_caps = 0xffffffffu;
+    query.type = 24u;
+    query.data = &wddm20_caps;
+    query.data_size = 4;
+    CHECK(NtGdiDdDDIQueryAdapterInfo(&query) == 0);
+    CHECK(wddm20_caps == 0x33u);
+
     const struct {
         U type;
         U size;
     } unsupported_queries[] = {
-        {KMTQAITYPE_UMDRIVERPRIVATE, 8},
-        {KMTQAITYPE_UMDRIVERPRIVATE, 12},
         {KMTQAITYPE_NODEPERFDATA, sizeof(struct NodePerfData)},
         {KMTQAITYPE_ADAPTERPERFDATA, sizeof(struct AdapterPerfData)}
     };
@@ -3901,9 +3925,12 @@ void Entry(void) {
         CHECK_REJECTED(NtGdiDdDDIGetDeviceState(&device_state), 0xc000000du,
             device_state);
     }
+    device_state.state_type = D3DKMT_DEVICESTATE_RESET;
+    device_state.state.state_value = 0xdeadbeefu;
+    CHECK(NtGdiDdDDIGetDeviceState(&device_state) == 0);
+    CHECK(device_state.state.state_value == 0u);
     const U unsupported_state_types[] = {
         D3DKMT_DEVICESTATE_PRESENT,
-        D3DKMT_DEVICESTATE_RESET,
         D3DKMT_DEVICESTATE_PRESENT_DWM,
         D3DKMT_DEVICESTATE_PAGE_FAULT,
         D3DKMT_DEVICESTATE_PRESENT_QUEUE
@@ -4221,6 +4248,69 @@ void Entry(void) {
         (struct DestroyContext *)(uintptr_t)1) == 0xc0000005u);
     render.context = context;
     CHECK(NtGdiDdDDIRender(&render) == 0xc0000008u);
+
+    {
+        struct {
+            U device;
+            int32_t priority;
+            U paging_queue;
+            U sync_object;
+            void *fence_va;
+            U physical_adapter_index;
+            U pad0;
+        } pq = {device, 0, 0, 0, 0, 0, 0};
+        CHECK(NtGdiDdDDICreatePagingQueue(&pq) == 0);
+        CHECK(pq.paging_queue != 0 && pq.sync_object != 0 && pq.fence_va != 0);
+        CHECK(*(volatile uint64_t *)pq.fence_va == 0);
+        uint64_t val = 7;
+        struct {
+            U object_count, pad0;
+            const U *handles;
+            U flags, bcast_count;
+            const U *bcast;
+            union {
+                uint64_t fence_val;
+                const uint64_t *values;
+                uint64_t reserved[8];
+            } u;
+        } sig_gpu = {1, 0, &pq.sync_object, 0, 0, 0, {0}};
+        sig_gpu.u.values = &val;
+        CHECK(NtGdiDdDDISignalSynchronizationObjectFromGpu2(&sig_gpu) == 0);
+        CHECK(*(volatile uint64_t *)pq.fence_va == 7);
+        uint64_t val2 = 11;
+        struct {
+            U device, count;
+            const U *handles;
+            const uint64_t *values;
+            U flags, pad0;
+        } sig_cpu = {device, 1, &pq.sync_object, &val2, 0, 0};
+        CHECK(NtGdiDdDDISignalSynchronizationObjectFromCpu(&sig_cpu) == 0);
+        CHECK(*(volatile uint64_t *)pq.fence_va == 11);
+        struct {
+            U device, count;
+            const U *handles;
+            const uint64_t *values;
+            H async_event;
+            U flags, pad0;
+        } wait_cpu = {device, 1, &pq.sync_object, &val2, 0, 0, 0};
+        CHECK(NtGdiDdDDIWaitForSynchronizationObjectFromCpu(&wait_cpu) == 0);
+        struct {
+            U device, node, affinity, flags;
+            void *pdd;
+            U pdd_sz, hint, ctx, pad0;
+        } cv = {device, 0, 1, 0, 0, 0, 0, 0, 0};
+        CHECK(NtGdiDdDDICreateContextVirtual(&cv) == 0);
+        CHECK(cv.ctx != 0);
+        struct DestroyContext dc = {cv.ctx};
+        CHECK(NtGdiDdDDIDestroyContext(&dc) == 0);
+        CHECK(NtGdiDdDDIDestroyPagingQueue(&pq.paging_queue) == 0);
+        H surf = 0;
+        CHECK(NtCreateCompositionSurfaceHandle(0, 3, &surf) == 0 && surf != 0);
+        uint64_t present_id = 1;
+        CHECK(NtNotifyPresentToCompositionSurface(surf, &present_id) == 0);
+        CHECK(NtNotifyPresentToCompositionSurface(surf, 0) == 0xc000000du);
+        CHECK(NtClose(surf) == 0);
+    }
 
     struct DestroyDevice destroy_device = {device};
     CHECK(NtGdiDdDDIDestroyDevice(&destroy_device) == 0);
