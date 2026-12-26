@@ -405,6 +405,8 @@ private:
         int32_t count = 0;
         int32_t max_count = 1;
         uint32_t owner_cid = 0;
+        uint32_t owner_tid = 0;
+        int32_t recursion = 0;
         std::string name;
         uint64_t refs = 0;
         std::list<std::pair<uint32_t, uint64_t>> waiters;

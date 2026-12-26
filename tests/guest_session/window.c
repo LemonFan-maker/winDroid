@@ -39,12 +39,17 @@ DEFINE_NT_SYSCALL(NtWriteFile_raw, 0x0008)
 DEFINE_NT_SYSCALL(NtReleaseSemaphore_raw, 0x000A)
 DEFINE_NT_SYSCALL(NtSetEvent_raw, 0x000E)
 DEFINE_NT_SYSCALL(NtClose_raw, 0x000F)
+DEFINE_NT_SYSCALL(NtReleaseMutant_raw, 0x0020)
 DEFINE_NT_SYSCALL(NtDuplicateObject_raw, 0x003C)
 DEFINE_NT_SYSCALL(NtOpenEvent_raw, 0x0040)
 DEFINE_NT_SYSCALL(NtCreateEvent_raw, 0x0048)
+DEFINE_NT_SYSCALL(NtTerminateThread_raw, 0x0053)
 DEFINE_NT_SYSCALL(NtQueryEvent_raw, 0x0056)
 DEFINE_NT_SYSCALL(NtWaitForMultipleObjects_raw, 0x005B)
+DEFINE_NT_SYSCALL(NtCreateMutant_raw, 0x00B3)
 DEFINE_NT_SYSCALL(NtCreateSemaphore_raw, 0x00C2)
+DEFINE_NT_SYSCALL(NtCreateThreadEx_raw, 0x00C9)
+DEFINE_NT_SYSCALL(NtOpenMutant_raw, 0x012F)
 DEFINE_NT_SYSCALL(NtOpenSemaphore_raw, 0x0136)
 DEFINE_NT_SYSCALL(NtTerminateProcess_raw, 0x002C)
 #ifdef SECOND_CHANCE
@@ -198,6 +203,73 @@ static void test_event(uint64_t peer) {
     write_msg(output, "[PASS] Shared event duplicate, query and last close\n");
 }
 
+static ULONG session_mutant(HANDLE* handle, int create, int initial_owner) {
+    static const uint16_t text[] = L"\\BaseNamedObjects\\WinDroidSessionMutant";
+    struct {
+        uint16_t length;
+        uint16_t capacity;
+        const uint16_t* buffer;
+    } name = {sizeof(text) - 2, sizeof(text), text};
+    uint64_t attrs[6] = {sizeof(attrs), 0, (uint64_t)&name, 0x40};
+    return create
+        ? (ULONG)NtCreateMutant_raw((uint64_t)handle, 0x1f0001, (uint64_t)attrs,
+            (uint64_t)initial_owner, 0, 0, 0, 0, 0, 0, 0, 0)
+        : (ULONG)NtOpenMutant_raw((uint64_t)handle, 0x1f0001, (uint64_t)attrs,
+            0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+
+static volatile uint32_t mutant_worker_rc = 0;
+
+static uint64_t mutant_worker_proc(uint64_t arg) {
+    HANDLE mut = (HANDLE)arg;
+    int32_t prev = 77;
+    if (try_wait(mut) != 0x102u) {
+        mutant_worker_rc = 1;
+        NtTerminateThread_raw(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    if ((ULONG)NtReleaseMutant_raw(mut, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000046u) {
+        mutant_worker_rc = 2;
+        NtTerminateThread_raw(0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    HANDLE opened = 0;
+    if (session_mutant(&opened, 0, 0) || !opened || try_wait(opened) != 0x102u) {
+        mutant_worker_rc = 3;
+        NtTerminateThread_raw(0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    NtClose_raw(opened, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    mutant_worker_rc = 0x55aa;
+    NtTerminateThread_raw(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    return 0;
+}
+
+static void test_mutant(uint64_t peer) {
+    HANDLE mut = 0;
+    if (session_mutant(&mut, 1, 1) || !mut)
+        fail_test(output, "Named session mutant create", 45);
+    if (try_wait(mut) != 0)
+        fail_test(output, "Session mutant recursive acquire", 46);
+    mutant_worker_rc = 0;
+    HANDLE th = 0;
+    if (NtCreateThreadEx_raw((uint64_t)&th, 0x1fffff, 0, ~0ULL,
+        (uint64_t)mutant_worker_proc, (uint64_t)mut, 0, 0, 0x10000, 0x10000, 0, 0) || !th)
+        fail_test(output, "Session mutant worker thread create", 47);
+    if (NtWaitForSingleObject_raw(th, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0 ||
+        mutant_worker_rc != 0x55aa)
+        fail_test(output, "Session mutant same-process thread exclusion", 48);
+    NtClose_raw(th, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (send_sync(peer, 0x8006, 0, 0) != 1)
+        fail_test(output, "Session mutant cross-process exclusion", 49);
+    int32_t prev = 99;
+    if (NtReleaseMutant_raw(mut, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) || prev != -1)
+        fail_test(output, "Session mutant first recursive release", 50);
+    if (NtReleaseMutant_raw(mut, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) || prev != 0)
+        fail_test(output, "Session mutant final release", 51);
+    if ((ULONG)NtReleaseMutant_raw(mut, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000046u)
+        fail_test(output, "Session mutant extra release", 52);
+    NtClose_raw(mut, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    write_msg(output, "[PASS] Session named mutant per-thread ownership and recursion\n");
+}
+
 static uint64_t window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
     if (msg == 0x0081) return 1; // WM_NCCREATE
 #ifdef CUSTOM_FRAME
@@ -241,6 +313,15 @@ static uint64_t window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t l
             || NtSetEvent_raw(event, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) || prev
             || NtClose_raw(event, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
             fail_test(output, "Shared event signal", 42);
+        return 1;
+    }
+    if (msg == 0x8006) {
+        HANDLE mut = 0;
+        int32_t prev = 77;
+        if (session_mutant(&mut, 0, 0) || !mut || try_wait(mut) != 0x102u ||
+            (ULONG)NtReleaseMutant_raw(mut, (uint64_t)&prev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) != 0xc0000046u)
+            fail_test(output, "Peer session mutant exclusion", 53);
+        NtClose_raw(mut, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         return 1;
     }
     if (msg == 0x000c) { // WM_SETTEXT
@@ -503,6 +584,7 @@ void GuiTestEntry(void* peb_arg) {
             }
             test_semaphore(peer);
             test_event(peer);
+            test_mutant(peer);
             uint64_t token = 0x1122334455667788ULL;
             if (send_sync(peer, 0x8001, hwnd, token) != ((token ^ 0x123456789abcdef0ULL) + 7))
                 fail_test(output, "Nested cross-process LRESULT", 21);

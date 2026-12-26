@@ -1327,7 +1327,7 @@ NTSTATUS sys_NtCreateMutant(TrapFrame& tf) {
         bool open_if = (oa.attributes & kObjOpenIf) != 0;
         const auto epoch = SessionClient::instance().generation();
         if (SessionClient::instance().sync_create(2, oa.full_name, initial_owner != 0,
-            0, 1, open_if, sid, st, false, epoch)) {
+            static_cast<int32_t>(::gettid()), 1, open_if, sid, st, false, epoch)) {
             if (static_cast<NTSTATUS>(st) == kStatusObjectNameCollision || sid == 0)
                 return static_cast<NTSTATUS>(st);
             auto obj = std::make_shared<SessionMutant>(sid, epoch);
@@ -1412,7 +1412,8 @@ NTSTATUS sys_NtReleaseMutant(TrapFrame& tf) {
     if (obj->session_sync_id != 0 && SessionClient::instance().is_connected()) {
         int32_t prev = 0;
         uint32_t status_code = 0;
-        if (!SessionClient::instance().sync_signal(obj->session_sync_id, 3, 0, prev, &status_code))
+        if (!SessionClient::instance().sync_signal(obj->session_sync_id, 3,
+            static_cast<int32_t>(::gettid()), prev, &status_code))
             return status_code ? static_cast<NTSTATUS>(status_code) : STATUS_UNSUCCESSFUL;
         if (prev_ptr) *prev_ptr = prev;
         return STATUS_SUCCESS;

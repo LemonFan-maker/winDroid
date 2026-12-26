@@ -1575,7 +1575,8 @@ bool SessionClient::sync_try_acquire(uint64_t obj_id) {
     if (fd_ < 0 || obj_id == 0) return false;
     SessionMsgHdr reply{};
     std::vector<uint8_t> rpay;
-    if (!rpc(SessionOp::SyncWait, obj_id, 0, nullptr, 0, -1, reply, rpay)) return false;
+    const uint64_t tid = static_cast<uint32_t>(::gettid());
+    if (!rpc(SessionOp::SyncWait, obj_id, tid, nullptr, 0, -1, reply, rpay)) return false;
     return reply.p0 != 0;
 }
 
@@ -1917,6 +1918,14 @@ void SessionServer::remove_client(uint32_t client_id) {
         it = pending_vm_.erase(it);
     }
     auto cit = clients_.find(client_id);
+    for (auto& [id, obj] : sync_objs_) {
+        if (obj.kind == 2 && obj.owner_cid == client_id) {
+            obj.signaled = true;
+            obj.owner_cid = 0;
+            obj.owner_tid = 0;
+            obj.recursion = 0;
+        }
+    }
     if (cit != clients_.end()) {
         for (auto [id, count] : cit->second.sync_refs) release_sync(id, count);
         if (cit->second.fd >= 0) ::close(cit->second.fd);
@@ -2863,6 +2872,8 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         } else if (kind == 2) {
             obj.signaled = !flag;
             obj.owner_cid = flag ? cli.client_id : 0;
+            obj.owner_tid = flag ? static_cast<uint32_t>(init_val) : 0;
+            obj.recursion = flag ? 1 : 0;
         } else if (kind == 3) {
             obj.count = init_val;
             obj.max_count = std::max(1, max_val);
@@ -2901,9 +2912,19 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
             auto& o = it->second;
             rep.p0 = 1;
             if (o.kind == 2 && sop == 3) {
-                rep.p1 = o.signaled ? 1 : 0;
-                o.signaled = true;
-                o.owner_cid = 0;
+                const uint32_t tid = static_cast<uint32_t>(hdr.p1 & 0xFFFFFFFFu);
+                if (o.signaled || o.owner_cid != cli.client_id ||
+                    o.owner_tid != tid || o.recursion <= 0) {
+                    rep.p0 = 0;
+                    rep.p1 = 0xC0000046u; // STATUS_MUTANT_NOT_OWNED
+                } else {
+                    rep.p1 = static_cast<uint64_t>(static_cast<uint32_t>(1 - o.recursion));
+                    if (--o.recursion == 0) {
+                        o.signaled = true;
+                        o.owner_cid = 0;
+                        o.owner_tid = 0;
+                    }
+                }
             } else if (o.kind == 3 && sop == 4) {
                 if (cnt <= 0 || static_cast<int64_t>(o.count) + cnt > o.max_count) {
                     rep.p0 = 0;
@@ -2922,10 +2943,18 @@ void SessionServer::handle_client_msg(ClientConn& cli, const SessionMsgHdr& hdr,
         auto it = sync_objs_.find(hdr.p0);
         if (it != sync_objs_.end()) {
             auto& o = it->second;
-            if (o.kind == 2 && (o.signaled || o.owner_cid == cli.client_id)) {
-                o.signaled = false;
-                o.owner_cid = cli.client_id;
-                rep.p0 = 1;
+            const uint32_t tid = static_cast<uint32_t>(hdr.p1 & 0xFFFFFFFFu);
+            if (o.kind == 2) {
+                if (o.signaled) {
+                    o.signaled = false;
+                    o.owner_cid = cli.client_id;
+                    o.owner_tid = tid;
+                    o.recursion = 1;
+                    rep.p0 = 1;
+                } else if (o.owner_cid == cli.client_id && o.owner_tid == tid) {
+                    ++o.recursion;
+                    rep.p0 = 1;
+                }
             } else if (o.kind == 3 && o.count > 0) {
                 --o.count;
                 rep.p0 = 1;
