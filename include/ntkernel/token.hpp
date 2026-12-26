@@ -69,6 +69,7 @@ struct TokenObject final : NtObject {
     std::vector<uint8_t> integrity_sid;
     ULONG integrity_attributes = 0x60;
     std::vector<uint8_t> default_dacl;
+    std::vector<uint8_t> audit_policy;
     std::vector<TokenGroup> groups;
     std::vector<TokenGroup> restricted_sids;
     mutable std::mutex priv_mu;

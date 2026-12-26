@@ -38,6 +38,7 @@ _Static_assert(sizeof(ValueEntry) == 24, "native KEY_VALUE_ENTRY size");
         __asm__ volatile("svc #" #number "\nret"); \
     }
 
+SYSCALL(NtWaitForSingleObject, 0x0004, Handle handle, uint32_t alertable, const int64_t* timeout)
 SYSCALL(NtWriteFile, 0x0008, Handle file, uint64_t event, uint64_t apc,
     uint64_t context, IoStatus* io, const char* buffer, uint32_t length,
     uint64_t offset, uint64_t key)
@@ -199,7 +200,10 @@ static int test_open_create(void) {
     CHECK(open_key_ex(&key, 0, L"\\Registry\\Machine\\AbiMissing", key_read, 0) == not_found);
     CHECK(key == 0);
     key = (Handle)0x1234;
-    CHECK(open_key_ex(&key, 0, L"\\Registry\\Machine\\NoAbiParent\\Leaf", key_read, 0) == path_not_found);
+    CHECK(open_key_ex(&key, 0, L"\\Registry\\Machine\\NoAbiParent\\Leaf", key_read, 0) == not_found);
+    CHECK(key == 0);
+    key = (Handle)0x1234;
+    CHECK(open_key_ex(&key, 0, L"\\NoSuchRoot\\Leaf", key_read, 0) == path_not_found);
     CHECK(key == 0);
 
     ObjectAttributes bad_oa = oa_machine;
@@ -279,6 +283,11 @@ static int test_open_create(void) {
     created = (Handle)0x1234;
     disposition = 0x99u;
     CHECK(create_key_ext(&created, 0, L"\\Registry\\Machine\\NoAbiParent\\Leaf", key_all, 0, 0, 0,
+        &disposition) == not_found);
+    CHECK(created == 0 && disposition == 0x99u);
+    created = (Handle)0x1234;
+    disposition = 0x99u;
+    CHECK(create_key_ext(&created, 0, L"\\NoSuchRoot\\Leaf", key_all, 0, 0, 0,
         &disposition) == path_not_found);
     CHECK(created == 0 && disposition == 0x99u);
     created = (Handle)0x1234;
@@ -837,7 +846,12 @@ static int test_misc_abi(void) {
     CHECK(NtSetInformationKey(root, 2, &flags, 4) == not_implemented);
     CHECK(NtSetInformationKey(root, 3, &flags, 4) == not_implemented);
     CHECK(NtSetInformationKey(root, 4, &flags, 4) == not_implemented);
-    CHECK(NtSetInformationKey(root, 5, &flags, 4) == not_implemented);
+    uint32_t tags = 0x101u;
+    uint32_t queried_tags = 0;
+    uint32_t tags_len = 0;
+    CHECK(NtSetInformationKey(root, 5, &tags, 4) == 0);
+    CHECK(NtQueryKey(root, 7, &queried_tags, sizeof(queried_tags), &tags_len) == 0);
+    CHECK(tags_len == 4 && queried_tags == 0x101u);
     CHECK(NtSetInformationKey(root, 1, &bad_flags, 4) == invalid_parameter);
     CHECK(NtSetInformationKey(root, 0, &write_time, 4) == info_length_mismatch);
     CHECK(NtSetInformationKey(root, 0, &write_time, 16) == info_length_mismatch);
@@ -871,8 +885,17 @@ static int test_misc_abi(void) {
         object_type_mismatch);
     Handle event = 0;
     CHECK(NtCreateEvent(&event, 0x1f0003u, 0, 0, 0) == 0 && event);
+    const int64_t zero_timeout = 0;
     CHECK(NtNotifyChangeKey(root, event, 0, 0, (IoStatus*)iosb, 0x1000000fu, 0, 0, 0, 1) ==
-        not_implemented);
+        0x00000103u);
+    CHECK((uint32_t)iosb[0] == 0x00000103u);
+    CHECK(NtWaitForSingleObject(event, 0, &zero_timeout) == 0x00000102u);
+    UnicodeString nval = unicode(L"NotifyVal");
+    uint32_t ndata = 42;
+    CHECK(NtSetValueKey(root, &nval, 0, 4, &ndata, 4) == 0);
+    CHECK(NtWaitForSingleObject(event, 0, &zero_timeout) == 0);
+    CHECK((uint32_t)iosb[0] == 0);
+    CHECK(NtDeleteValueKey(root, &nval) == 0);
     CHECK(NtNotifyChangeKey(root, event, 0, 0, (IoStatus*)iosb, 0x1000000fu, 0, 0, 0, 0) ==
         invalid_parameter);
     CHECK(NtNotifyChangeKey(root, event, (uint64_t)&dummy, 0, (IoStatus*)iosb,

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace ntkernel {
@@ -85,6 +86,62 @@ NTSTATUS validate_key_handle(HANDLE h, ULONG required, bool check_deleted, KeyHa
 bool report_bit(std::atomic<uint64_t>& mask, ULONG bit) {
     const uint64_t b = uint64_t{1} << (bit < 63 ? bit : 63);
     return (mask.fetch_or(b) & b) == 0;
+}
+
+struct RegNotifyWatch {
+    std::string key_path;
+    ULONG filter;
+    bool watch_tree;
+    std::shared_ptr<NtObject> event;
+    IO_STATUS_BLOCK* io;
+    uint64_t teb;
+};
+
+std::mutex g_reg_notify_mu;
+std::vector<RegNotifyWatch> g_reg_watches;
+
+std::string norm_reg_path(std::string p) {
+    for (char& c : p) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    while (p.size() > 1 && p.back() == '\\') p.pop_back();
+    return p;
+}
+
+void notify_registry_change(const std::string& raw_path, ULONG change_bit) {
+    const std::string path = norm_reg_path(raw_path);
+    std::string parent;
+    const size_t slash = path.rfind('\\');
+    if (slash != std::string::npos && slash > 0) parent = path.substr(0, slash);
+    std::vector<RegNotifyWatch> fired;
+    {
+        std::lock_guard<std::mutex> lock(g_reg_notify_mu);
+        for (auto it = g_reg_watches.begin(); it != g_reg_watches.end();) {
+            bool path_match = (path == it->key_path);
+            if (!path_match && (change_bit & 0x1u) && !parent.empty() && parent == it->key_path)
+                path_match = true;
+            if (!path_match && it->watch_tree && path.size() > it->key_path.size() &&
+                path.compare(0, it->key_path.size(), it->key_path) == 0 &&
+                path[it->key_path.size()] == '\\')
+                path_match = true;
+            const bool filter_match = (it->filter == 0) || ((it->filter & change_bit) != 0);
+            if (path_match && filter_match) {
+                fired.push_back(std::move(*it));
+                it = g_reg_watches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& w : fired) {
+        if (w.io && writable_user_buffer(w.io, sizeof(*w.io))) {
+            IO_STATUS_BLOCK done{};
+            done.Status = STATUS_SUCCESS;
+            done.Information = 0;
+            std::memcpy(w.io, &done, sizeof(done));
+        }
+        if (w.event) signal_sync_event(w.event, w.teb);
+    }
 }
 void report_invalid_info(const char* fn, ULONG cls, std::atomic<uint64_t>& seen) {
     if (report_bit(seen, cls))
@@ -447,10 +504,8 @@ NTSTATUS resolve_open_target(const ParsedKeyTarget& t,
         std::string prefix = "\\" + join_parts(t.parts, n);
         std::string tmp_full;
         uint32_t tmp_hive = 0, tmp_cell = 0;
-        if (!rm.open_key_ex("", 0, 0, prefix, tmp_full, tmp_hive, tmp_cell)) {
-            if (n == t.parts.size()) return STATUS_OBJECT_NAME_NOT_FOUND;
-            return STATUS_OBJECT_PATH_NOT_FOUND;
-        }
+        if (!rm.open_key_ex("", 0, 0, prefix, tmp_full, tmp_hive, tmp_cell))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
         if (n == t.parts.size()) {
             full_path = std::move(tmp_full);
             hive_id = tmp_hive;
@@ -477,6 +532,7 @@ NTSTATUS create_target(const ParsedKeyTarget& t, const std::u16string& key_class
         if (!rm.create_key_ex(t.parent_path, t.parent_hive, t.parent_cell, t.sub_path,
                 full_path, hive_id, cell, disposition, key_class, key_flags))
             return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (disposition == 1u) notify_registry_change(full_path, 0x1u);
         return STATUS_SUCCESS;
     }
     for (size_t n = 0; n + 1 < t.parts.size(); ++n) {
@@ -484,11 +540,12 @@ NTSTATUS create_target(const ParsedKeyTarget& t, const std::u16string& key_class
         std::string tmp_full;
         uint32_t tmp_hive = 0, tmp_cell = 0;
         if (!rm.open_key_ex("", 0, 0, prefix, tmp_full, tmp_hive, tmp_cell))
-            return STATUS_OBJECT_PATH_NOT_FOUND;
+            return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     if (!rm.create_key_ex("", 0, 0, t.sub_path,
             full_path, hive_id, cell, disposition, key_class, key_flags))
-        return STATUS_OBJECT_PATH_NOT_FOUND;
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (disposition == 1u) notify_registry_change(full_path, 0x1u);
     return STATUS_SUCCESS;
 }
 
@@ -960,6 +1017,7 @@ NTSTATUS sys_NtSetValueKey(TrapFrame& tf) {
     if (!RegistryManager::instance().set_value(
             kh.obj->key_path, val_name, type, data, data_sz))
         return STATUS_INVALID_PARAMETER;
+    notify_registry_change(kh.obj->key_path, 0x4u);
     if (SyscallTable::instance().trace_enabled()) {
         std::fprintf(stderr, "    [RegSet] %s '%s' type=%u len=%u\n",
             kh.obj->key_path.c_str(), val_name.c_str(), type, data_sz);
@@ -978,6 +1036,7 @@ NTSTATUS sys_NtDeleteValueKey(TrapFrame& tf) {
     if (!RegistryManager::instance().delete_value(
             kh.obj->key_path, kh.obj->key_hive_id, kh.obj->key_cell_offset, val_name))
         return STATUS_OBJECT_NAME_NOT_FOUND;
+    notify_registry_change(kh.obj->key_path, 0x4u);
     return STATUS_SUCCESS;
 }
 
@@ -1003,6 +1062,7 @@ NTSTATUS sys_NtDeleteKey(TrapFrame& tf) {
     if (!children.empty()) return STATUS_CANNOT_DELETE;
     if (!RegistryManager::instance().delete_key(path))
         return STATUS_INVALID_PARAMETER;
+    notify_registry_change(path, 0x1u);
     return STATUS_SUCCESS;
 }
 
@@ -1095,7 +1155,7 @@ NTSTATUS sys_NtQueryKey(TrapFrame& tf) {
     if (info_cls == 3) {
         kd.path = utf8_to_utf16_units(kh.obj->key_path);
     } else if (info_cls == 5 || info_cls == 6 || info_cls == 7 || info_cls == 8) {
-        kd.fixed_value = info_cls == 8 ? 1u : 0u;
+        kd.fixed_value = info_cls == 8 ? 1u : (info_cls == 7 ? kh.obj->key_handle_tags : 0u);
         if (info_cls == 5) kd.key_flags = rm.key_flags(kh.obj->key_path);
     } else {
         const std::string display = rm.key_display_name(
@@ -1185,6 +1245,12 @@ NTSTATUS sys_NtSetInformationKey(TrapFrame& tf) {
         std::memcpy(&flags, buf, sizeof(flags));
         if (flags & ~0x0Fu) return STATUS_INVALID_PARAMETER;
     }
+    if (info_cls == 5) {
+        uint32_t tags = 0;
+        std::memcpy(&tags, buf, sizeof(tags));
+        kh.obj->key_handle_tags = tags;
+        return STATUS_SUCCESS;
+    }
     report_unimpl_class("NtSetInformationKey", info_cls, seen_unimpl);
     return STATUS_NOT_IMPLEMENTED;
 }
@@ -1195,14 +1261,16 @@ NTSTATUS sys_NtNotifyChangeKey(TrapFrame& tf) {
     uint64_t apc = arg_at(tf, 2);
     auto* io = reinterpret_cast<IO_STATUS_BLOCK*>(arg_at(tf, 4));
     ULONG filter = static_cast<ULONG>(arg_at(tf, 5));
+    const bool watch_tree = arg_at(tf, 6) != 0;
     auto* buf = reinterpret_cast<uint8_t*>(arg_at(tf, 7));
     ULONG len = static_cast<ULONG>(arg_at(tf, 8));
     ULONG async = static_cast<ULONG>(arg_at(tf, 9));
     KeyHandle kh;
     NTSTATUS st = validate_key_handle(h, KEY_NOTIFY, true, kh);
     if (st != STATUS_SUCCESS) return st;
+    std::shared_ptr<NtObject> ev_obj;
     if (ev) {
-        auto ev_obj = ObjectManager::instance().get(ev);
+        ev_obj = ObjectManager::instance().get(ev);
         if (!ev_obj) return STATUS_INVALID_HANDLE;
         if (ev_obj->type != NtObjectType::Event) return STATUS_OBJECT_TYPE_MISMATCH;
     }
@@ -1216,9 +1284,19 @@ NTSTATUS sys_NtNotifyChangeKey(TrapFrame& tf) {
     if (filter & 0x10000000u) {
         if (!async || !ev || apc != 0) return STATUS_INVALID_PARAMETER;
     }
+    if (async != 0 && ev_obj && apc == 0) {
+        IO_STATUS_BLOCK pending{};
+        pending.Status = STATUS_PENDING;
+        pending.Information = 0;
+        std::memcpy(io, &pending, sizeof(pending));
+        std::lock_guard<std::mutex> lock(g_reg_notify_mu);
+        g_reg_watches.push_back({norm_reg_path(kh.obj->key_path), filter & 0xFu,
+            watch_tree, std::move(ev_obj), io, tf.x[18]});
+        return STATUS_PENDING;
+    }
     static std::atomic<bool> reported{false};
     if (!reported.exchange(true))
-        std::fprintf(stderr, "[ntkernel] NtNotifyChangeKey not implemented\n");
+        std::fprintf(stderr, "[ntkernel] NtNotifyChangeKey sync/apc mode not implemented\n");
     return STATUS_NOT_IMPLEMENTED;
 }
 
@@ -1459,7 +1537,10 @@ NTSTATUS sys_NtRenameKey(TrapFrame& tf) {
             std::fprintf(stderr, "[ntkernel] NtRenameKey hive-backed or root key not supported\n");
         return STATUS_NOT_SUPPORTED;
     }
+    const std::string old_path = kh.obj->key_path;
     kh.obj->key_path = new_path;
+    notify_registry_change(old_path, 0x1u);
+    notify_registry_change(new_path, 0x1u);
     return STATUS_SUCCESS;
 }
 

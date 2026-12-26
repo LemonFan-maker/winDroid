@@ -289,6 +289,11 @@ static void misc_ioctls(H device) {
     CHECK((U)io[0] == 0x103u && io[1] == 0 && out[0] == 0xa5);
 
     fill(out, sizeof(out), 0xa5);
+    st = NtDeviceIoControlFile(device, 0, 0, (H)io, io, 0x0039006a, 0, 0, out, 8);
+    CHECK(st == 0x103u);
+    CHECK((U)io[0] == 0x103u && io[1] == 0 && out[0] == 0xa5);
+
+    fill(out, sizeof(out), 0xa5);
     st = NtDeviceIoControlFile(device, 0, 0, 0, io, 0x0039006a, 0, 0, out, 7);
     CHECK(st == 0xc0000010u);
     CHECK((U)io[0] == 0xc0000010u && io[1] == 0 && out[0] == 0xa5);

@@ -75,6 +75,8 @@ struct NtObject {
     std::string name;
     std::string host_path;
     ULONG file_access = 0;
+    ULONG file_comp_flags = 0;
+    bool file_synchronous = false;
     std::shared_ptr<const FileLocation> renamed_file;
     FileLocation file_location() const {
         std::lock_guard lock(file_namespace_mutex);
@@ -94,6 +96,7 @@ struct NtObject {
     uint64_t section_size = 0;
     uint32_t key_hive_id = 0;
     uint32_t key_cell_offset = 0;
+    uint32_t key_handle_tags = 0;
     std::vector<std::string> dir_entries;
     size_t dir_index = 0;
     bool dir_initialized = false;

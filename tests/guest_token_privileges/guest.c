@@ -139,6 +139,9 @@ void Entry(void) {
     CHECK(NtOpenProcessToken(8, 0x2a, &object) == wrong_type && !object);
     CHECK(NtOpenProcessToken(current, 0x80000020, &object) == unsupported && !object);
     CHECK(NtOpenProcessTokenEx(current, 0x2a, 2, &object) == unsupported && !object);
+    CHECK(!NtOpenProcessTokenEx(current, 0x28, 0x200, &object) && object);
+    CHECK(adjust(object, &removed) == not_assigned && !NtClose(object));
+    object = 0;
     CHECK(NtOpenProcessToken(current, 0x2a, (H*)1) == bad_pointer);
     CHECK(!NtOpenProcessTokenEx(current, 0x20, 0, &adjust_only) && adjust_only);
     CHECK(adjust(adjust_only, &removed) == not_assigned);

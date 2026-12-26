@@ -375,7 +375,7 @@ NTSTATUS cng_request(int fd, ULONG code, const uint8_t* in, ULONG len,
     if (!accessible(iosb, sizeof(*iosb), PROT_WRITE)) return STATUS_ACCESS_VIOLATION;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG bytes = 0;
-    if (async) {
+    if (async && code != 0x0039006au) {
         status = STATUS_NOT_SUPPORTED;
     } else if (!accessible(in, len, PROT_READ) || !accessible(out, cap, PROT_WRITE)) {
         status = STATUS_ACCESS_VIOLATION;

@@ -157,7 +157,7 @@ PipePathMatch named_pipe_path(const OBJECT_ATTRIBUTES* oa, std::string name, std
 }
 
 std::shared_ptr<NtObject> open_named_pipe(const std::string& nt_path, const std::string& key,
-    ULONG access, NTSTATUS& status) {
+    ULONG access, ULONG options, NTSTATUS& status) {
     std::shared_ptr<PendingPipeListen> pending;
     std::shared_ptr<NtObject> result;
     {
@@ -188,8 +188,10 @@ std::shared_ptr<NtObject> open_named_pipe(const std::string& nt_path, const std:
             obj->fd = fd;
             obj->name = nt_path;
             obj->file_access = access;
+            obj->file_synchronous = (options & 0x30u) != 0;
             obj->close_fd_on_destroy = true;
             obj->directory_io = std::make_unique<DirectoryIo>();
+            obj->directory_io->options = options;
             obj->directory_io->on_close.store(pipe_on_close);
             obj->pipe = instance;
             obj->server = false;
@@ -472,6 +474,7 @@ NTSTATUS publish_file(HANDLE* out, IO_STATUS_BLOCK* iosb, std::shared_ptr<DiskFi
     ULONG share, ULONG info, ULONG disp, ULONG options) {
     const NTSTATUS status = share_file(file, share, disp, info);
     file->synchronous = (options & 0x30u) != 0;
+    file->file_synchronous = file->synchronous;
     if (file->directory_io) file->directory_io->options = options;
     if (status == STATUS_SUCCESS) *out = ObjectManager::instance().insert(file, file->file_access);
     if (iosb) {
@@ -669,7 +672,7 @@ NTSTATUS nt_create_file(TrapFrame& tf, std::string& host_path) {
         if (match == PipePathMatch::Invalid) return kStatusObjectNameInvalid;
         if (match == PipePathMatch::Valid) {
             NTSTATUS pipe_status = STATUS_SUCCESS;
-            auto pipe = open_named_pipe(nt_path, pipe_key, access, pipe_status);
+            auto pipe = open_named_pipe(nt_path, pipe_key, access, create_opts, pipe_status);
             if (!pipe) {
                 if (iosb) { iosb->Status = pipe_status; iosb->Information = 0; }
                 return pipe_status;
@@ -685,6 +688,9 @@ NTSTATUS nt_create_file(TrapFrame& tf, std::string& host_path) {
         obj->type = NtObjectType::File;
         obj->fd = ::open("/dev/urandom", O_RDONLY);
         obj->name = nt_path;
+        obj->file_synchronous = (create_opts & 0x30u) != 0;
+        obj->directory_io = std::make_unique<DirectoryIo>();
+        obj->directory_io->options = create_opts;
         obj->close_fd_on_destroy = (obj->fd >= 0);
         *handle_out = ObjectManager::instance().insert(std::move(obj));
         if (iosb) {
@@ -819,7 +825,8 @@ NTSTATUS nt_open_file(TrapFrame& tf, std::string& host_path) {
         if (match != PipePathMatch::None) {
             if (match == PipePathMatch::Invalid) return kStatusObjectNameInvalid;
             NTSTATUS pipe_status = STATUS_SUCCESS;
-            auto pipe = open_named_pipe(nt_path, pipe_key, access, pipe_status);
+            auto pipe = open_named_pipe(nt_path, pipe_key, access,
+                static_cast<ULONG>(arg_at(tf, 5)), pipe_status);
             if (!pipe) {
                 if (iosb) { iosb->Status = pipe_status; iosb->Information = 0; }
                 return pipe_status;
@@ -831,10 +838,14 @@ NTSTATUS nt_open_file(TrapFrame& tf, std::string& host_path) {
     }
 
     if (nt_path == "\\Device\\CNG" || nt_path == "\\Device\\KsecDD") {
+        const ULONG open_opts = static_cast<ULONG>(arg_at(tf, 5));
         auto obj = std::make_shared<NtObject>();
         obj->type = NtObjectType::File;
         obj->fd = ::open("/dev/urandom", O_RDONLY);
         obj->name = nt_path;
+        obj->file_synchronous = (open_opts & 0x30u) != 0;
+        obj->directory_io = std::make_unique<DirectoryIo>();
+        obj->directory_io->options = open_opts;
         obj->close_fd_on_destroy = (obj->fd >= 0);
         *handle_out = ObjectManager::instance().insert(std::move(obj));
         if (iosb) {
@@ -1095,8 +1106,10 @@ NTSTATUS sys_NtCreateNamedPipeFile(TrapFrame& tf) {
     obj->fd = pair[0];
     obj->name = nt_path;
     obj->file_access = access;
+    obj->file_synchronous = (options & 0x30u) != 0;
     obj->close_fd_on_destroy = true;
     obj->directory_io = std::make_unique<DirectoryIo>();
+    obj->directory_io->options = options;
     obj->directory_io->on_close.store(pipe_on_close);
     obj->pipe = instance;
     obj->server = true;
@@ -1247,6 +1260,15 @@ NTSTATUS query_information_file(TrapFrame& tf) {
         std::memcpy(buf + 64, &ino, 8);
         std::memcpy(buf + 80, &fpos, 8);
         return query_file_name(*obj, buf, buf_len, 96, iosb);
+    }
+    if (info_cls == 41) {
+        if (buf_len < sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !writable_user_buffer(buf, buf_len)) return STATUS_ACCESS_VIOLATION;
+        ULONG flags = obj->file_comp_flags & 0x3u;
+        std::memcpy(buf, &flags, sizeof(flags));
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = sizeof(flags);
+        return STATUS_SUCCESS;
     }
     static std::atomic<uint64_t> reported{0};
     const uint64_t bit = uint64_t{1} << (info_cls < 63 ? info_cls : 63);
@@ -1511,6 +1533,44 @@ NTSTATUS sys_NtSetInformationFile(TrapFrame& tf) {
         if (new_pos < 0) return STATUS_INVALID_PARAMETER;
         if (::lseek(obj->fd, static_cast<off_t>(new_pos), SEEK_SET) < 0)
             return errno == ESPIPE ? STATUS_INVALID_PARAMETER : STATUS_UNSUCCESSFUL;
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = 0;
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 19 || info_cls == 20) {
+        if (buf_len < sizeof(int64_t)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !readable_user_buffer(buf, sizeof(int64_t))) return STATUS_ACCESS_VIOLATION;
+        if ((share_access(access) & 2) == 0) return STATUS_ACCESS_DENIED;
+        int64_t new_size = 0;
+        std::memcpy(&new_size, buf, sizeof(new_size));
+        if (new_size < 0) return STATUS_INVALID_PARAMETER;
+        bool need_trunc = (info_cls == 20);
+        if (info_cls == 19) {
+            struct stat st{};
+            if (::fstat(obj->fd, &st) == 0 && new_size < st.st_size) need_trunc = true;
+        }
+        if (need_trunc && ::ftruncate(obj->fd, static_cast<off_t>(new_size)) < 0) {
+            if (errno == ENOSPC || errno == EDQUOT) return STATUS_DISK_FULL;
+            if (errno == EACCES || errno == EBADF) return STATUS_ACCESS_DENIED;
+            return STATUS_INVALID_PARAMETER;
+        }
+        iosb->Status = STATUS_SUCCESS;
+        iosb->Information = 0;
+        return STATUS_SUCCESS;
+    }
+
+    if (info_cls == 41) {
+        if (buf_len < sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!buf || !readable_user_buffer(buf, buf_len)) return STATUS_ACCESS_VIOLATION;
+        if (obj->file_synchronous) return STATUS_INVALID_PARAMETER;
+        ULONG flags = 0;
+        std::memcpy(&flags, buf, sizeof(flags));
+        if (flags & 0x2u) {
+            std::lock_guard sync(global_sync_mutex());
+            obj->signaled = false;
+        }
+        obj->file_comp_flags |= flags & 0x7u;
         iosb->Status = STATUS_SUCCESS;
         iosb->Information = 0;
         return STATUS_SUCCESS;

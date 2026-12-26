@@ -871,10 +871,11 @@ static void set_token_information(void) {
     CHECK(!NtSetInformationToken(token, 5, &sid_ptr, sizeof(sid_ptr)));
     check_token_sid(token, 5, 8, tok_sid_system, (U)sizeof(tok_sid_system), 0, 0);
 
-    uint8_t policy[29];
-    for (U i = 0; i < sizeof(policy); ++i) policy[i] = 0;
-    CHECK(NtSetInformationToken(token, 16, policy, 0) == 0xc0000004u);
-    CHECK(NtSetInformationToken(token, 16, 0, 0) == 0xc0000004u);
+    uint8_t policy[30];
+    uint8_t got_policy[30];
+    U plen = 0;
+    for (U i = 0; i < sizeof(policy); ++i) policy[i] = (uint8_t)(i + 1);
+    CHECK(!NtSetInformationToken(token, 16, 0, 0));
     CHECK(NtSetInformationToken(token, 16, 0, sizeof(policy)) == 0xc0000005u);
     CHECK(NtSetInformationToken(token, 16, (const void *)1, sizeof(policy)) ==
         0xc0000005u);
@@ -882,8 +883,10 @@ static void set_token_information(void) {
         sizeof(policy)) == 0xc0000005u);
     CHECK(NtSetInformationToken(read_token, 16, policy, sizeof(policy)) ==
         0xc0000022u);
-    CHECK(NtSetInformationToken(token, 16, policy, sizeof(policy)) ==
-        0xc0000002u);
+    CHECK(!NtSetInformationToken(token, 16, policy, sizeof(policy)));
+    CHECK(!NtQueryInformationToken(token, 16, got_policy, sizeof(got_policy), &plen) &&
+        plen == sizeof(policy) && got_policy[0] == 1 && got_policy[29] == 30);
+    CHECK(!NtSetInformationToken(token, 16, 0, 0));
 
     struct MandatoryLabel label;
     label.sid = (H)tok_sid_high;

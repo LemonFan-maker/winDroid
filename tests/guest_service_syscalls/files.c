@@ -11,6 +11,7 @@ NT(NtQueryInformationFile, 0x0011, H, H *, void *, U, U)
 NT(NtQueryDirectoryFile, 0x0035, H, H, H, H, H *, void *, U, U, U, const void *, U)
 NT(NtQueryDirectoryFileEx, 0x0158, H, H, H, H, H *, void *, U, U, U, const void *)
 NT(NtFsControlFile, 0x0039, H, H, H, H, H *, U, const void *, U, void *, U)
+NT(NtCreateIoCompletion, 0x00b2, H *, U, const void *, U)
 NT(NtAllocateVirtualMemory, 0x0018, H, void **, H, H *, U, U)
 NT(NtProtectVirtualMemory, 0x0050, H, void **, H *, U, U *)
 NT(NtFreeVirtualMemory, 0x001e, H, void **, H *, U)
@@ -82,6 +83,12 @@ static void controls(H file) {
     CHECK(!NtCreateFile(&device, 0xc0000000, &attr, io, 0, 0, 3, 1, 0, 0, 0));
     CHECK(!NtDeviceIoControlFile(device, 0, 0, 0, io, 0x00398000, 0, 0, out, sizeof(out)));
     CHECK(!io[0] && io[1] == 4 && !out[0] && out[1] == 0x55667788);
+    H iocp = 0;
+    CHECK(!NtCreateIoCompletion(&iocp, 0x1f0003, 0, 0));
+    H ksec_assoc[2] = {iocp, 0x1234};
+    CHECK(!NtSetInformationFile(device, io, ksec_assoc, sizeof(ksec_assoc), 30));
+    CHECK(!io[0] && !io[1]);
+    CHECK(!NtClose(iocp));
     CHECK(!NtClose(device));
     H console = 0;
     Attr console_attr = {sizeof(Attr), 0, &server, 0x40, 0, 0};
@@ -146,6 +153,24 @@ static void setinfo(H file) {
     CHECK(NtSetInformationFile(file, io, 0, sizeof(zero), 14) == 0xc0000005u);
     CHECK(!NtSetInformationFile(file, io, &zero, sizeof(zero), 14));
     CHECK(!io[0] && !io[1]);
+    int64_t neg = -1;
+    int64_t eof = 32;
+    int64_t alloc = 64;
+    uint8_t std_info[24] = {0};
+    CHECK(NtSetInformationFile(file, io, &eof, 4, 20) == 0xc0000004u);
+    CHECK(NtSetInformationFile(file, io, 0, sizeof(eof), 20) == 0xc0000005u);
+    CHECK(NtSetInformationFile(file, io, &neg, sizeof(neg), 20) == 0xc000000du);
+    CHECK(!NtSetInformationFile(file, io, &eof, sizeof(eof), 20));
+    CHECK(!io[0] && !io[1]);
+    CHECK(!NtQueryInformationFile(file, io, std_info, sizeof(std_info), 5));
+    CHECK(*(int64_t *)(std_info + 8) == 32);
+    CHECK(!NtSetInformationFile(file, io, &alloc, sizeof(alloc), 19));
+    CHECK(!NtQueryInformationFile(file, io, std_info, sizeof(std_info), 5));
+    CHECK(*(int64_t *)(std_info + 8) == 32);
+    eof = 16;
+    CHECK(!NtSetInformationFile(file, io, &eof, sizeof(eof), 19));
+    CHECK(!NtQueryInformationFile(file, io, std_info, sizeof(std_info), 5));
+    CHECK(*(int64_t *)(std_info + 8) == 16);
 }
 
 static void read_write_abi(H rw, H ro, H wo) {
@@ -284,6 +309,29 @@ static void setinfo_abi(H rw) {
     CHECK(!NtClose(dh));
     H gone = 0;
     CHECK(NtCreateFile(&gone, 0x00100000, &del_attr, io, 0, 0, 3, 1, 0x60, 0, 0) == 0xc0000034u);
+    U cf = 1, qcf = 0xdeadbeef;
+    io[0] = 123; io[1] = 456;
+    CHECK(NtSetInformationFile(rw, io, &cf, 3, 41) == 0xc0000004u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    CHECK(NtSetInformationFile(rw, io, 0, sizeof(cf), 41) == 0xc0000005u);
+    CHECK(io[0] == 123 && io[1] == 456);
+    CHECK(NtSetInformationFile(rw, io, &cf, sizeof(cf), 41) == 0xc000000du);
+    CHECK(io[0] == 123 && io[1] == 456);
+    H ov = 0;
+    Attr ov_attr = {sizeof(Attr), 0, &abi_path, 0x40, 0, 0};
+    CHECK(!NtCreateFile(&ov, 0xc0100000, &ov_attr, io, 0, 0, 3, 1, 0x40, 0, 0));
+    CHECK(!NtQueryInformationFile(ov, io, &qcf, sizeof(qcf), 41));
+    CHECK(!io[0] && io[1] == 4 && qcf == 0);
+    cf = 2;
+    CHECK(!NtSetInformationFile(ov, io, &cf, sizeof(cf), 41));
+    CHECK(!io[0] && !io[1]);
+    cf = 1;
+    CHECK(!NtSetInformationFile(ov, io, &cf, sizeof(cf), 41));
+    CHECK(!io[0] && !io[1]);
+    CHECK(!NtQueryInformationFile(ov, io, &qcf, sizeof(qcf), 41));
+    CHECK(!io[0] && io[1] == 4 && qcf == 3);
+    CHECK(NtQueryInformationFile(ov, io, &qcf, 3, 41) == 0xc0000004u);
+    CHECK(!NtClose(ov));
 }
 
 static void lock_abi(H file) {

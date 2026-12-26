@@ -686,7 +686,8 @@ NTSTATUS open_process_token(const TrapFrame& tf, size_t out_index, ULONG flags) 
                 : (pobj->child_pid > 0 ? static_cast<uint64_t>(pobj->child_pid) : 0);
         }
     }
-    const bool modeled = is_self && !flags &&
+    const ULONG user_flags = flags & ~0x200u; // OBJ_KERNEL_HANDLE ignored in user mode
+    const bool modeled = is_self && !user_flags &&
         (!(requested & ~token_all_access) || (requested & ~token_all_access) == maximum_allowed);
     if ((requested & token_adjust_privileges) && !modeled) return STATUS_NOT_SUPPORTED;
     if (!writable_user_buffer(out, sizeof(*out))) return STATUS_ACCESS_VIOLATION;
@@ -1090,6 +1091,23 @@ NTSTATUS sys_NtQueryInformationToken(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
 
+    if (info_cls == 16) {
+        std::shared_ptr<NtObject> obj;
+        const NTSTATUS status = query_token(arg_at(tf, 0), obj);
+        if (status != STATUS_SUCCESS) return status;
+        std::vector<uint8_t> policy(30, 0);
+        if (auto* tok = as_token(obj.get())) {
+            std::lock_guard lock(tok->priv_mu);
+            if (!tok->audit_policy.empty()) policy = tok->audit_policy;
+        }
+        const ULONG needed = static_cast<ULONG>(policy.size());
+        if (!check_ret_len()) return STATUS_ACCESS_VIOLATION;
+        if (ret_len) *ret_len = needed;
+        if (buf_len < needed) return STATUS_BUFFER_TOO_SMALL;
+        if (!writable_user_buffer(buf, needed)) return STATUS_ACCESS_VIOLATION;
+        std::memcpy(buf, policy.data(), needed);
+        return STATUS_SUCCESS;
+    }
     if (info_cls == 17) {
         std::shared_ptr<NtObject> obj;
         const NTSTATUS status = query_token(arg_at(tf, 0), obj);
@@ -1575,15 +1593,16 @@ NTSTATUS sys_NtSetInformationToken(TrapFrame& tf) {
         return STATUS_SUCCESS;
     }
     if (info_cls == 16) {
-        if (len == 0) return STATUS_INFO_LENGTH_MISMATCH;
-        if (!data || !readable_user_buffer(data, len)) return STATUS_ACCESS_VIOLATION;
+        if (len > 64) return STATUS_INVALID_PARAMETER;
+        if (len > 0 && (!data || !readable_user_buffer(data, len))) return STATUS_ACCESS_VIOLATION;
         if (!(token_rights(granted) & token_adjust_default)) return STATUS_ACCESS_DENIED;
-        static std::atomic<uint64_t> reported{0};
-        constexpr uint64_t class_bit = uint64_t{1} << 16;
-        if (!(reported.fetch_or(class_bit) & class_bit)) {
-            std::fprintf(stderr, "[ntkernel] NtSetInformationToken class 16 not implemented\n");
+        std::lock_guard lock(token->priv_mu);
+        if (len == 0) {
+            token->audit_policy.clear();
+        } else {
+            token->audit_policy.assign(data, data + len);
         }
-        return STATUS_NOT_IMPLEMENTED;
+        return STATUS_SUCCESS;
     }
     if (info_cls == 17) {
         if (len != sizeof(uint64_t)) return STATUS_INFO_LENGTH_MISMATCH;
