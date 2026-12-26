@@ -3203,6 +3203,9 @@ bool is_dcomp_visual_float_property(uint32_t property) {
 
 struct DCompSharedResource final : NtObject {
     uint32_t resource_type = 0;
+    uint64_t hwnd = 0;
+    bool topmost = false;
+    bool is_hwnd_target = false;
 };
 
 struct DCompResource {
@@ -3211,6 +3214,7 @@ struct DCompResource {
     std::shared_ptr<DCompSharedResource> shared;
     uint32_t open_mode = 0;
     std::unordered_map<uint32_t, uint32_t> float_properties;
+    std::unordered_map<uint32_t, uint32_t> ref_properties;
 };
 
 struct DCompChannel final : NtObject {
@@ -3229,6 +3233,11 @@ struct DCompChannel final : NtObject {
             mapped_size = 0;
         }
     }
+};
+
+struct DCompInputSink final : NtObject {
+    uint64_t luid = 0;
+    uint32_t params_size = 0;
 };
 
 struct DCompSurface final : NtObject {
@@ -3262,6 +3271,77 @@ std::shared_ptr<DCompChannel> get_dcomp_channel(HANDLE h) {
 }
 
 std::atomic<uint64_t> g_compositor_frame_id{0};
+std::atomic<uint64_t> g_next_input_sink_luid{0x20000};
+
+NTSTATUS sys_NtCreateCompositionInputSink(TrapFrame& tf) {
+    const auto* params = reinterpret_cast<const uint8_t*>(arg_at(tf, 0));
+    auto* out = reinterpret_cast<HANDLE*>(arg_at(tf, 1));
+    if (!params || !out) return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(params, sizeof(uint32_t) * 4) ||
+        !writable_user_buffer(out, sizeof(HANDLE)))
+        return STATUS_ACCESS_VIOLATION;
+    uint32_t hdr[4] = {};
+    std::memcpy(hdr, params, sizeof(hdr));
+    if (hdr[0] < 16 || hdr[0] > 4096) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateCompositionInputSink unexpected params hdr=[0x%x 0x%x 0x%x 0x%x] out=0x%llx\n",
+            hdr[0], hdr[1], hdr[2], hdr[3],
+            static_cast<unsigned long long>(*out));
+        return STATUS_INVALID_PARAMETER;
+    }
+    auto obj = std::make_shared<DCompInputSink>();
+    obj->type = NtObjectType::CompositionInputSink;
+    obj->name = "\\DCompInputSink";
+    obj->params_size = hdr[0];
+    obj->luid = g_next_input_sink_luid.fetch_add(1, std::memory_order_relaxed);
+    HANDLE h = ObjectManager::instance().insert(std::move(obj));
+    *out = h;
+    std::fprintf(stderr,
+        "[DCOMP] CreateCompositionInputSink cb=%u hdr=[0x%x 0x%x 0x%x] -> handle=0x%llx\n",
+        hdr[0], hdr[1], hdr[2], hdr[3], static_cast<unsigned long long>(h));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtCloseCompositionInputSink(TrapFrame& tf) {
+    const HANDLE h = static_cast<HANDLE>(arg_at(tf, 0));
+    auto obj = std::dynamic_pointer_cast<DCompInputSink>(
+        ObjectManager::instance().get(h));
+    if (!obj || obj->type != NtObjectType::CompositionInputSink)
+        return STATUS_INVALID_HANDLE;
+    return ObjectManager::instance().close(h) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+NTSTATUS sys_NtUserDelegateInput(TrapFrame& tf) {
+    const uint64_t hwnd = arg_at(tf, 3);
+    if (!Win32kState::instance().get_window(hwnd)) {
+        if (auto* teb = reinterpret_cast<TEB*>(tf.x[18])) teb->LastErrorValue = 1400;
+        return 0;
+    }
+    return 1;
+}
+
+NTSTATUS sys_NtUserUndelegateInput(TrapFrame& tf) {
+    const uint64_t hwnd = arg_at(tf, 0);
+    if (!Win32kState::instance().get_window(hwnd)) {
+        if (auto* teb = reinterpret_cast<TEB*>(tf.x[18])) teb->LastErrorValue = 1400;
+        return 0;
+    }
+    return 1;
+}
+
+NTSTATUS sys_NtQueryCompositionInputSinkLuid(TrapFrame& tf) {
+    const HANDLE h = static_cast<HANDLE>(arg_at(tf, 0));
+    auto* out_luid = reinterpret_cast<uint64_t*>(arg_at(tf, 1));
+    auto obj = std::dynamic_pointer_cast<DCompInputSink>(
+        ObjectManager::instance().get(h));
+    if (!obj || obj->type != NtObjectType::CompositionInputSink)
+        return STATUS_INVALID_HANDLE;
+    if (!out_luid) return STATUS_INVALID_PARAMETER;
+    if (!writable_user_buffer(out_luid, sizeof(uint64_t)))
+        return STATUS_ACCESS_VIOLATION;
+    *out_luid = obj->luid;
+    return STATUS_SUCCESS;
+}
 
 void advance_compositor_frame_id() {
     g_compositor_frame_id.fetch_add(1, std::memory_order_acq_rel);
@@ -3459,6 +3539,61 @@ NTSTATUS sys_NtUnBindCompositionSurface(TrapFrame& tf) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS sys_NtNotifyPresentToCompositionSurface(TrapFrame& tf) {
+    const HANDLE surface = static_cast<HANDLE>(arg_at(tf, 0));
+    const auto* present_info = reinterpret_cast<const uint64_t*>(arg_at(tf, 1));
+    auto obj = std::dynamic_pointer_cast<DCompSurface>(
+        ObjectManager::instance().get(surface));
+    if (!obj || obj->type != NtObjectType::CompositionSurface)
+        return STATUS_INVALID_HANDLE;
+    if (!present_info) return STATUS_INVALID_PARAMETER;
+    if (!readable_user_buffer(present_info, sizeof(uint64_t)))
+        return STATUS_ACCESS_VIOLATION;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS sys_NtUserCreateDCompositionHwndTarget(TrapFrame& tf) {
+    const uint64_t hwnd = arg_at(tf, 0);
+    const bool topmost = arg_at(tf, 1) != 0;
+    auto* out = reinterpret_cast<HANDLE*>(arg_at(tf, 2));
+    if (!Win32kState::instance().get_window(hwnd)) {
+        if (auto* teb = reinterpret_cast<TEB*>(tf.x[18])) teb->LastErrorValue = 1400;
+        return 0;
+    }
+    if (!out) {
+        if (auto* teb = reinterpret_cast<TEB*>(tf.x[18])) teb->LastErrorValue = 87;
+        return 0;
+    }
+    if (!writable_user_buffer(out, sizeof(HANDLE))) {
+        if (auto* teb = reinterpret_cast<TEB*>(tf.x[18])) teb->LastErrorValue = 998;
+        return 0;
+    }
+    auto obj = std::make_shared<DCompSharedResource>();
+    obj->type = NtObjectType::CompositionResource;
+    obj->name = "\\DCompHwndTarget";
+    obj->hwnd = hwnd;
+    obj->topmost = topmost;
+    obj->is_hwnd_target = true;
+    HANDLE h = ObjectManager::instance().insert(std::move(obj));
+    *out = h;
+    if (SyscallTable::instance().trace_enabled()) {
+        std::fprintf(stderr,
+            "[DCOMP] CreateHwndTarget hwnd=0x%llx topmost=%d -> handle=0x%llx\n",
+            static_cast<unsigned long long>(hwnd), topmost ? 1 : 0,
+            static_cast<unsigned long long>(h));
+    }
+    return 1;
+}
+
+NTSTATUS sys_NtUserDestroyDCompositionHwndTarget(TrapFrame& tf) {
+    const uint64_t hwnd = arg_at(tf, 0);
+    if (!Win32kState::instance().get_window(hwnd)) {
+        if (auto* teb = reinterpret_cast<TEB*>(tf.x[18])) teb->LastErrorValue = 1400;
+        return 0;
+    }
+    return 1;
+}
+
 NTSTATUS sys_NtDCompositionCreateSharedResourceHandle(TrapFrame& tf) {
     const uint32_t resource_type = static_cast<uint32_t>(arg_at(tf, 0));
     auto* out = reinterpret_cast<HANDLE*>(arg_at(tf, 1));
@@ -3567,14 +3702,14 @@ NTSTATUS sys_NtDCompositionProcessChannelBatchBuffer(TrapFrame& tf) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(
         static_cast<uintptr_t>(ch->mapped_va));
     struct BatchOp {
-        enum class Kind { Create, OpenShared, Release, SetFloat };
+        enum class Kind { Create, OpenShared, Release, SetFloat, SetRef };
         Kind kind = Kind::Create;
         uint32_t id = 0;
         uint32_t type = 0;
         std::shared_ptr<DCompSharedResource> shared;
         uint32_t open_mode = 0;
         uint32_t property = 0;
-        uint32_t float_bits = 0;
+        uint32_t value = 0;
     };
     std::vector<BatchOp> ops;
     std::unordered_map<uint32_t, uint32_t> staged;
@@ -3662,6 +3797,36 @@ NTSTATUS sys_NtDCompositionProcessChannelBatchBuffer(TrapFrame& tf) {
             }
             ops.push_back(BatchOp{BatchOp::Kind::SetFloat, id, type, nullptr, 0,
                 property, float_bits});
+        } else if (cmd == 0x10) {
+            // Win11 24H2/26100 SetResourceReferenceProperty (16 bytes):
+            // cmd, resource id, property id, target resource id (0 to clear).
+            if (arg_start - pos < 3 * sizeof(uint32_t)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer truncated SetRefProperty cmd=0x10 remaining=0x%zx\n",
+                    arg_start - pos);
+                return STATUS_INVALID_PARAMETER;
+            }
+            uint32_t fields[3] = {};
+            std::memcpy(fields, bytes + pos, sizeof(fields));
+            pos += sizeof(fields);
+            const uint32_t id = fields[0];
+            const uint32_t property = fields[1];
+            const uint32_t ref_id = fields[2];
+            auto sit = staged.find(id);
+            if (sit == staged.end()) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetRefProperty unknown resource id=%u property=0x%x\n",
+                    id, property);
+                return STATUS_ACCESS_DENIED;
+            }
+            if (ref_id != 0 && !staged.count(ref_id)) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetRefProperty unknown ref=%u id=%u property=0x%x\n",
+                    ref_id, id, property);
+                return STATUS_INVALID_PARAMETER;
+            }
+            ops.push_back(BatchOp{BatchOp::Kind::SetRef, id, sit->second,
+                nullptr, 0, property, ref_id});
         } else if (cmd == 3 && arg_start - pos >= 20) {
             // Win11 24H2/26100 OpenSharedResource (24 bytes total):
             // cmd, resource id, 64-bit shared handle, resource type, open mode.
@@ -3697,7 +3862,12 @@ NTSTATUS sys_NtDCompositionProcessChannelBatchBuffer(TrapFrame& tf) {
                     static_cast<unsigned long long>(raw_handle), id);
                 return STATUS_INVALID_HANDLE;
             }
-            if (shared->resource_type != type) {
+            if (shared->is_hwnd_target && shared->resource_type == 0) {
+                shared->resource_type = type;
+                std::fprintf(stderr,
+                    "[DCOMP] OpenSharedResource HwndTarget hwnd=0x%llx type=0x%x id=%u\n",
+                    static_cast<unsigned long long>(shared->hwnd), type, id);
+            } else if (shared->resource_type != type) {
                 std::fprintf(stderr,
                     "[DCOMP] ProcessChannelBatchBuffer OpenSharedResource type mismatch handle_type=0x%x type=0x%x id=%u\n",
                     shared->resource_type, type, id);
@@ -3736,9 +3906,15 @@ NTSTATUS sys_NtDCompositionProcessChannelBatchBuffer(TrapFrame& tf) {
             staged.erase(it);
             ops.push_back(BatchOp{BatchOp::Kind::Release, id, 0, nullptr, 0});
         } else {
+            uint32_t w[6] = {};
+            const size_t rem = arg_start - pos;
+            const size_t ncopy = std::min(rem, sizeof(w));
+            if (ncopy) std::memcpy(w, bytes + pos, ncopy);
             std::fprintf(stderr,
-                "[DCOMP] ProcessChannelBatchBuffer unsupported cmd=0x%x len=0x%x channel=0x%llx\n",
-                cmd, arg_start, static_cast<unsigned long long>(channel));
+                "[DCOMP] ProcessChannelBatchBuffer unsupported cmd=0x%x pos=0x%zx len=0x%x channel=0x%llx words=[0x%x 0x%x 0x%x 0x%x 0x%x 0x%x]\n",
+                cmd, pos - sizeof(uint32_t), arg_start,
+                static_cast<unsigned long long>(channel),
+                w[0], w[1], w[2], w[3], w[4], w[5]);
             return STATUS_NOT_IMPLEMENTED;
         }
     }
@@ -3751,15 +3927,29 @@ NTSTATUS sys_NtDCompositionProcessChannelBatchBuffer(TrapFrame& tf) {
                     op.id);
                 return STATUS_INVALID_HANDLE;
             }
-            it->second.float_properties[op.property] = op.float_bits;
+            it->second.float_properties[op.property] = op.value;
             if (SyscallTable::instance().trace_enabled())
                 std::fprintf(stderr,
                     "[DCOMP] ProcessChannelBatchBuffer SetFloatProperty id=%u property=0x%x value=0x%08x channel=0x%llx\n",
-                    op.id, op.property, op.float_bits,
+                    op.id, op.property, op.value,
+                    static_cast<unsigned long long>(channel));
+        } else if (op.kind == BatchOp::Kind::SetRef) {
+            auto it = ch->resources.find(op.id);
+            if (it == ch->resources.end()) {
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetRefProperty missing resource id=%u\n",
+                    op.id);
+                return STATUS_INVALID_HANDLE;
+            }
+            it->second.ref_properties[op.property] = op.value;
+            if (SyscallTable::instance().trace_enabled())
+                std::fprintf(stderr,
+                    "[DCOMP] ProcessChannelBatchBuffer SetRefProperty id=%u property=0x%x ref=%u channel=0x%llx\n",
+                    op.id, op.property, op.value,
                     static_cast<unsigned long long>(channel));
         } else if (op.kind != BatchOp::Kind::Release) {
             ch->resources[op.id] = DCompResource{op.type, nullptr,
-                op.shared, op.open_mode, {}};
+                op.shared, op.open_mode, {}, {}};
             if (op.kind == BatchOp::Kind::OpenShared &&
                 SyscallTable::instance().trace_enabled()) {
                 std::fprintf(stderr,
@@ -3947,7 +4137,7 @@ constexpr int64_t kCompositorTimeFrequency = 1000000000;
 static_assert(kCompositorFramePeriodNs * 125 == kCompositorTimeFrequency * 2);
 
 std::chrono::steady_clock::time_point compositor_epoch() {
-    static const auto epoch = std::chrono::steady_clock::now();
+    static const auto epoch = std::chrono::steady_clock::now() - kCompositorFramePeriod;
     return epoch;
 }
 
@@ -4153,10 +4343,21 @@ REGISTER_NT_SYSCALL(NtGdiGetGlyphOutline, 0x12C7, sys_NtGdiGetGlyphOutline);
 REGISTER_NT_SYSCALL(NtGdiDdDDISetProcessDeviceRemovalSupport, 0x1249, sys_NtGdiDdDDISetProcessDeviceRemovalSupport);
 REGISTER_NT_SYSCALL(NtDCompositionGetFrameStatistics, 0x112D, sys_NtDCompositionGetFrameStatistics);
 REGISTER_NT_SYSCALL(NtCreateCompositionSurfaceHandle, 0xFFFF, sys_NtCreateCompositionSurfaceHandle);
+REGISTER_NT_SYSCALL(NtCreateCompositionInputSink, 0xFFFF, sys_NtCreateCompositionInputSink);
+REGISTER_NT_SYSCALL(NtCloseCompositionInputSink, 0xFFFF, sys_NtCloseCompositionInputSink);
+REGISTER_NT_SYSCALL(NtQueryCompositionInputSinkLuid, 0xFFFF, sys_NtQueryCompositionInputSinkLuid);
+REGISTER_NT_SYSCALL(NtUserDelegateInput, 0xFFFF, sys_NtUserDelegateInput);
+REGISTER_NT_SYSCALL(NtUserUndelegateInput, 0xFFFF, sys_NtUserUndelegateInput);
 REGISTER_NT_SYSCALL(NtBindCompositionSurface, 0xFFFF, sys_NtBindCompositionSurface);
 REGISTER_NT_SYSCALL(NtUnBindCompositionSurface, 0xFFFF, sys_NtUnBindCompositionSurface);
+REGISTER_NT_SYSCALL(NtNotifyPresentToCompositionSurface, 0xFFFF,
+    sys_NtNotifyPresentToCompositionSurface);
 REGISTER_NT_SYSCALL(NtDCompositionGetFrameId, 0xFFFF, sys_NtDCompositionGetFrameId);
 REGISTER_NT_SYSCALL(NtDCompositionCreateChannel, 0xFFFF, sys_NtDCompositionCreateChannel);
+REGISTER_NT_SYSCALL(NtUserCreateDCompositionHwndTarget, 0xFFFF,
+    sys_NtUserCreateDCompositionHwndTarget);
+REGISTER_NT_SYSCALL(NtUserDestroyDCompositionHwndTarget, 0xFFFF,
+    sys_NtUserDestroyDCompositionHwndTarget);
 REGISTER_NT_SYSCALL(NtDCompositionCreateSharedResourceHandle, 0xFFFF, sys_NtDCompositionCreateSharedResourceHandle);
 REGISTER_NT_SYSCALL(NtDCompositionCreateAndBindSharedSection, 0xFFFF, sys_NtDCompositionCreateAndBindSharedSection);
 REGISTER_NT_SYSCALL(NtDCompositionDestroyChannel, 0xFFFF, sys_NtDCompositionDestroyChannel);

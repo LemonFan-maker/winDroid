@@ -14,6 +14,17 @@ __declspec(dllimport) U NtDCompositionWaitForChannel(H, U, U);
 __declspec(dllimport) U NtDCompositionWaitForCompositorClock(U, const H *, U);
 __declspec(dllimport) U NtDCompositionGetFrameStatistics(void *, void *);
 __declspec(dllimport) U NtDCompositionCreateAndBindSharedSection(H, U, H, H *);
+__declspec(dllimport) U NtDCompositionCreateSharedResourceHandle(U, H *);
+__declspec(dllimport) U NtUserCreateDCompositionHwndTarget(H, U, H *);
+__declspec(dllimport) U NtUserDestroyDCompositionHwndTarget(H, U);
+__declspec(dllimport) U NtCreateCompositionInputSink(const void *, H *);
+__declspec(dllimport) U NtQueryCompositionInputSinkLuid(H, uint64_t *);
+__declspec(dllimport) U NtCloseCompositionInputSink(H);
+__declspec(dllimport) U NtUserDelegateInput(U, H, H, H, U, U);
+__declspec(dllimport) U NtUserUndelegateInput(H, U);
+__declspec(dllimport) U SetPropW(H, const uint16_t *, H);
+__declspec(dllimport) H GetPropW(H, const uint16_t *);
+__declspec(dllimport) H RemovePropW(H, const uint16_t *);
 __declspec(dllimport) U NtCreateEvent(H *, U, void *, U, U);
 __declspec(dllimport) U NtCreateMutant(H *, U, void *, U);
 __declspec(dllimport) U NtCreateSemaphore(H *, U, void *, U, U);
@@ -1280,6 +1291,69 @@ static void check_win32_handles_and_context(void) {
     CHECK(ShowWindow(cwin, 5) == 0);
     CHECK(g_abi_ev.saw_show == 1 && g_abi_ev.saw_wp_changing == 1 && g_abi_ev.saw_wp_changed == 1);
     CHECK((g_abi_ev.wp_flags & 0x0040u) != 0);
+
+    // SetPropW -> NtUserSetProp2 must register global atom so RemovePropW succeeds.
+    const uint16_t *prop_name = L"WinDroid.ModernProp.Test";
+    CHECK(SetPropW(cwin, prop_name, (H)0x123456789abcdef0ull) != 0);
+    CHECK(GetPropW(cwin, prop_name) == (H)0x123456789abcdef0ull);
+    CHECK(RemovePropW(cwin, prop_name) == (H)0x123456789abcdef0ull);
+    CHECK(GetPropW(cwin, prop_name) == 0);
+    CHECK(RemovePropW(cwin, prop_name) == 0);
+
+    // DComp HwndTarget + SetResourceReferenceProperty (cmd 0x10) + InputSink + DelegateInput.
+    H target = 0;
+    CHECK(!NtUserCreateDCompositionHwndTarget(0xdeadbeefu, 0, &target) && GetLastError() == 1400u);
+    CHECK(!NtUserCreateDCompositionHwndTarget(cwin, 0, 0) && GetLastError() == 87u);
+    CHECK(NtUserCreateDCompositionHwndTarget(cwin, 0, &target) == 1u && target != 0);
+    H vis = 0;
+    CHECK(!NtDCompositionCreateSharedResourceHandle(0xb5, &vis) && vis != 0);
+    H ch = 0, sz = 0x10000, va = 0;
+    CHECK(!NtDCompositionCreateChannel(&ch, &sz, &va) && ch && va);
+    U *b = (U *)va;
+    U count_out = 0;
+    U state_out = 0;
+    b[0] = 3;
+    b[1] = 1;
+    b[2] = (U)target;
+    b[3] = (U)(target >> 32);
+    b[4] = 0xb5;
+    b[5] = 1;
+    b[6] = 3;
+    b[7] = 2;
+    b[8] = (U)vis;
+    b[9] = (U)(vis >> 32);
+    b[10] = 0xb5;
+    b[11] = 1;
+    b[12] = 0x10;
+    b[13] = 1;
+    b[14] = 0;
+    b[15] = 2;
+    CHECK(!NtDCompositionProcessChannelBatchBuffer(ch, 64, &count_out, &state_out));
+    CHECK(count_out == 3u && state_out == 0u);
+    b[0] = 0x10;
+    b[1] = 1;
+    b[2] = 0;
+    b[3] = 99;
+    CHECK(NtDCompositionProcessChannelBatchBuffer(ch, 16, &count_out, &state_out) == 0xc000000du);
+    CHECK(!NtDCompositionDestroyChannel(ch));
+    CHECK(!NtClose(vis));
+    CHECK(!NtClose(target));
+    CHECK(!NtUserDestroyDCompositionHwndTarget(0xdeadbeefu, 0) && GetLastError() == 1400u);
+    CHECK(NtUserDestroyDCompositionHwndTarget(cwin, 0) == 1u);
+
+    U sink_params[8] = {232, 0, 2, 0, 0, 0, 0, 0};
+    H sink = 0;
+    uint64_t luid = 0;
+    CHECK(NtCreateCompositionInputSink(0, &sink) == 0xc000000du);
+    CHECK(!NtCreateCompositionInputSink(sink_params, &sink) && sink != 0);
+    CHECK(!NtQueryCompositionInputSinkLuid(sink, &luid) && luid != 0);
+    CHECK(!NtCloseCompositionInputSink(sink));
+    CHECK(NtCloseCompositionInputSink(sink) == 0xc0000008u);
+    CHECK(!NtUserDelegateInput(1, 0, 0, 0xdeadbeefu, 0, 0) && GetLastError() == 1400u);
+    CHECK(NtUserDelegateInput(1, 0, 0, cwin, 0x1000, 0) == 1u);
+    CHECK(!NtUserUndelegateInput(0xdeadbeefu, 1) && GetLastError() == 1400u);
+    CHECK(NtUserUndelegateInput(cwin, 1) == 1u);
+
     CHECK(DestroyWindow(cwin) && DestroyWindow(pwin));
 
     _Alignas(16) uint8_t ctx[0x390];

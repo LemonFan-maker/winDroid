@@ -97,6 +97,10 @@ if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.
         NtDCompositionReleaseAllResources NtDCompositionSetChannelCommitCompletionEvent \
         NtDCompositionWaitForChannel NtDCompositionWaitForCompositorClock \
         NtDCompositionGetFrameStatistics NtDCompositionCreateAndBindSharedSection \
+        NtDCompositionCreateSharedResourceHandle \
+        NtUserCreateDCompositionHwndTarget NtUserDestroyDCompositionHwndTarget \
+        NtCreateCompositionInputSink NtQueryCompositionInputSinkLuid \
+        NtCloseCompositionInputSink NtUserDelegateInput NtUserUndelegateInput \
         NtUserGetDisplayConfigBufferSizes NtUserQueryDisplayConfig \
         NtUserDisplayConfigGetDeviceInfo NtUserEnumDisplaySettings \
         NtUserSetProcessDpiAwarenessContext \
@@ -111,7 +115,7 @@ if [[ -s "$win/Windows/System32/win32u.dll" && -s "$win/Windows/System32/user32.
         NtUserGetClipboardSequenceNumber NtUserGetClipboardOwner \
         NtUserOpenClipboard NtUserCloseClipboard NtUserEmptyClipboard \
         NtGdiCreateRectRgn NtGdiDeleteObjectApp >"$tmp/w32_u.def"
-    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu CreateWindowExW DestroyWindow GetWindowRect ShowWindow SetWindowPos GetClientRect GetParent GetWindow IsChild SetParent RegisterClassExW DefWindowProcW >"$tmp/w32_usr.def"
+    printf '%s\n' 'LIBRARY user32.dll' EXPORTS CreateMenu InsertMenuItemW GetMenuItemInfoW DestroyMenu CreateWindowExW DestroyWindow GetWindowRect ShowWindow SetWindowPos GetClientRect GetParent GetWindow IsChild SetParent RegisterClassExW DefWindowProcW SetPropW GetPropW RemovePropW >"$tmp/w32_usr.def"
     printf '%s\n' 'LIBRARY kernel32.dll' EXPORTS GetLastError >"$tmp/w32_k32.def"
     llvm-dlltool -m arm64 -d "$tmp/w32_nt.def" -l "$tmp/w32_nt.lib"
     llvm-dlltool -m arm64 -d "$tmp/w32_u.def" -l "$tmp/w32_u.lib"

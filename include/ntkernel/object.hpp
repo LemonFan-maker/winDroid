@@ -40,6 +40,7 @@ enum class NtObjectType {
     Pipe,
     CompositionSurface,
     CompositionResource,
+    CompositionInputSink,
     DxgkSharedObject,
 };
 

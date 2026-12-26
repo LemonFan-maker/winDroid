@@ -260,6 +260,7 @@ const char* ObjectManager::type_name(NtObjectType type) {
     case NtObjectType::Pipe: return "File";
     case NtObjectType::CompositionSurface: return "CompositionSurface";
     case NtObjectType::CompositionResource: return "CompositionResource";
+    case NtObjectType::CompositionInputSink: return "CompositionInputSink";
     case NtObjectType::DxgkSharedObject: return "DxgkSharedObject";
     }
     return "Object";
